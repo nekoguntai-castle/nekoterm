@@ -69,6 +69,7 @@ mod ctx_menu;
 mod layouts;
 mod left;
 mod look;
+mod multi_runner;
 mod opened_from;
 mod pane_type;
 pub use look::WindowStatus;
@@ -9161,6 +9162,7 @@ impl Root {
             crate::window_hub::tray_active(cx),
             crate::window_hub::is_quitting(cx),
         ) {
+            self.cancel_multi_runs(cx);
             crate::window_hub::hide_window_to_tray(window, cx);
             return;
         }
@@ -9260,6 +9262,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Vec<futures::channel::oneshot::Receiver<bool>> {
         self.closing_window = true;
+        self.cancel_multi_runs(cx);
         // Collect pane grants BEFORE detaching tmux gateways so child panes still resolve their
         // gateway bookmark, then fail closed any MCP approval modals hosted in this window so the
         // next queued approval immediately promotes to another open window.
@@ -11309,6 +11312,7 @@ impl Root {
             AppRequest::OpenShellProfile(profile) => {
                 self.new_local_tab_with_profile(&profile, window, cx)
             }
+            AppRequest::ShowFleetRound(round) => self.show_fleet_round(*round, window, cx),
             AppRequest::SelectTab(tab_id) => {
                 if self.ws.tab_index_by_id(tab_id).is_some() {
                     self.select_tmux_tab(tab_id, window, cx);
@@ -11412,6 +11416,14 @@ impl Root {
         };
         self.quick_editor_closed(id, window, cx);
         let entry = self.modals.remove(pos);
+        // A multi-host run ends with its dialog.
+        if let Ok(d) = entry
+            .view
+            .clone()
+            .downcast::<crate::multi_runner_ui::MultiRunnerDialog>()
+        {
+            d.update(cx, |d, _| d.abandon());
+        }
         let accepted_confirm = entry
             .view
             .clone()
@@ -12657,6 +12669,7 @@ impl Root {
             Action::ToggleFleetDiff => self.toggle_fleet_diff_panel(window, cx),
             Action::OpenTmuxSession => self.open_tmux_session(window, cx),
             Action::ManageMcpServers => self.open_dialog(DialogKind::McpServers, window, cx),
+            Action::MultiHostRunner => self.open_dialog(DialogKind::MultiHostRunner, window, cx),
             Action::McpBridgeActivity => {
                 self.open_dialog(DialogKind::McpBridgeActivity, window, cx)
             }

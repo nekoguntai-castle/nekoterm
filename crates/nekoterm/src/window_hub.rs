@@ -4476,6 +4476,18 @@ pub fn inspect_other_window_prod_receivers(
 
 // ---------------------------------------------------------------- Fleet Diff cross-window hub
 
+/// Add a finished round that was not a broadcast (a multi-host run). False while a broadcast's
+/// round is still open.
+pub fn push_finished_fleet_round(round: crate::ui::fleet_diff::FleetRound, cx: &mut App) -> bool {
+    ensure_runtime(cx);
+    let added = cx
+        .update_global::<AppRuntime, _>(|rt, _| rt.fleet_diff.push_finished_round(round).is_some());
+    if added {
+        cx.defer(|cx| notify_all_windows_excluding(None, cx));
+    }
+    added
+}
+
 fn notify_all_windows_excluding(excluding: Option<WindowId>, cx: &mut App) {
     for (id, handle, _) in live_windows(cx) {
         if excluding == Some(id) {

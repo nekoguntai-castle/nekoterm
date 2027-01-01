@@ -20,7 +20,9 @@ Two parts:
 
 - Done: the engine, `crates/nekoterm-core/src/ssh/multi_exec.rs`, with tests against an in-process
   SSH server.
-- Open: runner model and dialog, flight recorder model, capture and drawer, independent review.
+- Done: the runner's model, connector and dialog (`multi_runner*.rs`), with unit and window tests.
+  Not yet seen in the running app.
+- Open: flight recorder model, capture and drawer, independent review, docs.
 
 ## Follow-ups
 

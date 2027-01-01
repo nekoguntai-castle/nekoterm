@@ -169,6 +169,7 @@ fn catalog_group_for_action(a: &Action) -> CatalogGroup {
         | Action::InbandReceiveFile
         | Action::Containers
         | Action::DiscoverHosts
+        | Action::MultiHostRunner
         | Action::SerialToggleDtr
         | Action::SerialToggleRts
         | Action::SerialSendBreak

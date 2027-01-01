@@ -131,6 +131,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::Unlock { .. }
             | DialogKind::DiscoverySources
             | DialogKind::McpServers
+            | DialogKind::MultiHostRunner
             | DialogKind::Keys
     );
     !needs_store || services_ready
@@ -383,6 +384,15 @@ pub fn open(
         DialogKind::McpServers => {
             let d = cx.new(|cx| crate::mcp_modal::McpServersDialog::new(window, cx));
             pushed = Some(root.push_modal(d, ModalRole::General, prev, window, cx));
+        }
+        DialogKind::MultiHostRunner => {
+            let d = cx.new(|cx| crate::multi_runner_ui::MultiRunnerDialog::new(window, cx));
+            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            pushed = Some(id);
+            root.on_unlock_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
+            );
         }
         DialogKind::McpBridgeActivity => {
             let d = cx.new(|cx| crate::mcp_bridge::McpBridgeActivityDialog::new(window, cx));

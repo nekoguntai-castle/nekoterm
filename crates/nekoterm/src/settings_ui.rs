@@ -6,7 +6,7 @@
 mod background;
 pub mod dialog_size;
 mod env_labels;
-mod json_view;
+pub(crate) mod json_view;
 mod lists;
 mod pickers;
 pub(crate) use lists::{ARGS_RULES, MCP_ARGS_RULES, SUMMARY_CHARS, args_preview, list_control};

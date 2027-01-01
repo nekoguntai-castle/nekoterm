@@ -528,6 +528,8 @@ pub enum DialogKind {
     DiscoverySources,
     /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
     McpServers,
+    /// Run one command on many SSH bookmarks (`multi_runner_ui.rs`).
+    MultiHostRunner,
     /// Live MCP bridge activity log, active non-PROD session grants, and Kill Switch.
     McpBridgeActivity,
     /// Search across all open terminal tabs in the current window (in-memory only).
@@ -618,6 +620,8 @@ pub enum AppRequest {
     OpenShellProfile(nekoterm_core::shell::ShellProfile),
     /// Switch to an open tab by its stable tab id.
     SelectTab(u64),
+    /// Show a finished multi-host run in the Fleet Diff drawer.
+    ShowFleetRound(Box<crate::ui::fleet_diff::FleetRound>),
 }
 
 // -------------------------------------------------------------- background

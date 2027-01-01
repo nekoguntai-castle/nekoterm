@@ -128,7 +128,8 @@ pub fn group_of(a: &Action) -> Group {
         | Action::DismissNotices
         | Action::NoticeHistory
         | Action::Containers
-        | Action::DiscoverHosts => Group::Connections,
+        | Action::DiscoverHosts
+        | Action::MultiHostRunner => Group::Connections,
         Action::ToggleSidebar
         | Action::ToggleQuickCommands
         | Action::FocusSidebar
@@ -199,6 +200,7 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::GenerateSshKey
         | Action::Containers
         | Action::DiscoverHosts
+        | Action::MultiHostRunner
         | Action::ManageMcpServers
         | Action::McpBridgeActivity
         | Action::ExportAsciinema
@@ -388,6 +390,7 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::NoticeHistory
         | Action::Containers
         | Action::DiscoverHosts
+        | Action::MultiHostRunner
         | Action::ToggleSidebar
         | Action::ToggleQuickCommands
         | Action::FocusSearch

@@ -232,7 +232,49 @@ pub struct FleetRound {
     pub panes: Vec<PaneEntry>,
 }
 
+/// One result of a run that was not a broadcast (the multi-host runner).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedPane {
+    pub label: String,
+    pub host_token: Option<String>,
+    pub env_badge: Option<String>,
+    pub outcome: PaneOutcome,
+}
+
 impl FleetRound {
+    /// A closed round built from finished results. Each gets a fresh pane id that no window
+    /// holds, so no pane event can ever change it.
+    pub fn finished(command_hint: &str, panes: Vec<FinishedPane>) -> FleetRound {
+        let panes: Vec<PaneEntry> = panes
+            .into_iter()
+            .map(|p| PaneEntry {
+                pane_id: PaneId::alloc(),
+                label: display_text(&p.label, 80),
+                host_token: p
+                    .host_token
+                    .map(|h| display_text(&h, 128))
+                    .filter(|h| !h.is_empty()),
+                env_badge: p.env_badge.map(|b| display_text(&b, 32)),
+                is_private: false,
+                session_token: 0,
+                mode: CaptureMode::ExactSeq { target_seq: 0 },
+                target_orphan_seq: 0,
+                last_orphan_seq: 0,
+                outcome: p.outcome,
+            })
+            .collect();
+        FleetRound {
+            id: 0,
+            source_pane: panes.first().map_or_else(PaneId::alloc, |p| p.pane_id),
+            scope: Scope::All,
+            command_label: sanitize_command_label(command_hint),
+            started_ms: 0,
+            phase: RoundPhase::Closed,
+            baseline_override: None,
+            panes,
+        }
+    }
+
     pub fn pane(&self, pane_id: PaneId) -> Option<&PaneEntry> {
         self.panes.iter().find(|p| p.pane_id == pane_id)
     }
@@ -476,6 +518,23 @@ impl FleetDiffStore {
         }
         self.bump_revision();
         id
+    }
+
+    /// Add a [`FleetRound::finished`] round. Refused (`None`) while the latest round still takes
+    /// marks: a live broadcast's round stays the latest one.
+    pub fn push_finished_round(&mut self, mut round: FleetRound) -> Option<u64> {
+        if self.rounds.back().is_some_and(FleetRound::accepts_marks) {
+            return None;
+        }
+        self.next_round_id = self.next_round_id.saturating_add(1);
+        round.id = self.next_round_id;
+        round.phase = RoundPhase::Closed;
+        self.rounds.push_back(round);
+        while self.rounds.len() > MAX_ROUNDS {
+            self.rounds.pop_front();
+        }
+        self.bump_revision();
+        Some(self.next_round_id)
     }
 
     /// Broadcast stopped: close the latest round. Entries that never started become

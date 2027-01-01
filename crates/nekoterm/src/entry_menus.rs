@@ -6,7 +6,8 @@ use crate::actions::{Action, Keymap};
 use crate::ui::tiles::SplitDirection;
 
 /// The tooltip of the side toolbar's More button.
-pub const MORE_TIP: &str = "More: AI assistant, Widgets, Fleet diff. Drag to move the toolbar.";
+pub const MORE_TIP: &str =
+    "More: AI assistant, Widgets, Fleet diff, Multi-host runner. Drag to move the toolbar.";
 
 /// What the side toolbar's "..." menu offers, top to bottom: the three features that had no
 /// button (the AI assistant, the Widgets drawer, Fleet Diff) and where the toolbar goes.
@@ -15,14 +16,16 @@ pub enum RailMore {
     Ai,
     Widgets,
     FleetDiff,
+    MultiHostRunner,
     MoveToolbar,
 }
 
 impl RailMore {
-    pub const ALL: [RailMore; 4] = [
+    pub const ALL: [RailMore; 5] = [
         RailMore::Ai,
         RailMore::Widgets,
         RailMore::FleetDiff,
+        RailMore::MultiHostRunner,
         RailMore::MoveToolbar,
     ];
 
@@ -31,6 +34,7 @@ impl RailMore {
             RailMore::Ai => "more-ai",
             RailMore::Widgets => "more-widgets",
             RailMore::FleetDiff => "more-fleet-diff",
+            RailMore::MultiHostRunner => "more-multi-runner",
             RailMore::MoveToolbar => "more-move",
         }
     }
@@ -44,6 +48,7 @@ impl RailMore {
             RailMore::Ai => "AI assistant",
             RailMore::Widgets => "Widgets",
             RailMore::FleetDiff => "Fleet diff",
+            RailMore::MultiHostRunner => "Multi-host runner...",
             RailMore::MoveToolbar => "Move side toolbar...",
         }
     }
@@ -55,6 +60,7 @@ impl RailMore {
             RailMore::Ai => Some(Action::ToggleAiAssistant),
             RailMore::Widgets => Some(Action::ToggleWidgets),
             RailMore::FleetDiff => Some(Action::ToggleFleetDiff),
+            RailMore::MultiHostRunner => Some(Action::MultiHostRunner),
             RailMore::MoveToolbar => None,
         }
     }
@@ -435,12 +441,17 @@ mod tests {
                 "AI assistant",
                 "Widgets",
                 "Fleet diff",
+                "Multi-host runner...",
                 "Move side toolbar..."
             ]
         );
         assert_eq!(RailMore::Ai.action(), Some(Action::ToggleAiAssistant));
         assert_eq!(RailMore::Widgets.action(), Some(Action::ToggleWidgets));
         assert_eq!(RailMore::FleetDiff.action(), Some(Action::ToggleFleetDiff));
+        assert_eq!(
+            RailMore::MultiHostRunner.action(),
+            Some(Action::MultiHostRunner)
+        );
         assert_eq!(RailMore::MoveToolbar.action(), None);
         for m in RailMore::ALL {
             assert_eq!(RailMore::from_id(m.id()), Some(m), "{m:?}");

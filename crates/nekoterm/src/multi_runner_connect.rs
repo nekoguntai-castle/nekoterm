@@ -1,0 +1,352 @@
+//! The store and network half of the multi-host runner (no gpui): what a bookmark resolves to
+//! now, and the connector the engine calls just before each host starts.
+//!
+//! A batch run asks nothing. The host key policy is forced to strict on every hop, the prompter
+//! refuses everything but saved secrets, and every check made for the question is made again
+//! right before the host runs.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use nekoterm_core::ssh::{
+    AuthMaterial, ConnectOptions, DenyPrompter, MultiExecLease, SharedSshLease, SshConnection,
+    SshError, SshShareKey, StrictHostKeyChecking,
+};
+use nekoterm_store::env_label;
+use nekoterm_store::model::Session;
+use nekoterm_store::settings::AppSettings;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::app::Services;
+use crate::binding_trust;
+use crate::connect::flow::{Prepared, prepare};
+use crate::connect::prompter::password_hops;
+use crate::connect::{
+    ConnectPlan, PlanDefaults, SavedSecrets, SavedSecretsPrompter, SharedCapture,
+    plan_from_bookmark,
+};
+use crate::multi_runner::{PlannedHost, changed_since_confirmed, env_of};
+use crate::prod_shield;
+
+pub const LOCKED_REFUSAL: &str =
+    "The saved passwords are locked. Nothing was run. Unlock, then retry.";
+pub const CLOSED_REFUSAL: &str = "The run was closed. Nothing was run.";
+pub const UNKNOWN_KEY: &str = "The host key is not in known_hosts. Connect to this host in a tab once to check and save it, then retry.";
+pub const CHANGED_KEY: &str =
+    "HOST KEY CHANGED. Nothing was run. Connect to this host in a tab to review it.";
+pub const NEEDS_INPUT: &str = "Sign-in needs input: no saved password or SSH agent key was accepted. Connect to this host in a tab, or save its password.";
+
+/// Where ssh_config defaults come from (the user's own file, unless a test says otherwise).
+pub type Defaults = Arc<dyn Fn(&AppSettings) -> PlanDefaults + Send + Sync>;
+
+pub fn user_defaults() -> Defaults {
+    Arc::new(PlanDefaults::from_ssh_config_with_settings)
+}
+
+/// Nothing a batch run connects with may accept a host key, ask, or open anything besides the
+/// command's own channel.
+pub fn harden(o: &mut ConnectOptions) {
+    o.strict_host_key_checking = StrictHostKeyChecking::Yes;
+    // A hop's own setting (from its ssh_config block) would override the one above.
+    for ep in o.jumps.iter_mut().chain(std::iter::once(&mut o.target)) {
+        ep.strict_host_key_checking = None;
+    }
+    o.session_trust = None;
+    o.forwards.clear();
+    o.forward_x11 = false;
+    o.forward_x11_trusted = false;
+    o.forward_agent = false;
+}
+
+/// What bookmark `id` is now: its route (hardened), its environment and what the command
+/// firewall says. Reads no secret. BLOCKING.
+pub fn target(
+    services: &Services,
+    id: &str,
+    command: &str,
+    defaults: &Defaults,
+) -> Result<(PlannedHost, ConnectPlan), String> {
+    let store = services.store();
+    let read = |e: nekoterm_store::Error| crate::app::describe_store_error(&e);
+    let bookmark = store.get_bookmark(id).map_err(read)?;
+    if !matches!(bookmark.session, Session::Ssh(_)) {
+        return Err("This bookmark is no longer an SSH host.".to_string());
+    }
+    let settings = store.settings().map_err(read)?;
+    let resolved = binding_trust::resolve(&bookmark, &|id| store.get_bookmark(id).ok());
+    let fingerprint = services.trust_key().fingerprint(&resolved);
+    let mut plan = plan_from_bookmark(&bookmark, &|id| resolved.lookup(id), &defaults(&settings))
+        .map_err(|e| e.to_string())?;
+    harden(&mut plan.options);
+
+    // A failed read here stops the host: an unread folder or profile could hide its PROD label.
+    let groups = store.list_groups().map_err(read)?;
+    let profiles = store.list_profiles().map_err(read)?;
+    let labels = env_label::labels(settings.extra.get(env_label::SETTING_KEY));
+    let env = env_of(
+        &labels,
+        bookmark.env_label(),
+        bookmark.group_id.as_deref(),
+        bookmark.profile_id.as_deref(),
+        &groups,
+        &profiles,
+    );
+    let is_prod = env.is_some_and(|l| l.id == env_label::PRODUCTION);
+    let rule = (is_prod && prod_shield::firewall_enabled(&settings))
+        .then(|| {
+            prod_shield::inspect_multiline(command, &prod_shield::custom_rules(&settings))
+                .map(|h| h.rule.to_string())
+        })
+        .flatten();
+    let t = &plan.options.target;
+    let host = PlannedHost {
+        id: id.to_string(),
+        label: crate::ui::display::title_text(&bookmark.title, "this bookmark"),
+        destination: crate::ui::display::display_text(
+            &format!("{}@{}:{}", t.user, t.host, t.port),
+            256,
+        ),
+        host: t.host.clone(),
+        route: SshShareKey::from_options(&plan.options, &AuthMaterial::default()),
+        fingerprint,
+        is_prod,
+        env_name: env.map(|l| l.name.clone()),
+        rule,
+    };
+    Ok((host, plan))
+}
+
+/// A host as it looks when Run is selected.
+pub enum Preflight {
+    Ready(Box<PlannedHost>),
+    /// It has saved secrets in a locked vault: unlock before anything runs.
+    Locked,
+    /// It cannot run; the reason.
+    Failed(String),
+}
+
+/// BLOCKING.
+pub fn preflight(services: &Services, id: &str, command: &str, defaults: &Defaults) -> Preflight {
+    let (host, _) = match target(services, id, command, defaults) {
+        Ok(t) => t,
+        Err(e) => return Preflight::Failed(e),
+    };
+    let settings = match services.store().settings() {
+        Ok(s) => s,
+        Err(e) => return Preflight::Failed(crate::app::describe_store_error(&e)),
+    };
+    // Only to learn whether an unlock is needed; what it decrypts is dropped here.
+    match prepare(services, id, &defaults(&settings), Some(&host.fingerprint)) {
+        Prepared::Ssh { .. } => Preflight::Ready(Box::new(host)),
+        Prepared::NeedsUnlock { .. } => Preflight::Locked,
+        Prepared::Failed(e) | Prepared::BookmarkNotFound(e) => Preflight::Failed(e),
+        _ => Preflight::Failed("This bookmark is no longer an SSH host.".to_string()),
+    }
+}
+
+/// The question to the UI: may this host go on, judged by the panes open now?
+pub struct GateAsk {
+    pub id: String,
+    /// The connection the command would run on, once there is one.
+    pub conn_id: Option<u64>,
+    pub reply: oneshot::Sender<Result<(), &'static str>>,
+}
+
+/// Everything one run's connector needs. Fixed when the run starts.
+pub struct RunContext {
+    pub services: Services,
+    pub defaults: Defaults,
+    pub command: String,
+    /// The confirmed hosts by bookmark id.
+    pub hosts: HashMap<String, PlannedHost>,
+    pub asks: mpsc::UnboundedSender<GateAsk>,
+    /// Connection sharing is on and this is not a temporary session.
+    pub share: bool,
+    /// Why the connector refused a host, by id, in plain words.
+    pub notes: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl RunContext {
+    async fn ask(&self, id: &str, conn_id: Option<u64>) -> Result<(), String> {
+        let (reply, answer) = oneshot::channel();
+        let ask = GateAsk {
+            id: id.to_string(),
+            conn_id,
+            reply,
+        };
+        self.asks.send(ask).map_err(|_| CLOSED_REFUSAL)?;
+        match answer.await {
+            Ok(r) => r.map_err(str::to_string),
+            Err(_) => Err(CLOSED_REFUSAL.to_string()),
+        }
+    }
+}
+
+/// The plain words for a connect error.
+pub fn explain(e: &SshError) -> String {
+    match e {
+        SshError::Jump { host, source, .. } => {
+            format!("Jump host {host}: {}", explain(source))
+        }
+        SshError::HostKeyRejected { .. } => UNKNOWN_KEY.to_string(),
+        SshError::HostKeyChanged { .. } => CHANGED_KEY.to_string(),
+        SshError::AuthFailed { .. } | SshError::Cancelled | SshError::KeyLoad { .. } => {
+            NEEDS_INPUT.to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The host as it is now, refused if that differs from what was confirmed. BLOCKING.
+fn recheck(ctx: &RunContext, confirmed: &PlannedHost) -> Result<ConnectPlan, String> {
+    let (now, plan) = target(&ctx.services, &confirmed.id, &ctx.command, &ctx.defaults)?;
+    match changed_since_confirmed(confirmed, &now) {
+        Some(why) => Err(why.to_string()),
+        None => Ok(plan),
+    }
+}
+
+struct Ready {
+    options: ConnectOptions,
+    saved: SavedSecrets,
+    degraded: bool,
+}
+
+/// [`recheck`], then the saved secrets for the route just checked. BLOCKING.
+fn ready(ctx: &RunContext, confirmed: &PlannedHost) -> Result<Ready, String> {
+    let plan = recheck(ctx, confirmed)?;
+    let settings = ctx
+        .services
+        .store()
+        .settings()
+        .map_err(|e| crate::app::describe_store_error(&e))?;
+    let defaults = (ctx.defaults)(&settings);
+    match prepare(
+        &ctx.services,
+        &confirmed.id,
+        &defaults,
+        Some(&confirmed.fingerprint),
+    ) {
+        Prepared::Ssh {
+            plan: mut fresh,
+            saved,
+            degraded_secrets,
+            ..
+        } => {
+            harden(&mut fresh.options);
+            // The secrets are bound to the route `prepare` planned: it must be the checked one.
+            let route = |o| SshShareKey::from_options(o, &AuthMaterial::default());
+            if route(&fresh.options) != route(&plan.options) {
+                return Err(crate::multi_runner::CHANGED_REFUSAL.to_string());
+            }
+            Ok(Ready {
+                options: fresh.options,
+                saved,
+                degraded: degraded_secrets,
+            })
+        }
+        Prepared::NeedsUnlock { .. } => Err(LOCKED_REFUSAL.to_string()),
+        Prepared::Failed(e) | Prepared::BookmarkNotFound(e) => Err(e),
+        _ => Err("This bookmark is no longer an SSH host.".to_string()),
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let handle = nekoterm_core::ssh::runtime::handle().map_err(|e| e.to_string())?;
+    match handle.spawn_blocking(work).await {
+        Ok(r) => r,
+        Err(_) => Err("Could not check this host.".to_string()),
+    }
+}
+
+async fn open(
+    ctx: &Arc<RunContext>,
+    id: &str,
+    cancel: &AtomicBool,
+) -> Result<SharedSshLease, String> {
+    let confirmed = ctx
+        .hosts
+        .get(id)
+        .cloned()
+        .ok_or_else(|| "This host is not part of the run.".to_string())?;
+    ctx.ask(id, None).await?;
+    let ready = {
+        let (ctx, confirmed) = (ctx.clone(), confirmed.clone());
+        blocking(move || ready(&ctx, &confirmed)).await?
+    };
+    // The keychain may have kept that waiting: ask about the panes again before dialling.
+    ctx.ask(id, None).await?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("cancelled".to_string());
+    }
+
+    let Ready {
+        options,
+        saved,
+        degraded,
+    } = ready;
+    let key = (ctx.share && !degraded && !saved.is_stale())
+        .then(|| SshShareKey::from_options(&options, &saved.auth_material_for_bookmark(Some(id))))
+        .flatten();
+    let capture: SharedCapture = Arc::default();
+    let prompter = Arc::new(SavedSecretsPrompter::new(
+        Arc::new(DenyPrompter),
+        saved,
+        capture.clone(),
+        password_hops(&options),
+    ));
+    let lease = match key {
+        Some(key) => ctx
+            .services
+            .ssh_pool()
+            .acquire_or_connect_with_wait_if(
+                key,
+                move || async move { SshConnection::connect(&options, prompter).await },
+                || {},
+                move |_| {
+                    !capture
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .saved_password_refused
+                },
+            )
+            .await
+            .map(|a| a.lease),
+        None => SshConnection::connect(&options, prompter)
+            .await
+            .map(|c| SharedSshLease::unpooled(Arc::new(c))),
+    }
+    .map_err(|e| explain(&e))?;
+
+    // Connecting can take the whole time limit: check again before the command goes out.
+    {
+        let (ctx, confirmed) = (ctx.clone(), confirmed);
+        blocking(move || recheck(&ctx, &confirmed).map(|_| ())).await?;
+    }
+    ctx.ask(id, Some(lease.conn().id())).await?;
+    Ok(lease)
+}
+
+/// The engine's connector for one host.
+pub async fn connect(
+    ctx: Arc<RunContext>,
+    id: String,
+    cancel: Arc<AtomicBool>,
+) -> Result<MultiExecLease, SshError> {
+    match open(&ctx, &id, &cancel).await {
+        Ok(lease) => Ok(MultiExecLease::Shared(lease)),
+        Err(why) => {
+            ctx.notes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id, why.clone());
+            Err(SshError::Config(why))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -348,6 +348,8 @@ pub enum Action {
     Containers,
     /// Discover hosts across Tailscale, opt-in AWS EC2/SSM, and local VMs.
     DiscoverHosts,
+    /// Run one command on many SSH bookmarks and compare the results.
+    MultiHostRunner,
     /// Show or hide the right-side AI assistant drawer.
     ToggleAiAssistant,
     /// Show or hide the right-side widgets drawer.
@@ -1213,6 +1215,7 @@ pub const KINDS: &[KindInfo] = &[
         "Discover hosts (Tailscale / Cloud / VMs)...",
         &[],
     ),
+    plain("multi_host_runner", "Multi-host runner...", &[]),
     plain("toggle_ai_assistant", "Show or hide AI assistant", &[]),
     plain("toggle_widgets", "Show or hide widgets drawer", &[]),
     plain("manage_mcp_servers", "Manage MCP servers...", &[]),
@@ -1761,6 +1764,7 @@ impl Action {
             Action::GenerateSshKey => ("generate_ssh_key", vec![]),
             Action::Containers => ("containers", vec![]),
             Action::DiscoverHosts => ("discover_hosts", vec![]),
+            Action::MultiHostRunner => ("multi_host_runner", vec![]),
             Action::ToggleAiAssistant => ("toggle_ai_assistant", vec![]),
             Action::ToggleWidgets => ("toggle_widgets", vec![]),
             Action::ManageMcpServers => ("manage_mcp_servers", vec![]),
@@ -2267,6 +2271,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "generate_ssh_key" => Action::GenerateSshKey,
         "containers" => Action::Containers,
         "discover_hosts" => Action::DiscoverHosts,
+        "multi_host_runner" => Action::MultiHostRunner,
         "toggle_ai_assistant" => Action::ToggleAiAssistant,
         "toggle_widgets" => Action::ToggleWidgets,
         "manage_mcp_servers" => Action::ManageMcpServers,
@@ -4594,9 +4599,10 @@ mod tests {
                 Action::SerialResetCounters => 114,
                 Action::SerialSendHex => 115,
                 Action::SerialSendFile => 116,
+                Action::MultiHostRunner => 117,
             }
         }
-        const VARIANTS: usize = 117;
+        const VARIANTS: usize = 118;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4993,6 +4999,7 @@ mod tests {
                 | Action::GenerateSshKey
                 | Action::Containers
                 | Action::DiscoverHosts
+                | Action::MultiHostRunner
                 | Action::ToggleAiAssistant
                 | Action::ToggleWidgets
                 | Action::ManageMcpServers

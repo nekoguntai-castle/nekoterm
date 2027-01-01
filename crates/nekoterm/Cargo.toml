@@ -43,7 +43,7 @@ zeroize = "1.9.2"
 futures = "0.3"
 serde_json = "1.0.154"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.54.1", features = ["sync", "time"] }
+tokio = { version = "1.54.1", features = ["sync", "time", "rt"] }
 unicode-width = "0.2"
 # Keyed hashes (binding_trust.rs, files/edit.rs).
 hmac = "0.13"
@@ -55,6 +55,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [dev-dependencies]
 tempfile = "3"
+# The in-process SSH server of the multi-host runner's tests.
+russh = { version = "0.66.1", default-features = false, features = ["ring"] }
 # The tests of files/ops.rs run it against a real sftp-server over pipes.
 tokio = { version = "1.54.1", features = ["rt", "macros", "process", "io-util"] }
 
