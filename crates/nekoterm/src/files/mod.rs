@@ -814,8 +814,8 @@ pub struct FilesView {
     preview: preview::PreviewState,
     /// The road of the attached session (told by the SSH view), for the flight recorder's undo.
     flight_route: Option<crate::route_identity::RouteIdentity>,
-    /// Stop flags of the undos running here.
-    flight_stops: Vec<Arc<AtomicBool>>,
+    /// The stop flag of each running undo, and whether it was this browser closing that set it.
+    flight_stops: Vec<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     /// The terminal a docked browser shows (`Root::set_dock_owner`).
     flight_owner: Option<PaneId>,
     /// Finished transfers by batch, for the one timeline entry a batch has.
@@ -1059,10 +1059,21 @@ impl FilesView {
         self.flight_owner
     }
 
-    /// This browser is going: its running undos must not write any more.
+    /// Prod-Lock turned on: the running undos must not write any more.
     pub(crate) fn abort_flight_undos(&mut self) {
-        for stop in self.flight_stops.drain(..) {
+        for (stop, _) in self.flight_stops.drain(..) {
             stop.store(true, Ordering::Release);
+        }
+    }
+
+    /// This browser is going: as above, and they say so.
+    fn close_flight_undos(&mut self) {
+        for (stop, closed) in self.flight_stops.drain(..) {
+            // One stopped before this keeps its own reason.
+            if !stop.load(Ordering::Acquire) {
+                closed.store(true, Ordering::Release);
+                stop.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1111,8 +1122,9 @@ impl FilesView {
             }
         }
         let stop = Arc::new(AtomicBool::new(false));
-        self.flight_stops.retain(|s| Arc::strong_count(s) > 1);
-        self.flight_stops.push(stop.clone());
+        let closed = Arc::new(AtomicBool::new(false));
+        self.flight_stops.retain(|(s, _)| Arc::strong_count(s) > 1);
+        self.flight_stops.push((stop.clone(), closed.clone()));
         flight_undo::RunningUndos::add(
             self.origin_connection.clone().unwrap_or_default(),
             log_pane.0,
@@ -1129,6 +1141,7 @@ impl FilesView {
                 .background_spawn(job)
                 .await
                 .unwrap_or_else(|_| Err("The undo was interrupted.".into()));
+            let result = flight_undo::stop_reason(result, closed.load(Ordering::Acquire));
             registry.with(|r| r.release_owner(owner));
             let _ = this.update(cx, |v, cx| v.refresh(cx));
             result
@@ -1694,6 +1707,7 @@ impl FilesView {
                 label: format!("Label for {safe_path} (leave empty to use the folder name):"),
                 initial: pin.label,
                 allow_empty: true,
+                shown: None,
                 confirm_label: "Save".into(),
                 then: Rc::new(move |label, _w, cx| {
                     let id = id.clone();
@@ -3362,6 +3376,7 @@ impl FilesView {
                 label: "Name of the new folder:".into(),
                 initial: String::new(),
                 allow_empty: false,
+                shown: None,
                 confirm_label: "Create".into(),
                 then: Rc::new(move |name, _w, cx| {
                     let folder = folder.clone();
@@ -3419,6 +3434,7 @@ impl FilesView {
                 label,
                 initial,
                 allow_empty: false,
+                shown: None,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _w, cx| {
                     let (from, folder) = (from.clone(), folder.clone());
@@ -4202,6 +4218,7 @@ impl FilesView {
                 },
                 initial: default_name,
                 allow_empty: false,
+                shown: None,
                 confirm_label: "Compress".into(),
                 then: Rc::new(move |val, _w, cx| {
                     let archive_name = val.trim().to_string();
@@ -5712,6 +5729,8 @@ impl FilesView {
                 return;
             }
         };
+        let edits = &self.edits;
+        self.flight_edit_owners.retain(|id, _| edits.has_id(*id));
         self.flight_edit_owners.insert(id, self.flight_owner);
         let root = self.edits.edit_tmp_root().to_path_buf();
         let sdir = self.edits.session_dir().to_path_buf();
@@ -6637,6 +6656,7 @@ impl FilesView {
         self.prune_batch_routes();
         self.batch_seq += 1;
         self.batch_routes.insert(self.batch_seq, route);
+        self.flight_batch_started(self.batch_seq);
         self.batch_seq
     }
 
@@ -7225,6 +7245,7 @@ impl FilesView {
                 label: label.into(),
                 initial,
                 allow_empty: false,
+                shown: None,
                 confirm_label: "OK".into(),
                 then: Rc::new(move |text, _w, cx| {
                     let path = expand_home(text.trim());
@@ -7335,15 +7356,16 @@ impl FilesView {
                 // A retry is a new run with its own questions: its own batch, so an answer given
                 // for the first run does not decide for it.
                 self.answers.end_batch(old.batch);
+                // The retry still belongs to the terminal the first run was started from.
+                let owner = self.flight_batches.get(&old.batch).and_then(|b| b.owner);
                 let batch = self.new_batch(old.route);
+                if let Some(b) = self.flight_batches.get_mut(&batch) {
+                    b.owner = owner.or(b.owner);
+                }
                 let row = old.retried(new, batch);
                 self.board.replace(id, row);
                 self.batch_of.remove(&id);
                 self.batch_of.insert(new, batch);
-                // The new attempt replaces the old one in the batch's timeline entry.
-                if let Some(b) = self.flight_batches.get_mut(&batch) {
-                    b.forget(id);
-                }
                 if let Some(d) = self.dests.remove(&id) {
                     self.dests.insert(new, d);
                 }
@@ -9251,7 +9273,7 @@ fn combine_close_decision(
 
 impl Drop for FilesView {
     fn drop(&mut self) {
-        self.abort_flight_undos();
+        self.close_flight_undos();
         self.preview.close();
         if let Some(tok) = self.archive_cancel.take() {
             tok.cancel();

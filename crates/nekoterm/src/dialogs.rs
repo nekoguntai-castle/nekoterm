@@ -551,6 +551,7 @@ mod tests {
             initial: String::new(),
             confirm_label: "OK".into(),
             allow_empty: false,
+            shown: None,
             then: Rc::new(|_, _, _| {}),
         })));
 

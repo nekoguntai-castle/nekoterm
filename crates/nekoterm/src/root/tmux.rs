@@ -717,6 +717,7 @@ impl Root {
                         .into(),
                 initial: current.clone(),
                 allow_empty: true,
+                shown: None,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, _window, cx| {
                     this.update(cx, |r, cx| {
@@ -751,6 +752,7 @@ impl Root {
                 label: "Session name in tmux".into(),
                 initial: current.clone(),
                 allow_empty: false,
+                shown: None,
                 confirm_label: "Rename".into(),
                 then: Rc::new(move |name, window, cx| {
                     this.update(cx, |r, cx| {

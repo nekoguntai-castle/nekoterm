@@ -3724,6 +3724,7 @@ impl Root {
                         this.open_terminal_file_link(id, f.clone(), window, cx)
                     }
                     ViewEvent::Bell => {}
+                    ViewEvent::Restarted => this.on_flight_link(id, true, cx),
                     ViewEvent::PasteRequested {
                         text,
                         hidden,
@@ -21320,6 +21321,7 @@ impl Root {
             initial: String::new(),
             confirm_label: "Create group".into(),
             allow_empty: false,
+            shown: None,
             then: std::rc::Rc::new(move |raw, _window, cx| {
                 this.update(cx, |r, cx| {
                     let Some(clean) = crate::tab_label::clean_name(&raw) else {
@@ -21363,6 +21365,7 @@ impl Root {
             initial,
             confirm_label: "Rename".into(),
             allow_empty: false,
+            shown: None,
             then: std::rc::Rc::new(move |raw, _window, cx| {
                 this.update(cx, |r, cx| {
                     if let Some(clean) = crate::tab_label::clean_name(&raw)

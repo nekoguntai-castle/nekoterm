@@ -1068,6 +1068,11 @@ impl EditManager {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
+    /// Whether edit `id` is still open or being fetched.
+    pub fn has_id(&self, id: u64) -> bool {
+        self.sessions.iter().any(|s| s.id == id) || self.pending.values().any(|p| p.id == id)
+    }
+
     /// Allocate a unique owner-only snapshot path inside the current session directory.
     pub fn next_snapshot_path(&mut self, id: u64) -> PathBuf {
         self.dir_created = true;

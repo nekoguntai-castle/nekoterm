@@ -3248,6 +3248,7 @@ impl SettingsDialog {
             label: "Name of the copy".into(),
             initial: format!("{} copy", t.name),
             allow_empty: false,
+            shown: None,
             confirm_label: "Duplicate".into(),
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let id = id.clone();
@@ -3293,6 +3294,7 @@ impl SettingsDialog {
             label: "New name".into(),
             initial: t.name.clone(),
             allow_empty: false,
+            shown: None,
             confirm_label: "Rename".into(),
             then: std::rc::Rc::new(move |name, _w, cx| {
                 let id = id.clone();

@@ -278,8 +278,11 @@ fn a_rename_that_could_not_be_looked_at_offers_no_undo(cx: &mut TestAppContext) 
 #[gpui::test]
 fn closing_the_browser_stops_its_running_undo(cx: &mut TestAppContext) {
     let queue = TransferQueue::new(Default::default()).expect("queue");
-    let stop = Arc::new(AtomicBool::new(false));
-    let held = stop.clone();
+    let (stop, closed) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let held = (stop.clone(), closed.clone());
     let window = cx.add_window(move |_, cx| {
         let mut v = FilesView::new("host".into(), queue, false, None, cx);
         v.flight_stops.push(held);
@@ -290,4 +293,66 @@ fn closing_the_browser_stops_its_running_undo(cx: &mut TestAppContext) {
         .expect("close");
     cx.run_until_parked();
     assert!(stop.load(Ordering::Acquire));
+    assert!(closed.load(Ordering::Acquire), "it says why");
+}
+
+#[gpui::test]
+fn a_retried_transfer_belongs_to_the_terminal_of_its_first_run(cx: &mut TestAppContext) {
+    let Some((f, cx)) = fixture(cx) else {
+        return;
+    };
+    let first = f.view.read_with(cx, |v, _| v.flight_owner_for_test());
+    let missing = f.dir.path().join("missing");
+    let target = rp(&f.dir.path().join("target"));
+    f.view.update(cx, |v, cx| {
+        // A Files pane route names no terminal: only the batch itself remembers.
+        let batch = v.new_batch(StripRoute::FilesPane);
+        let info = ops::DestInfo {
+            at: ops::Where::Remote(target.clone()),
+            is_dir: false,
+        };
+        v.enqueue(
+            batch,
+            Direction::Upload,
+            "missing".into(),
+            Location::Local(missing),
+            Location::Remote(v.ep, target),
+            info,
+            cx,
+        );
+    });
+    let records = f.records.clone();
+    until(cx, |_| !records.borrow().is_empty());
+    let id = f.view.read_with(cx, |v, _| v.board.rows[0].id);
+    f.view.update(cx, |v, cx| {
+        v.set_flight_owner(Some(PaneId::alloc()));
+        v.retry(id, cx);
+    });
+    let records = f.records.clone();
+    until(cx, |_| records.borrow().len() > 1);
+    let owners: Vec<_> = f.records.borrow().iter().map(|r| r.owner).collect();
+    assert_eq!(owners, [first, first]);
+}
+
+#[gpui::test]
+fn owners_of_edits_that_are_gone_are_forgotten(cx: &mut TestAppContext) {
+    let Some((f, cx)) = fixture(cx) else {
+        return;
+    };
+    let file = f.dir.path().join("notes.txt");
+    std::fs::write(&file, "x").expect("write");
+    let data = f.dir.path().join("edits");
+    f.view.update(cx, |v, cx| {
+        v.edits = edit::EditManager::new(&data);
+        v.flight_edit_owners.insert(999, None);
+        v.begin_edit_download(
+            rp(&file),
+            b"notes.txt".to_vec(),
+            "notes.txt".into(),
+            None,
+            cx,
+        );
+        assert_eq!(v.flight_edit_owners.len(), 1);
+        assert!(!v.flight_edit_owners.contains_key(&999));
+    });
 }

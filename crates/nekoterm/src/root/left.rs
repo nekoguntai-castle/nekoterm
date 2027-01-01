@@ -2744,6 +2744,9 @@ impl Root {
             // an owner that stayed; this holds it).
             if d.owner.is_some_and(|(o, _)| self.ws.pane(o).is_none()) {
                 d.owner = None;
+                if let Some(f) = d.state.view.files(cx) {
+                    f.update(cx, |f, _| f.set_flight_owner(None));
+                }
             }
             match crate::tab_move::dock_arrival(self.dock_at(&d.host).is_some()) {
                 crate::tab_move::DockArrival::Install => {
@@ -2820,7 +2823,7 @@ impl Root {
 
     /// Drop what is kept per pane for panes that are gone (and places of a pane whose host is not
     /// the one it was kept for).
-    fn prune_pane_records(&mut self, cx: &gpui::App) {
+    fn prune_pane_records(&mut self, cx: &mut Context<Self>) {
         let live: Vec<(PaneId, files_toggle::HostKey)> = self
             .ws
             .panes()
@@ -2832,9 +2835,9 @@ impl Root {
         self.places.retain_live(&live);
         let alive = |id: &PaneId| live.iter().any(|(l, _)| l == id);
         self.follow.retain(alive);
-        for d in &mut self.docks {
-            if d.owner.is_some_and(|(o, _)| !alive(&o)) {
-                d.owner = None;
+        for i in 0..self.docks.len() {
+            if self.docks[i].owner.is_some_and(|(o, _)| !alive(&o)) {
+                self.set_dock_owner(i, None, cx);
             }
         }
     }

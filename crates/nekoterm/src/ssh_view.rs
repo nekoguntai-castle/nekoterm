@@ -4508,6 +4508,8 @@ impl SshView {
             ViewEvent::OpenLink(u) => cx.emit(SshEvent::OpenLink(u.clone())),
             ViewEvent::OpenFileLink(_) => {}
             ViewEvent::Bell => cx.emit(SshEvent::Bell),
+            // A local shell's: this view reports its own sessions.
+            ViewEvent::Restarted => {}
             ViewEvent::PasteRequested {
                 text,
                 hidden,

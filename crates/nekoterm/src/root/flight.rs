@@ -12,6 +12,8 @@ use crate::flight_recorder::{
 };
 use crate::flight_recorder_panel::FlightPanelEvent;
 
+pub(super) const QUICK_COMMAND_CHECK: &str = "Check this text for passwords before saving.";
+
 /// The Prod-Locks on when the undo question was asked.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct FlightLocks {
@@ -335,7 +337,7 @@ impl Root {
         .detach();
     }
 
-    fn ask_flight_quick_command(
+    pub(super) fn ask_flight_quick_command(
         &mut self,
         pane: PaneId,
         ids: Vec<u64>,
@@ -354,12 +356,18 @@ impl Root {
         };
         let this = cx.weak_entity();
         let label = crate::ui::display::display_text(&e.ctx.label, 60);
+        // No scrubber finds every password: the user sees what will be kept.
+        let shown = Some(app::ShownText {
+            note: QUICK_COMMAND_CHECK,
+            text: text.clone(),
+        });
         let spec = app::PromptSpec {
             title: "Save as Quick Command".into(),
             label: "Name:".into(),
             initial: format!("Runbook from {label}"),
             confirm_label: "Save".into(),
             allow_empty: false,
+            shown,
             then: Rc::new(move |name, window, cx| {
                 let text = text.clone();
                 let _ = this.update(cx, |r, cx| {

@@ -801,6 +801,7 @@ impl StreamView {
             ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
             ViewEvent::OpenFileLink(_) => {}
             ViewEvent::Bell => cx.emit(StreamEvent::Bell),
+            ViewEvent::Restarted => {}
             ViewEvent::PasteRequested {
                 text,
                 hidden,
