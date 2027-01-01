@@ -14,6 +14,8 @@ use crate::util::{new_id, now_ms};
 
 pub const DEFAULT_DARK_ID: &str = "builtin:neko-dark";
 pub const DEFAULT_LIGHT_ID: &str = "builtin:neko-light";
+pub const HIGH_CONTRAST_DARK_ID: &str = "builtin:high-contrast-dark";
+pub const HIGH_CONTRAST_LIGHT_ID: &str = "builtin:high-contrast-light";
 
 /// 8-bit sRGB colour, serialised as `"#rrggbb"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -490,6 +492,38 @@ const BUILTINS: &[B] = &[
         ansi: [
             0x282c34, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdcdfe4,
             0x5d677a, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xdcdfe4,
+        ],
+    },
+    B {
+        id: HIGH_CONTRAST_DARK_ID,
+        name: "High Contrast Dark",
+        source: "NekoTerm built-in WCAG AAA high-contrast dark theme",
+        light: false,
+        fg: 0xffffff,
+        bg: 0x000000,
+        cursor: 0xffffff,
+        cursor_text: Some(0x000000),
+        sel_bg: 0xffffff,
+        sel_fg: Some(0x000000),
+        ansi: [
+            0x000000, 0xff8585, 0x3ee67c, 0xffeb3b, 0x7cc4ff, 0xf29bff, 0x4de8f4, 0xffffff,
+            0xa8a8a8, 0xffa3a3, 0x7af2a2, 0xfff580, 0xa6d8ff, 0xf7bdff, 0x8ff3fa, 0xffffff,
+        ],
+    },
+    B {
+        id: HIGH_CONTRAST_LIGHT_ID,
+        name: "High Contrast Light",
+        source: "NekoTerm built-in WCAG AAA high-contrast light theme",
+        light: true,
+        fg: 0x000000,
+        bg: 0xffffff,
+        cursor: 0x000000,
+        cursor_text: Some(0xffffff),
+        sel_bg: 0x000000,
+        sel_fg: Some(0xffffff),
+        ansi: [
+            0x000000, 0xa40000, 0x005f1f, 0x6b4400, 0x003c9e, 0x7a007a, 0x005566, 0x4a4a4a,
+            0x525252, 0x8f0000, 0x004d18, 0x593800, 0x002e7a, 0x610061, 0x004452, 0xffffff,
         ],
     },
 ];

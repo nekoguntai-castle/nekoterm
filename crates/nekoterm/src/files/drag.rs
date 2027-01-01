@@ -33,6 +33,12 @@ pub enum Plan {
         items: Vec<(Vec<u8>, FileType)>,
         into: PathBuf,
     },
+    /// Remote browser A -> Remote browser B direct SFTP-to-SFTP copy.
+    RemoteCopy {
+        from: RemotePath,
+        items: Vec<(Vec<u8>, FileType)>,
+        into: RemotePath,
+    },
     /// Nothing happens (same side, nothing dragged); the text is for a toast, or empty.
     Nothing(&'static str),
 }
@@ -84,6 +90,39 @@ pub fn plan(from: &Place, items: &[Item], onto: &Place) -> Plan {
                     into: into.clone(),
                 }
             }
+        }
+    }
+}
+
+/// Plan a drop between two remote file browsers identified by distinct `from_owner` / `onto_owner`.
+/// Same-browser drops return `Plan::Nothing`; distinct browsers return `Plan::RemoteCopy`.
+pub fn plan_remote_copy(
+    from_owner: u64,
+    from: &RemotePath,
+    items: &[Item],
+    onto_owner: u64,
+    onto: &RemotePath,
+) -> Plan {
+    if items.is_empty() {
+        return Plan::Nothing("");
+    }
+    if from_owner == onto_owner {
+        return Plan::Nothing(
+            "Drop onto another server's file browser or local folder to copy. Moving inside one browser is not supported.",
+        );
+    }
+    let clean: Vec<(Vec<u8>, FileType)> = items
+        .iter()
+        .filter(|i| plain_name(&i.raw))
+        .map(|i| (i.raw.clone(), i.kind))
+        .collect();
+    if clean.is_empty() {
+        Plan::Nothing("Those names cannot be copied.")
+    } else {
+        Plan::RemoteCopy {
+            from: from.clone(),
+            items: clean,
+            into: onto.clone(),
         }
     }
 }
@@ -289,5 +328,33 @@ mod tests {
         assert_eq!(label("a", 1), "a");
         assert_eq!(label("a", 3), "a and 2 more");
         assert_eq!(label("a", 0), "");
+    }
+
+    #[test]
+    fn remote_to_remote_copy_requires_distinct_browsers_and_clean_names() {
+        let same = plan_remote_copy(
+            1,
+            &RemotePath::new("/src"),
+            &[it("a.txt", FileType::File)],
+            1,
+            &RemotePath::new("/dst"),
+        );
+        assert!(matches!(same, Plan::Nothing(t) if !t.is_empty()));
+
+        let cross = plan_remote_copy(
+            1,
+            &RemotePath::new("/src"),
+            &[it("..", FileType::Dir), it("a.txt", FileType::File)],
+            2,
+            &RemotePath::new("/dst"),
+        );
+        assert_eq!(
+            cross,
+            Plan::RemoteCopy {
+                from: RemotePath::new("/src"),
+                items: vec![(b"a.txt".to_vec(), FileType::File)],
+                into: RemotePath::new("/dst"),
+            }
+        );
     }
 }

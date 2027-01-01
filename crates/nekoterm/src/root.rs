@@ -1758,6 +1758,9 @@ pub struct Root {
     /// does not persist transient creation geometry.
     bounds_settled: bool,
     bounds_settle_task: Option<Task<()>>,
+    /// Last observed effective high-contrast state (used to refresh palette & panes when the OS
+    /// high-contrast setting flips while a window is inactive).
+    last_high_contrast: bool,
     bounds_save_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -2214,6 +2217,10 @@ impl Root {
         })
         .detach();
         let toolbar_cfg = Arc::new(nekoterm_store::toolbar::load_from_settings(&settings));
+        let initial_hc = crate::readable::high_contrast_effective(
+            &settings,
+            nekoterm_core::platform::high_contrast(),
+        );
         let mut root = Root {
             window_id,
             ws: Workspace::default(),
@@ -2422,6 +2429,7 @@ impl Root {
             closing_window: false,
             bounds_settled: false,
             bounds_settle_task: None,
+            last_high_contrast: initial_hc,
             bounds_save_task: None,
             _subs: Vec::new(),
             _tasks: Vec::new(),
@@ -3929,6 +3937,9 @@ impl Root {
                     SshEvent::FilesLocalChanged(p) => {
                         this.refresh_local_if_affected(p, cx);
                     }
+                    SshEvent::FilesCopyToServer(req) => {
+                        this.open_server_copy_dialog(req.clone(), window, cx);
+                    }
                     SshEvent::FirewallBlocked {
                         line,
                         hit,
@@ -4929,6 +4940,7 @@ impl Root {
             self.sidebar_pref = v;
             self.apply_sidebar_shown(window, cx);
         }
+        self.sync_accessibility_globals(cx);
         self.refresh_palette(window, cx);
         self.refresh_toolbar_refs(cx);
         self.measured.set(None);
@@ -5029,10 +5041,15 @@ impl Root {
         // The chrome follows the saved theme; a preview shows on the active terminal only.
         let id = appearance::chrome_theme_id(&self.settings);
         let t = appearance::find_theme(&self.themes, &id);
+        let os_hc = nekoterm_core::platform::high_contrast();
+        let hc = crate::readable::high_contrast_effective(&self.settings, os_hc);
+        self.last_high_contrast = hc;
         // The see-through state follows the window, not the theme (`sync_chrome_alpha`).
         let (chrome_alpha, ground_alpha) = (self.palette.chrome_alpha, self.palette.ground_alpha);
-        self.palette = Palette::from_theme(t);
-        self.palette.set_see_through(chrome_alpha, ground_alpha);
+        self.palette = crate::window_hub::effective_palette(t, &self.settings, os_hc);
+        if !hc {
+            self.palette.set_see_through(chrome_alpha, ground_alpha);
+        }
         self.follow_focus_visible(cx);
         self.look_gen += 1;
         if self.owns_window_globals(window, cx) {
@@ -5167,14 +5184,41 @@ impl Root {
             + usize::from(self.toolbar_editor.is_some())
     }
 
+    fn sync_accessibility_globals(&mut self, cx: &mut Context<Self>) -> bool {
+        let reduced = crate::readable::reduced_motion_effective(
+            &self.settings,
+            nekoterm_core::platform::reduce_motion(),
+        );
+        let hc = crate::readable::high_contrast_effective(
+            &self.settings,
+            nekoterm_core::platform::high_contrast(),
+        );
+        let always_ring = crate::readable::always_show_focus_ring(&self.settings) || hc;
+        let was_always = crate::ui::palette::always_show_focus_ring();
+        crate::ui::motion::set_reduced(reduced);
+        crate::ui::palette::set_always_show_focus_ring(always_ring);
+        if always_ring {
+            self.set_focus_visible(true, cx);
+        } else if was_always {
+            self.set_focus_visible(false, cx);
+        }
+        hc
+    }
+
     /// Re-apply this window's single-instance globals when this window becomes active so
     /// background windows cannot leave stale `WindowStatus`/palette values. (The keyboard gate is
     /// not one of them: every window has its own, `publish_gate`.)
     pub(crate) fn sync_window_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.publish_gate(window, cx);
-        // The OS motion setting (Windows: Animation effects), read again whenever a window
-        // becomes active, so a change is picked up when the user comes back.
-        crate::ui::motion::set_reduced(nekoterm_core::platform::reduce_motion());
+        // Re-read OS motion / high-contrast settings whenever a window becomes active so changes
+        // are picked up when the user comes back.
+        let hc = self.sync_accessibility_globals(cx);
+        let hc_changed = hc != self.last_high_contrast;
+        if hc_changed {
+            self.last_high_contrast = hc;
+            self.refresh_palette(window, cx);
+            self.apply_to_panes(window, cx);
+        }
         if !self.owns_window_globals(window, cx) {
             return;
         }
@@ -9039,6 +9083,14 @@ impl Root {
         if self.closing_window || crate::window_hub::is_quitting(cx) {
             return;
         }
+        if crate::tray::should_minimize_to_tray(
+            crate::visor::minimize_to_tray(&self.settings),
+            crate::window_hub::tray_active(cx),
+            crate::window_hub::is_quitting(cx),
+        ) {
+            crate::window_hub::hide_window_to_tray(window, cx);
+            return;
+        }
         let wid = self.window_id;
         if crate::window_hub::is_last_window(wid, cx) {
             cx.defer(move |cx| {
@@ -12618,6 +12670,11 @@ impl Root {
             Action::ToggleAsciinemaRecord => self.toggle_asciinema_record(window, cx),
             Action::ExportAsciinema => self.export_asciinema(window, cx),
             Action::OpenCastReplay => self.open_cast_replay_picker(window, cx),
+            Action::ToggleVisor => {
+                cx.defer(|cx| {
+                    let _ = crate::window_hub::toggle_visor(cx);
+                });
+            }
             Action::ClearScrollback => self.clear_scrollback_active(cx),
             Action::SaveOutputText => self.save_output_text(cx),
             Action::SerialToggleDtr => self.with_stream(cx, |v, cx| v.toggle_dtr(cx)),
@@ -16200,6 +16257,244 @@ impl Root {
         for (f, info) in locks {
             f.update(cx, |v, cx| v.set_prod_lock(info, cx));
         }
+    }
+
+    /// Collect all live connected remote `FilesView`s in this window (excluding `exclude_owner`)
+    /// as destination candidates for direct SFTP server-to-server copy.
+    fn collect_remote_copy_targets(
+        &self,
+        exclude_owner: u64,
+        cx: &gpui::App,
+    ) -> Vec<crate::files::server_copy::RemoteCopyTarget> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut push_view = |f: Entity<crate::files::FilesView>| {
+            let fv = f.read(cx);
+            let oid = fv.owner_id();
+            if oid == exclude_owner || !seen.insert(oid) {
+                return;
+            }
+            if let Some(target) = fv.copy_target_info(f.downgrade()) {
+                out.push(target);
+            }
+        };
+        for (_, ps) in self.ws.panes() {
+            if let Pane::Ssh(v) = &ps.view
+                && let Some(f) = v.read(cx).files_view()
+            {
+                push_view(f);
+            }
+        }
+        for d in &self.docks {
+            if let Some(f) = d.state.view.files(cx) {
+                push_view(f);
+            }
+        }
+        out
+    }
+
+    /// Open the remote-to-remote copy destination modal and stream selected items directly from
+    /// source SFTP client to destination SFTP client via `run_transfer_with` (zero local temp files).
+    pub(super) fn open_server_copy_dialog(
+        &mut self,
+        req: crate::files::CopyToServerRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self.collect_remote_copy_targets(req.src_owner, cx);
+        if targets.is_empty() {
+            self.toast(
+                ToastLevel::Info,
+                "Open another connected server's Files view first to copy between servers.".into(),
+                cx,
+            );
+            return;
+        }
+        let (initial_idx, initial_dest) = match &req.preferred_target {
+            Some((oid, dir)) => match targets.iter().position(|t| t.owner_id == *oid) {
+                Some(i) => (i, Some(dir.clone())),
+                None => (0, None),
+            },
+            None => (0, None),
+        };
+        let count = req.items.len();
+        let summary = if count == 1 {
+            format!(
+                "Copy \"{}\" from {}",
+                crate::files::model::safe_text(&req.items[0].0),
+                crate::ui::display::display_text(&req.src_label, 60)
+            )
+        } else {
+            format!(
+                "Copy {count} items from {}",
+                crate::ui::display::display_text(&req.src_label, 60)
+            )
+        };
+        let targets_for_run = targets.clone();
+        let dialog = cx.new(|cx| {
+            crate::files::server_copy::ServerCopyDialog::new(
+                summary,
+                targets,
+                initial_idx,
+                initial_dest,
+                cx,
+            )
+        });
+        let focus = dialog.read(cx).focus_handle(cx);
+        let modal_id = self.push_custom_modal(dialog.clone().into(), focus, None, window, cx);
+        let sub = cx.subscribe_in(
+            &dialog,
+            window,
+            move |this, _d, ev: &crate::files::server_copy::ServerCopyEvent, window, cx| {
+                this.remove_modal(modal_id, window, cx);
+                let crate::files::server_copy::ServerCopyEvent::Copy {
+                    target_idx,
+                    dest_dir,
+                    confirmed_for_prod,
+                } = ev
+                else {
+                    return;
+                };
+                let Some(target) = targets_for_run.get(*target_idx).cloned() else {
+                    return;
+                };
+                // Fail closed if the destination view closed or disconnected while the modal was open.
+                let Some(dest_view) = target.view.upgrade() else {
+                    this.toast(
+                        ToastLevel::Warning,
+                        "Destination file browser was closed; copy cancelled.".into(),
+                        cx,
+                    );
+                    return;
+                };
+                if dest_view.read(cx).current_client().is_none() {
+                    this.toast(
+                        ToastLevel::Warning,
+                        "Destination server disconnected; copy cancelled.".into(),
+                        cx,
+                    );
+                    return;
+                }
+                // Re-check Prod-Lock on the live destination view (mid-dialog TOCTOU guard).
+                let live_prod = dest_view.read(cx).is_prod_locked();
+                if crate::files::dialogs::prod_lock_mid_dialog_aborted(
+                    *confirmed_for_prod,
+                    live_prod,
+                ) {
+                    this.toast(
+                        ToastLevel::Warning,
+                        "Destination became Production-locked while the dialog was open; copy cancelled."
+                            .into(),
+                        cx,
+                    );
+                    return;
+                }
+                this.start_remote_to_remote_copy(req.clone(), target, dest_dir.clone(), cx);
+            },
+        );
+        if let Some(m) = self.modals.iter_mut().find(|m| m.id == modal_id) {
+            m._sub = Some(sub);
+        }
+        cx.notify();
+    }
+
+    fn start_remote_to_remote_copy(
+        &mut self,
+        req: crate::files::CopyToServerRequest,
+        target: crate::files::server_copy::RemoteCopyTarget,
+        dest_dir: nekoterm_core::ssh::sftp::RemotePath,
+        cx: &mut Context<Self>,
+    ) {
+        let count = req.items.len();
+        let dst_label = crate::ui::display::display_text(&target.label, 60);
+        self.toast(
+            ToastLevel::Info,
+            format!(
+                "Copying {count} item{} directly to {dst_label}...",
+                if count == 1 { "" } else { "s" }
+            ),
+            cx,
+        );
+
+        let src_client = req.src_client.clone();
+        let dst_client = target.client.clone();
+        let from_dir = req.from_dir.clone();
+        let items = req.items.clone();
+        let dest_view = target.view.clone();
+
+        let Ok(job) = nekoterm_core::ssh::runtime::spawn(async move {
+            use nekoterm_core::ssh::sftp::{
+                ConflictPolicy, ControlToken, Place, RemoteNames, TransferHooks, TransferOptions,
+                run_transfer_with,
+            };
+            let mut ok_count = 0usize;
+            let mut first_err: Option<String> = None;
+            for (raw_name, _kind) in items {
+                let src = Place::Remote(src_client.clone(), from_dir.join(&raw_name));
+                let dst = Place::Remote(dst_client.clone(), dest_dir.join(&raw_name));
+                let opts = TransferOptions {
+                    conflict: ConflictPolicy::Rename,
+                    remote_to_remote_names: RemoteNames::Sanitize,
+                    ..TransferOptions::default()
+                };
+                match run_transfer_with(
+                    &src,
+                    &dst,
+                    opts,
+                    ControlToken::new(),
+                    TransferHooks::default(),
+                )
+                .await
+                {
+                    Ok(_) => ok_count += 1,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+            (ok_count, first_err)
+        }) else {
+            self.toast(
+                ToastLevel::Error,
+                "Background SSH runtime is unavailable.".into(),
+                cx,
+            );
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(job).await;
+            let _ = this.update(cx, |root, cx| {
+                if let Some(dv) = dest_view.upgrade() {
+                    dv.update(cx, |v, cx| v.refresh(cx));
+                }
+                match res {
+                    Ok((ok_count, None)) => root.toast(
+                        ToastLevel::Success,
+                        format!(
+                            "Copied {ok_count} item{} to {dst_label}.",
+                            if ok_count == 1 { "" } else { "s" }
+                        ),
+                        cx,
+                    ),
+                    Ok((ok_count, Some(err))) => root.toast(
+                        ToastLevel::Warning,
+                        format!(
+                            "Copied {ok_count} of {count} items to {dst_label} (error: {err})."
+                        ),
+                        cx,
+                    ),
+                    Err(_) => root.toast(
+                        ToastLevel::Error,
+                        "Server-to-server copy was interrupted.".into(),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Fail-closed check when bookmark/profile labels or settings change while a broadcast is

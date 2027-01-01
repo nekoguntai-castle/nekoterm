@@ -25,8 +25,12 @@ pub enum Choice {
     /// A folder: go into it.
     Open,
     Preview,
+    QuickEdit,
     Edit,
     Download,
+    CopyToServer,
+    CompressTarGz,
+    ExtractArchive,
     Permissions,
     CreateSymlink,
     Rename,
@@ -40,8 +44,12 @@ impl Choice {
         match self {
             Choice::Open => "open",
             Choice::Preview => "preview",
+            Choice::QuickEdit => "quick_edit",
             Choice::Edit => "edit",
             Choice::Download => "download",
+            Choice::CopyToServer => "copy_to_server",
+            Choice::CompressTarGz => "compress_targz",
+            Choice::ExtractArchive => "extract_archive",
             Choice::Permissions => "permissions",
             Choice::CreateSymlink => "symlink",
             Choice::Rename => "rename",
@@ -55,8 +63,12 @@ impl Choice {
         [
             Choice::Open,
             Choice::Preview,
+            Choice::QuickEdit,
             Choice::Edit,
             Choice::Download,
+            Choice::CopyToServer,
+            Choice::CompressTarGz,
+            Choice::ExtractArchive,
             Choice::Permissions,
             Choice::CreateSymlink,
             Choice::Rename,
@@ -69,17 +81,32 @@ impl Choice {
     }
 }
 
-/// The entries of the remote browser's row menu. `picked` is how many rows are selected (the
-/// row clicked included), `kind` what the clicked row is, `connected` whether the server is
-/// reachable (only Copy path and Properties work offline), `allow_edit` whether local editing is
-/// permitted (disabled in Private tabs).
+/// The entries of the remote browser's row menu (non-archive convenience wrapper).
+#[cfg(test)]
 pub fn remote_items(
     kind: FileType,
     picked: usize,
     connected: bool,
     allow_edit: bool,
 ) -> Vec<MenuItem> {
+    remote_items_for_name(kind, b"", picked, connected, allow_edit)
+}
+
+/// The entries of the remote browser's row menu, capped to at most 12 rows for any selection.
+/// `picked` is how many rows are selected (the clicked row included), `kind` is the clicked row's
+/// type, `name` is its raw filename (used to offer archive extraction for `.tar.gz`/`.tgz`/`.tar`),
+/// `connected` is whether the server is reachable, and `allow_edit` is whether external local
+/// editing is permitted (disabled in Private tabs; built-in editing stays available).
+pub fn remote_items_for_name(
+    kind: FileType,
+    name: &[u8],
+    picked: usize,
+    connected: bool,
+    allow_edit: bool,
+) -> Vec<MenuItem> {
     let one = picked == 1;
+    let is_archive =
+        one && kind == FileType::File && nekoterm_core::ssh::sftp::is_archive_name(name);
     let mut v = Vec::new();
     if one && kind == FileType::Dir {
         v.push(MenuItem::new(Choice::Open.id(), "Open").enabled(connected));
@@ -91,13 +118,26 @@ pub fn remote_items(
                 .enabled(connected),
         );
     }
-    if one && kind == FileType::File {
+    if is_archive {
+        v.push(MenuItem::new(Choice::ExtractArchive.id(), "Extract here...").enabled(connected));
+    } else if one && kind == FileType::File {
+        v.push(MenuItem::new(Choice::QuickEdit.id(), "Edit in NekoTerm...").enabled(connected));
         v.push(
             MenuItem::new(Choice::Edit.id(), "Edit in local editor")
                 .enabled(connected && allow_edit),
         );
     }
     v.push(MenuItem::new(Choice::Download.id(), "Download...").enabled(connected));
+    v.push(
+        MenuItem::new(Choice::CopyToServer.id(), "Copy to another server...")
+            .enabled(connected && picked > 0),
+    );
+    if !is_archive && (picked > 1 || matches!(kind, FileType::File | FileType::Dir)) {
+        v.push(
+            MenuItem::new(Choice::CompressTarGz.id(), "Compress to .tar.gz...")
+                .enabled(connected && picked > 0),
+        );
+    }
     v.push(
         MenuItem::new(Choice::Permissions.id(), "Permissions...")
             .enabled(connected && one && matches!(kind, FileType::File | FileType::Dir)),
@@ -119,6 +159,7 @@ pub fn remote_items(
     );
     v.push(MenuItem::new(Choice::CopyPath.id(), "Copy path").separator());
     v.push(MenuItem::new(Choice::Properties.id(), "Properties").enabled(one));
+    debug_assert!(v.len() <= 12, "remote menu exceeded 12 rows: {}", v.len());
     v
 }
 
@@ -221,12 +262,16 @@ mod tests {
     #[test]
     fn one_file_gets_preview_edit_download_permissions_rename_delete_copy_and_properties() {
         let v = remote_items(FileType::File, 1, true, true);
+        assert!(v.len() <= 12, "len={}", v.len());
         assert_eq!(
             ids(&v),
             [
                 "preview",
+                "quick_edit",
                 "edit",
                 "download",
+                "copy_to_server",
+                "compress_targz",
                 "permissions",
                 "symlink",
                 "rename",
@@ -239,21 +284,33 @@ mod tests {
         let preview_item = v.iter().find(|i| i.id == "preview").expect("preview");
         assert_eq!(preview_item.shortcut.as_deref(), Some("Space"));
 
-        // Private mode disables local editing (writes temp files), but keeps read-only Quick Preview enabled.
+        // Private mode disables local editing (writes temp files), but keeps Quick Preview and
+        // in-memory built-in editing enabled.
         let priv_v = remote_items(FileType::File, 1, true, false);
         assert!(enabled(&priv_v, "preview"));
+        assert!(enabled(&priv_v, "quick_edit"));
         assert!(!enabled(&priv_v, "edit"));
+
+        // Archive file offers Extract here... instead of text editors, staying <= 12 rows.
+        let arch = remote_items_for_name(FileType::File, b"release.tar.gz", 1, true, true);
+        assert!(arch.len() <= 12, "arch len={}", arch.len());
+        assert!(enabled(&arch, "extract_archive"));
+        assert!(!ids(&arch).contains(&"quick_edit"));
+        assert!(!ids(&arch).contains(&"edit"));
     }
 
     #[test]
     fn a_folder_gets_open_and_permissions_without_preview_or_edit() {
         let v = remote_items(FileType::Dir, 1, true, true);
+        assert!(v.len() <= 12, "len={}", v.len());
         assert_eq!(ids(&v)[0], "open");
         assert!(!ids(&v).contains(&"preview"));
         assert!(!ids(&v).contains(&"edit"));
+        assert!(enabled(&v, "copy_to_server"));
+        assert!(enabled(&v, "compress_targz"));
         assert!(enabled(&v, "permissions"));
         assert!(enabled(&v, "symlink"));
-        assert_eq!(v.len(), 8);
+        assert_eq!(v.len(), 10);
     }
 
     #[test]
@@ -332,6 +389,7 @@ mod tests {
         for i in remote_items(FileType::Dir, 1, true, true)
             .iter()
             .chain(remote_items(FileType::File, 1, true, true).iter())
+            .chain(remote_items_for_name(FileType::File, b"a.tar.gz", 1, true, true).iter())
             .chain(local_items(FileType::Dir, 1, true).iter())
         {
             assert!(Choice::parse(&i.id).is_some(), "{}", i.id);

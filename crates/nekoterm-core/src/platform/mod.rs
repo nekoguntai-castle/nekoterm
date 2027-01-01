@@ -23,8 +23,10 @@ use std::path::{Path, PathBuf};
 
 pub mod backdrop;
 pub mod owned_window;
+pub mod tray;
 #[cfg(unix)]
 mod unix;
+pub mod window_vis;
 #[cfg(unix)]
 use unix as os;
 #[cfg(windows)]
@@ -52,8 +54,8 @@ pub struct KeychainNames {
 }
 
 /// Whether the app should keep motion down (no fades): the OS's own setting (Windows: Animation
-/// effects off), or `NEKOTERM_REDUCE_MOTION` set to anything but empty or `0` (the end-to-end
-/// scripts set it, so a screenshot never catches a dialog halfway in).
+/// effects off, Unix: `GTK_ENABLE_ANIMATIONS=0`), or `NEKOTERM_REDUCE_MOTION` set to anything
+/// but empty or `0` (the end-to-end scripts set it, so a screenshot never catches a dialog halfway in).
 pub fn reduce_motion() -> bool {
     reduce_motion_from(std::env::var_os("NEKOTERM_REDUCE_MOTION").as_deref())
         || os::system_reduce_motion()
@@ -61,6 +63,19 @@ pub fn reduce_motion() -> bool {
 
 /// The environment half of [`reduce_motion`]. Pure.
 pub fn reduce_motion_from(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Whether the OS asks for high-contrast chrome and terminal colours: the OS's own setting
+/// (Windows: `SPI_GETHIGHCONTRAST`, Unix: `GTK_THEME` containing `HighContrast`), or
+/// `NEKOTERM_HIGH_CONTRAST` set to anything but empty or `0`.
+pub fn high_contrast() -> bool {
+    high_contrast_from(std::env::var_os("NEKOTERM_HIGH_CONTRAST").as_deref())
+        || os::system_high_contrast()
+}
+
+/// The environment half of [`high_contrast`]. Pure.
+pub fn high_contrast_from(env: Option<&std::ffi::OsStr>) -> bool {
     env.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
@@ -1184,6 +1199,16 @@ mod tests {
         assert!(!reduce_motion_from(Some(OsStr::new("0"))));
         assert!(reduce_motion_from(Some(OsStr::new("1"))));
         assert!(reduce_motion_from(Some(OsStr::new("yes"))));
+    }
+
+    #[test]
+    fn the_high_contrast_variable_is_off_when_unset_empty_or_zero() {
+        use std::ffi::OsStr;
+        assert!(!high_contrast_from(None));
+        assert!(!high_contrast_from(Some(OsStr::new(""))));
+        assert!(!high_contrast_from(Some(OsStr::new("0"))));
+        assert!(high_contrast_from(Some(OsStr::new("1"))));
+        assert!(high_contrast_from(Some(OsStr::new("true"))));
     }
 
     #[test]

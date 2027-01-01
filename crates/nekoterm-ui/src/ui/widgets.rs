@@ -309,6 +309,7 @@ pub struct Btn<'a> {
     label: SharedString,
     kind: ButtonKind,
     enabled: bool,
+    a11y: Option<crate::ui::a11y::A11yProps>,
     p: &'a Palette,
 }
 
@@ -324,6 +325,7 @@ impl<'a> Btn<'a> {
             label: label.into(),
             kind,
             enabled: true,
+            a11y: None,
             p,
         }
     }
@@ -355,6 +357,18 @@ impl<'a> Btn<'a> {
         self.enabled = enabled;
         self
     }
+    /// Attach explicit semantic accessibility properties (defaults to Button role + label).
+    pub fn a11y(mut self, props: crate::ui::a11y::A11yProps) -> Self {
+        self.a11y = Some(props);
+        self
+    }
+    /// Resolved semantic accessibility metadata for this button.
+    pub fn a11y_props(&self) -> crate::ui::a11y::A11yProps {
+        self.a11y
+            .clone()
+            .unwrap_or_else(|| crate::ui::a11y::A11yProps::button(self.label.clone()))
+            .disabled(!self.enabled)
+    }
     /// Build the button with its click handler.
     pub fn on(
         self,
@@ -369,6 +383,15 @@ impl<'a> Btn<'a> {
             on_click,
         )
     }
+}
+
+/// Semantic accessibility metadata for a [`checkbox`] widget.
+pub fn checkbox_a11y(
+    label: impl Into<SharedString>,
+    checked: bool,
+    enabled: bool,
+) -> crate::ui::a11y::A11yProps {
+    crate::ui::a11y::A11yProps::checkbox(label, checked).disabled(!enabled)
 }
 
 /// Check box with a label. `checked` is the owner's state; the click handler flips it.

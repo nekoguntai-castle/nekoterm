@@ -12,7 +12,7 @@ path = "src/lib.rs"
 default = ["telnet", "serial"]
 
 # SSH client sessions (russh). Enabled by the GUI; adds a shared tokio runtime.
-ssh = ["dep:unicode-normalization", "dep:russh", "dep:getrandom", "dep:rand", "dep:serde", "dep:zeroize", "dep:hmac", "dep:sha1", "dep:sha2", "dep:futures-util",
+ssh = ["dep:unicode-normalization", "dep:russh", "dep:getrandom", "dep:rand", "dep:serde", "dep:zeroize", "dep:hmac", "dep:sha1", "dep:sha2", "dep:futures-util", "dep:flate2",
        "tokio/rt-multi-thread", "tokio/net", "tokio/io-util", "tokio/time", "tokio/macros", "tokio/process", "tokio/fs"]
 
 # Test-only trace of the SSH connection pool's transitions (src/ssh/pool/trace.rs), written as JSON lines to the file named by
@@ -114,6 +114,10 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# StatusNotifierItem D-Bus service for the system tray (platform/tray/linux.rs); already in Cargo.lock via nekoterm-store/keyring.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Wdk_System_SystemServices",
@@ -137,7 +141,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -144,10 +144,12 @@ mod transfer_strip_view;
 mod transfers_data;
 mod transfers_panel;
 mod transfers_view;
+mod tray;
 mod triggers_ui;
 mod update;
 mod view;
 mod view_window;
+mod visor;
 mod watch_only;
 mod welcome;
 mod whats_new;
@@ -248,6 +250,7 @@ pub fn run() -> std::process::ExitCode {
     let mut stream_texts: Vec<String> = Vec::new();
     let mut opens: Vec<deep_link::Open> = Vec::new();
     let mut new_window = false;
+    let mut toggle_visor = false;
     // `std::env::args()` panics on an argument that is not valid Unicode (Explorer "Open in
     // NekoTerm here" on a folder name with an unpaired surrogate): refuse it with a message.
     let mut argv: Vec<String> = match args_as_text(std::env::args_os().skip(1)) {
@@ -289,9 +292,11 @@ pub fn run() -> std::process::ExitCode {
             Ok(cli::Cli::Run {
                 open,
                 new_window: nw,
+                toggle_visor: tv,
             }) => {
                 opens.extend(open.map(resolve_open_dir));
                 new_window = nw;
+                toggle_visor = tv;
             }
             Err(e) => {
                 eprintln!("nekoterm: {e}");
@@ -375,6 +380,7 @@ pub fn run() -> std::process::ExitCode {
             stream: stream_texts,
             open: opens,
             new_window,
+            toggle_visor,
         };
         match dir.map(|d| single_instance::acquire(&d, &ask)) {
             Ok(single_instance::Outcome::Primary(mut g)) => {
@@ -461,7 +467,12 @@ pub fn run() -> std::process::ExitCode {
             selftest_dir.is_some(),
             cx,
         );
-        let Some(root) = window_hub::open_new_window(initial, cx) else {
+        let root = if toggle_visor && initial.is_empty() && selftest_dir.is_none() {
+            window_hub::toggle_visor(cx)
+        } else {
+            window_hub::open_new_window(initial, cx)
+        };
+        let Some(root) = root else {
             failed_in.store(true, std::sync::atomic::Ordering::SeqCst);
             cx.quit();
             return;

@@ -132,6 +132,8 @@ pub enum Action {
     NewTab,
     /// Open a new OS window.
     NewWindow,
+    /// Toggle the top-anchored drop-down visor terminal window.
+    ToggleVisor,
     /// Move the active tab into a new OS window.
     MoveTabToNewWindow,
     /// Put the shown tab beside another tab, as a split on its right (asks which tab when there
@@ -1188,6 +1190,7 @@ pub const KINDS: &[KindInfo] = &[
     plain("toggle_asciinema_record", "Record terminal (.cast)", &[]),
     plain("export_asciinema", "Export recording (.cast)...", &[]),
     plain("open_cast_replay", "Open recording...", &[]),
+    plain("toggle_visor", "Toggle drop-down visor", &[]),
     plain("manage_triggers", "Highlights & triggers...", &[]),
     plain("generate_ssh_key", "Generate SSH key...", &[]),
     plain("containers", "Containers (Docker / Kubernetes)...", &[]),
@@ -1734,6 +1737,7 @@ impl Action {
             Action::ToggleAsciinemaRecord => ("toggle_asciinema_record", vec![]),
             Action::ExportAsciinema => ("export_asciinema", vec![]),
             Action::OpenCastReplay => ("open_cast_replay", vec![]),
+            Action::ToggleVisor => ("toggle_visor", vec![]),
             Action::ManageTriggers => ("manage_triggers", vec![]),
             Action::GenerateSshKey => ("generate_ssh_key", vec![]),
             Action::Containers => ("containers", vec![]),
@@ -1785,6 +1789,7 @@ impl Action {
                 | Action::ToggleAsciinemaRecord
                 | Action::ExportAsciinema
                 | Action::OpenCastReplay
+                | Action::ToggleVisor
                 | Action::SaveOutputText
                 | Action::SaveLayout
                 | Action::PortForwards
@@ -2233,6 +2238,7 @@ fn build(kind: &'static KindInfo, given: Vec<(String, String)>) -> Result<Action
         "toggle_asciinema_record" => Action::ToggleAsciinemaRecord,
         "export_asciinema" => Action::ExportAsciinema,
         "open_cast_replay" => Action::OpenCastReplay,
+        "toggle_visor" => Action::ToggleVisor,
         "manage_triggers" => Action::ManageTriggers,
         "generate_ssh_key" => Action::GenerateSshKey,
         "containers" => Action::Containers,
@@ -4558,9 +4564,10 @@ mod tests {
                 Action::AssignTabGroup => 108,
                 Action::ToggleVerticalTabs => 109,
                 Action::OpenCastReplay => 110,
+                Action::ToggleVisor => 111,
             }
         }
-        const VARIANTS: usize = 111;
+        const VARIANTS: usize = 112;
         assert_eq!(KINDS.len(), VARIANTS, "one KINDS row per Action variant");
         // Each row builds an action (so `build` has an arm), whose `parts` names the same row
         // and which is a different variant from every other row's.
@@ -4947,6 +4954,7 @@ mod tests {
                 | Action::ToggleAsciinemaRecord
                 | Action::ExportAsciinema
                 | Action::OpenCastReplay
+                | Action::ToggleVisor
                 | Action::ManageTriggers
                 | Action::GenerateSshKey
                 | Action::Containers

@@ -275,6 +275,13 @@ pub struct AppRuntime {
     pub(crate) mcp_bridge: crate::mcp_bridge::BridgeRuntime,
     pub mcp_clients: Arc<nekoterm_core::mcp::McpClientManager>,
     mcp_idle_task: Option<Task<()>>,
+    /// Top-anchored drop-down visor window id and visibility state (`crate::visor`).
+    pub visor_window: Option<WindowId>,
+    pub visor_visible: bool,
+    /// Desktop system tray handle (`None` in headless CI, tests, or unsupported OS).
+    tray: Option<crate::tray::TrayController>,
+    /// Windows hidden to the system tray (restored on tray click).
+    tray_hidden_windows: std::collections::HashSet<WindowId>,
     _subs: Vec<gpui::Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -285,7 +292,11 @@ impl Default for AppRuntime {
     fn default() -> Self {
         let settings = Arc::new(AppSettings::default());
         let themes = Arc::new(nekoterm_store::theme::builtin_themes());
-        let palette = Palette::from_theme(&themes[0]);
+        let palette = effective_palette(
+            &themes[0],
+            &settings,
+            nekoterm_core::platform::high_contrast(),
+        );
         let keymap = Keymap::from_overrides(&settings.keybindings);
         AppRuntime {
             registry: RegistryModel::default(),
@@ -329,9 +340,28 @@ impl Default for AppRuntime {
             mcp_bridge: crate::mcp_bridge::BridgeRuntime::default(),
             mcp_clients: Arc::new(nekoterm_core::mcp::McpClientManager::new()),
             mcp_idle_task: None,
+            visor_window: None,
+            visor_visible: false,
+            tray: None,
+            tray_hidden_windows: std::collections::HashSet::new(),
             _subs: Vec::new(),
             _tasks: Vec::new(),
         }
+    }
+}
+
+/// Build the effective chrome [`Palette`] for `theme`, applying high-contrast adaptation when
+/// `ui.high_contrast` (or the OS high-contrast flag under `"auto"`) is active.
+pub fn effective_palette(
+    theme: &StoreTheme,
+    settings: &AppSettings,
+    os_high_contrast: bool,
+) -> Palette {
+    let base = Palette::from_theme(theme);
+    if crate::readable::high_contrast_effective(settings, os_high_contrast) {
+        base.with_high_contrast()
+    } else {
+        base
     }
 }
 
@@ -381,6 +411,229 @@ pub fn init_with_startup(
     });
     watch_keychain(cx);
     start_store_open(cx);
+    if !non_interactive {
+        crate::tray::TrayController::start_async(cx, |tray, cx| {
+            if let Some(tray) = tray
+                && cx.try_global::<AppRuntime>().is_some()
+                && !is_quitting(cx)
+            {
+                cx.update_global::<AppRuntime, _>(|rt, _| {
+                    rt.tray = Some(tray);
+                });
+            }
+        });
+    }
+}
+
+/// Whether a live desktop system tray icon is currently registered.
+pub fn tray_active(cx: &App) -> bool {
+    cx.try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.tray.is_some())
+}
+
+/// Hide or minimize `window` into the system tray without closing it.
+pub fn hide_window_to_tray(window: &mut Window, cx: &mut App) {
+    let wid = window.window_handle().window_id();
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.tray_hidden_windows.insert(wid);
+            if rt.visor_window == Some(wid) {
+                rt.visor_visible = false;
+            }
+        });
+    }
+    if let Some(hwnd) = crate::native_window::hwnd_of(window) {
+        nekoterm_core::platform::window_vis::hide(hwnd);
+    } else {
+        #[cfg(not(test))]
+        window.minimize_window();
+    }
+}
+
+/// Show a window that was hidden or minimized to the system tray.
+fn show_window_from_tray(handle: AnyWindowHandle, cx: &mut App) {
+    let wid = handle.window_id();
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.tray_hidden_windows.remove(&wid);
+            if rt.visor_window == Some(wid) {
+                rt.visor_visible = true;
+            }
+        });
+    }
+    cx.activate(true);
+    let _ = handle.update(cx, |_, window, _| {
+        if let Some(hwnd) = crate::native_window::hwnd_of(window) {
+            nekoterm_core::platform::window_vis::show(hwnd);
+        }
+        window.activate_window();
+    });
+}
+
+/// Unhide `handle` if it is currently hidden in the system tray or minimized, so hand-over
+/// requests and Quit confirmation dialogs are always presented on a visible window.
+fn unhide_if_tray_hidden(handle: AnyWindowHandle, cx: &mut App) {
+    let wid = handle.window_id();
+    let hidden = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| rt.tray_hidden_windows.contains(&wid));
+    let minimized = handle
+        .update(cx, |_, window, _| {
+            crate::native_window::is_minimized(window)
+        })
+        .unwrap_or(false);
+    if hidden || minimized {
+        show_window_from_tray(handle, cx);
+    }
+}
+
+/// Restore all non-visor windows currently hidden in the tray (called when `ui.minimize_to_tray`
+/// is turned off so windows never remain stranded off-screen).
+fn restore_tray_hidden_windows(cx: &mut App) {
+    let handles: Vec<AnyWindowHandle> = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| {
+            rt.tray_hidden_windows
+                .iter()
+                .filter(|id| rt.visor_window != Some(**id))
+                .filter_map(|id| rt.windows.get(id).map(|w| w.handle))
+                .collect()
+        })
+        .unwrap_or_default();
+    for h in handles {
+        show_window_from_tray(h, cx);
+    }
+}
+
+/// Toggle visibility of the main terminal window from the system tray.
+#[cfg_attr(test, allow(dead_code))]
+pub fn toggle_main_window_from_tray(cx: &mut App) {
+    let hidden: Vec<AnyWindowHandle> = cx
+        .try_global::<AppRuntime>()
+        .map(|rt| {
+            rt.tray_hidden_windows
+                .iter()
+                .filter(|id| rt.visor_window != Some(**id))
+                .filter_map(|id| rt.windows.get(id).map(|w| w.handle))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !hidden.is_empty() {
+        for h in hidden {
+            show_window_from_tray(h, cx);
+        }
+        return;
+    }
+    if let Some(handle) = target_terminal_window(cx) {
+        let is_active = handle
+            .update(cx, |_, window, _| {
+                window.is_window_active() && !crate::native_window::is_minimized(window)
+            })
+            .unwrap_or(false);
+        if is_active {
+            let _ = handle.update(cx, |_, window, cx| hide_window_to_tray(window, cx));
+        } else {
+            show_window_from_tray(handle, cx);
+        }
+    } else {
+        let _ = open_new_window(Vec::new(), cx);
+    }
+}
+
+/// Request an explicit application quit from the system tray menu.
+#[cfg_attr(test, allow(dead_code))]
+pub fn request_quit_from_tray(cx: &mut App) {
+    if let Some(anchor) = active_window_id(cx).or_else(|| terminal_window_ids(cx).first().copied())
+    {
+        request_app_quit(false, anchor, cx);
+    } else {
+        quit_now_all(false, cx);
+    }
+}
+
+/// Toggle the top-anchored drop-down visor terminal window. Opens one if none exists yet;
+/// otherwise hides it when visible or restores and activates it when hidden.
+/// Honors `ui.visor_enabled` (shows a helpful toast if disabled).
+pub fn toggle_visor(cx: &mut App) -> Option<WindowHandle<Root>> {
+    ensure_runtime(cx);
+    prune_closed_windows(cx);
+    let visor_enabled = cx
+        .try_global::<AppRuntime>()
+        .is_some_and(|rt| crate::visor::enabled(&rt.settings));
+    if !visor_enabled {
+        toast_active(
+            ToastLevel::Info,
+            "Enable Drop-down visor in Settings > Window first.".into(),
+            cx,
+        );
+        return None;
+    }
+    let existing = cx.try_global::<AppRuntime>().and_then(|rt| {
+        let id = rt.visor_window?;
+        let w = rt.windows.get(&id)?;
+        Some((id, w.handle, rt.visor_visible))
+    });
+    if let Some((id, handle, visible)) = existing {
+        if visible {
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.visor_visible = false;
+                rt.tray_hidden_windows.insert(id);
+            });
+            let _ = handle.update(cx, |_, window, _| {
+                if let Some(hwnd) = crate::native_window::hwnd_of(window) {
+                    nekoterm_core::platform::window_vis::hide(hwnd);
+                } else {
+                    #[cfg(not(test))]
+                    window.minimize_window();
+                }
+            });
+        } else {
+            show_window_from_tray(handle, cx);
+        }
+        return handle.downcast::<Root>();
+    }
+
+    let height_pct = cx
+        .try_global::<AppRuntime>()
+        .map_or(crate::visor::DEFAULT_HEIGHT_PCT, |rt| {
+            crate::visor::height_pct(&rt.settings)
+        });
+    let display = cx.primary_display();
+    let display_id = display.as_ref().map(|d| d.id());
+    let disp_bounds = display.map_or_else(
+        || Bounds::new(gpui::point(px(0.0), px(0.0)), size(px(1280.0), px(800.0))),
+        |d| d.bounds(),
+    );
+    let bounds = crate::visor::visor_bounds(disp_bounds, height_pct);
+    let custom_titlebar = effective_custom_titlebar(cx);
+    let os = crate::ui::titlebar::TitlebarOs::current();
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            display_id,
+            window_min_size: Some(min_window_size()),
+            titlebar: Some(crate::ui::titlebar::titlebar_options(os, custom_titlebar)),
+            window_decorations: crate::ui::titlebar::window_decorations(os, custom_titlebar),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| Root::new(window, cx, Vec::new(), custom_titlebar)),
+    );
+    match opened {
+        Ok(h) => {
+            let wid = h.window_id();
+            cx.update_global::<AppRuntime, _>(|rt, _| {
+                rt.visor_window = Some(wid);
+                rt.visor_visible = true;
+            });
+            cx.activate(true);
+            let _ = h.update(cx, |_, window, _| window.activate_window());
+            Some(h)
+        }
+        Err(e) => {
+            eprintln!("nekoterm: could not open visor window: {e}");
+            None
+        }
+    }
 }
 
 /// Whether the process is running non-interactively (`--selftest` or automated test runtime).
@@ -593,12 +846,18 @@ pub fn is_active_window_for_globals(window: &Window, cx: &App) -> bool {
 /// Keep `AppRuntime`'s cached settings and `SettingsGlobal` in sync after an optimistic local
 /// settings update (before the SQLite write event cycles back).
 pub fn update_settings_optimistic(settings: Arc<AppSettings>, cx: &mut App) {
+    let mut tray_turned_off = false;
     if cx.try_global::<AppRuntime>().is_some() {
         cx.update_global::<AppRuntime, _>(|rt, _| {
+            tray_turned_off = crate::visor::minimize_to_tray(&rt.settings)
+                && !crate::visor::minimize_to_tray(&settings);
             rt.settings = settings.clone();
         });
     }
     cx.set_global(SettingsGlobal(settings));
+    if tray_turned_off {
+        restore_tray_hidden_windows(cx);
+    }
     crate::mcp_bridge::sync_from_runtime(cx);
     reconcile_mcp_clients(cx);
 }
@@ -998,6 +1257,10 @@ pub fn note_window_activated(window: &Window, cx: &mut App) {
     let moved = cx.update_global::<AppRuntime, _>(|rt, _| {
         let moved = rt.registry.active() != Some(id);
         rt.registry.set_active(id);
+        rt.tray_hidden_windows.remove(&id);
+        if rt.visor_window == Some(id) {
+            rt.visor_visible = true;
+        }
         if let Some(w) = rt.windows.get_mut(&id) {
             w.bounds = bounds;
         }
@@ -1031,6 +1294,11 @@ pub fn prune_closed_windows(cx: &mut App) {
         for id in &gone {
             rt.registry.unregister(*id);
             rt.window_prod_panes.remove(id);
+            rt.tray_hidden_windows.remove(id);
+            if rt.visor_window == Some(*id) {
+                rt.visor_window = None;
+                rt.visor_visible = false;
+            }
             if let Some(removed) = rt.windows.remove(id) {
                 removed_entries.push((*id, removed));
             }
@@ -1766,15 +2034,21 @@ fn flush_panel_now(cx: &mut App) -> Result<(), String> {
     ok
 }
 
-/// Deliver a single-instance / deep-link handoff: opens a new window when `req.new_window` is set,
-/// otherwise routes to the active (or first) open window.
+/// Deliver a single-instance / deep-link handoff: toggles the visor when `req.toggle_visor` is
+/// set, opens a new window when `req.new_window` is set, otherwise routes to the active (or first)
+/// open window.
 pub fn handle_handoff(req: crate::single_instance::Request, cx: &mut App) {
+    if req.toggle_visor {
+        let _ = toggle_visor(cx);
+        return;
+    }
     if req.new_window {
         let initial = crate::root::initial_from_handoff(req);
         open_new_window(initial, cx);
         return;
     }
     if let Some(handle) = target_terminal_window(cx) {
+        unhide_if_tray_hidden(handle, cx);
         let _ = handle.update(cx, |view, window, cx| {
             if let Ok(root) = view.downcast::<Root>() {
                 root.update(cx, |r, cx| r.on_handoff(req, window, cx));
@@ -2043,7 +2317,11 @@ fn on_store_opened_with_temp(
             let profiles = Arc::new(o.profiles);
             let keymap = Keymap::from_overrides(&settings.keybindings);
             let cid = crate::appearance::chrome_theme_id(&settings);
-            let palette = Palette::from_theme(crate::appearance::find_theme(&themes, &cid));
+            let palette = effective_palette(
+                crate::appearance::find_theme(&themes, &cid),
+                &settings,
+                nekoterm_core::platform::high_contrast(),
+            );
 
             cx.set_global(SettingsGlobal(settings.clone()));
             cx.set_global(ThemesGlobal(themes.clone()));
@@ -2243,6 +2521,7 @@ fn apply_reloaded(
         update_ctl,
         sync_path_changed,
         sync_toggle_changed,
+        tray_turned_off,
     ) = cx.update_global::<AppRuntime, _>(|rt, _| {
         if !crate::profile_events::accept_read(&mut rt.applied_gen, generation) {
             return (
@@ -2252,6 +2531,7 @@ fn apply_reloaded(
                 rt.palette,
                 rt.profiles.clone(),
                 rt.update.clone(),
+                false,
                 false,
                 false,
             );
@@ -2273,7 +2553,11 @@ fn apply_reloaded(
                 rt.keymap = Keymap::from_overrides(&settings.keybindings);
             }
             let cid = crate::appearance::chrome_theme_id(&settings);
-            rt.palette = Palette::from_theme(crate::appearance::find_theme(&themes, &cid));
+            rt.palette = effective_palette(
+                crate::appearance::find_theme(&themes, &cid),
+                &settings,
+                nekoterm_core::platform::high_contrast(),
+            );
             rt.settings = settings.clone();
             rt.themes = themes.clone();
             if !temporary {
@@ -2281,6 +2565,9 @@ fn apply_reloaded(
                     .on_read(parse_main_bounds(&settings), Some(generation));
             }
         }
+        let tray_turned_off = changed
+            && !crate::visor::minimize_to_tray(&settings)
+            && !rt.tray_hidden_windows.is_empty();
         rt.profiles = profiles_arc.clone();
         (
             true,
@@ -2291,6 +2578,7 @@ fn apply_reloaded(
             rt.update.clone(),
             sync_path_changed,
             sync_toggle_changed,
+            tray_turned_off,
         )
     });
 
@@ -2301,14 +2589,24 @@ fn apply_reloaded(
             cx.set_global(ThemesGlobal(themes.clone()));
             cx.set_global(KeymapGlobal(keymap));
             // The theme changes here, not how see-through the window is: keep that (the root
-            // that owns the globals sets it, `Root::sync_chrome_alpha`), or the chrome and the
-            // text would show solid until the next window-look change.
+            // that owns the globals sets it, `Root::sync_chrome_alpha`), except when high
+            // contrast mode is active (which disables translucency).
+            let hc = crate::readable::high_contrast_effective(
+                &settings,
+                nekoterm_core::platform::high_contrast(),
+            );
             let mut palette = palette;
             if let Some(cur) = cx.try_global::<Palette>() {
-                palette.set_see_through(cur.chrome_alpha, cur.ground_alpha);
-                palette.focus_visible = cur.focus_visible;
+                if !hc {
+                    palette.set_see_through(cur.chrome_alpha, cur.ground_alpha);
+                }
+                palette.focus_visible =
+                    cur.focus_visible || hc || crate::readable::always_show_focus_ring(&settings);
             }
             cx.set_global(palette);
+            if tray_turned_off {
+                restore_tray_hidden_windows(cx);
+            }
             if let Some(u) = update_ctl {
                 u.update(cx, |u, cx| u.apply_settings(&settings, cx));
             }
@@ -2993,6 +3291,7 @@ pub fn request_app_quit(install: bool, anchor_window: WindowId, cx: &mut App) {
             .and_then(|rt| rt.windows.get(&anchor_window).map(|w| w.handle))
             .or_else(|| target_terminal_window(cx));
         if let Some(handle) = target_handle {
+            unhide_if_tray_hidden(handle, cx);
             let _ = handle.update(cx, |view, window, cx| {
                 if let Ok(root) = view.downcast::<Root>() {
                     root.update(cx, |r, cx| {
@@ -3273,6 +3572,11 @@ fn finish_app_quit(
     let _ = stop_mcp_clients_in_background(cx);
     if let Some(svc) = app::services(cx) {
         svc.ssh_pool().close_all_in_background();
+    }
+    if cx.try_global::<AppRuntime>().is_some() {
+        cx.update_global::<AppRuntime, _>(|rt, _| {
+            rt.tray = None;
+        });
     }
     cx.quit();
 }
@@ -8669,5 +8973,51 @@ mod close_callback_guard {
             "a close callback uses defer (use window_hub::after_platform_callback):\n{}",
             found.join("\n")
         );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod visor_gpui_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn toggle_visor_opens_hides_restores_and_handles_handoff(cx: &mut gpui::TestAppContext) {
+        let store = Store::open_in_memory().expect("store");
+        cx.update(|cx| {
+            init_for_test(store, cx);
+            assert_eq!(cx.global::<AppRuntime>().visor_window, None);
+            assert!(!cx.global::<AppRuntime>().visor_visible);
+
+            // Disabled by default: toggle_visor refuses cleanly without opening a window.
+            assert!(toggle_visor(cx).is_none());
+            assert_eq!(cx.global::<AppRuntime>().visor_window, None);
+
+            // Enable ui.visor_enabled and toggle.
+            let mut s = (*cx.global::<AppRuntime>().settings).clone();
+            crate::visor::set_enabled(&mut s, true);
+            update_settings_optimistic(Arc::new(s), cx);
+
+            // First toggle opens the visor window.
+            let h = toggle_visor(cx).expect("visor opened");
+            let wid = h.window_id();
+            assert_eq!(cx.global::<AppRuntime>().visor_window, Some(wid));
+            assert!(cx.global::<AppRuntime>().visor_visible);
+
+            // Second toggle hides it without closing it.
+            let h2 = toggle_visor(cx).expect("visor toggled");
+            assert_eq!(h2.window_id(), wid);
+            assert!(!cx.global::<AppRuntime>().visor_visible);
+
+            // Handoff with toggle_visor restores it.
+            handle_handoff(
+                crate::single_instance::Request {
+                    toggle_visor: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(cx.global::<AppRuntime>().visor_window, Some(wid));
+            assert!(cx.global::<AppRuntime>().visor_visible);
+        });
     }
 }

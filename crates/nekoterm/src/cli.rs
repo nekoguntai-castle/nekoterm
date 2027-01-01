@@ -25,6 +25,7 @@ pub enum Cli {
     Run {
         open: Option<Open>,
         new_window: bool,
+        toggle_visor: bool,
     },
 }
 
@@ -59,6 +60,7 @@ usage: nekoterm [--new-window] [URL]
        nekoterm [--new-window] --bookmark <name-or-id>
        nekoterm [--new-window] --connect <user@host[:port]>
        nekoterm [--new-window] --dir <path>
+       nekoterm --toggle-visor
        nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>
        nekoterm telnet <host[:port]>
        nekoterm serial <port> [baud]
@@ -70,6 +72,7 @@ usage: nekoterm [--new-window] [URL]
                        A link comes from outside NekoTerm, so the window asks before it connects
                        (default: Cancel).
   --new-window         open a new NekoTerm window instead of reusing an existing one
+  --toggle-visor       toggle the drop-down visor terminal window (bind to an OS global hotkey)
   --bookmark <name>    open a saved bookmark (its exact title, or its id)
   --connect <target>   connect over SSH to user@host[:port]
   --dir <path>         open a local shell in the given folder
@@ -143,6 +146,7 @@ where
     let mut open: Option<Open> = None;
     let mut mcp = false;
     let mut new_window = false;
+    let mut toggle_visor = false;
     let set = |o: Open, open: &mut Option<Open>, mcp: bool| -> Result<(), CliError> {
         if mcp || open.is_some() {
             return Err(CliError::OnlyOne);
@@ -169,12 +173,18 @@ where
             "--license" if inline.is_none() => return Ok(Cli::License),
             "--third-party" if inline.is_none() => return Ok(Cli::ThirdParty),
             "--mcp" if inline.is_none() => {
-                if open.is_some() {
+                if open.is_some() || toggle_visor {
                     return Err(CliError::OnlyOne);
                 }
                 mcp = true;
             }
             "--new-window" if inline.is_none() => new_window = true,
+            "--toggle-visor" if inline.is_none() => {
+                if mcp {
+                    return Err(CliError::OnlyOne);
+                }
+                toggle_visor = true;
+            }
             "--bookmark" => {
                 let v = match inline {
                     Some(v) => v,
@@ -219,7 +229,11 @@ where
     if mcp {
         Ok(Cli::Mcp)
     } else {
-        Ok(Cli::Run { open, new_window })
+        Ok(Cli::Run {
+            open,
+            new_window,
+            toggle_visor,
+        })
     }
 }
 
@@ -243,7 +257,30 @@ mod tests {
     }
 
     fn run(open: Option<Open>, new_window: bool) -> Cli {
-        Cli::Run { open, new_window }
+        Cli::Run {
+            open,
+            new_window,
+            toggle_visor: false,
+        }
+    }
+
+    #[test]
+    fn toggle_visor_accepted_and_mutually_exclusive_with_mcp() {
+        assert_eq!(
+            p(&["--toggle-visor"]),
+            Ok(Cli::Run {
+                open: None,
+                new_window: false,
+                toggle_visor: true,
+            })
+        );
+        assert_eq!(
+            refused(&["--toggle-visor=1"]),
+            CliError::UnknownOption(Some("--toggle-visor".into()))
+        );
+        assert_eq!(refused(&["--toggle-visor", "--mcp"]), CliError::OnlyOne);
+        assert_eq!(refused(&["--mcp", "--toggle-visor"]), CliError::OnlyOne);
+        assert!(HELP.contains("--toggle-visor"));
     }
 
     #[test]

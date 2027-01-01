@@ -284,6 +284,7 @@ impl SettingsDialog {
             self.auto_lock.read(cx).focus_handle(cx),
             self.ssh_connect_timeout.read(cx).focus_handle(cx),
             self.ssh_keepalive.read(cx).focus_handle(cx),
+            self.visor_height.read(cx).focus_handle(cx),
             l.rotate.read(cx).focus_handle(cx),
             l.keep.read(cx).focus_handle(cx),
             self.font.read(cx).focus_handle(cx),
@@ -613,6 +614,10 @@ impl SettingsDialog {
                 crate::connect::mapping::SSH_KEEPALIVE_KEY => {
                     let v = crate::connect::mapping::ssh_keepalive_secs(&self.s) as f64;
                     self.ssh_keepalive.update(cx, |n, cx| n.set_value(v, cx));
+                }
+                crate::visor::VISOR_HEIGHT_PCT_KEY => {
+                    let v = f64::from(crate::visor::height_pct(&self.s));
+                    self.visor_height.update(cx, |n, cx| n.set_value(v, cx));
                 }
                 "default_shell" | "default_shell_args" => {
                     self.refresh_shell_select(cx);

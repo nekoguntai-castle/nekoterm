@@ -103,7 +103,16 @@ pub fn bell_chosen(s: &nekoterm_store::settings::AppSettings) -> BellMode {
 }
 
 /// Overlay opacity (`0.0..=0.14`) for the visual bell flash at `elapsed` since the bell fired.
+/// Returns `0.0` when reduced motion is active.
 pub fn visual_bell_alpha(elapsed: Option<std::time::Duration>) -> f32 {
+    visual_bell_alpha_for(elapsed, crate::ui::motion::reduced())
+}
+
+/// Pure helper for [`visual_bell_alpha`] with an explicit `reduced_motion` flag.
+pub fn visual_bell_alpha_for(elapsed: Option<std::time::Duration>, reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        return 0.0;
+    }
     let Some(elapsed) = elapsed else {
         return 0.0;
     };
@@ -342,9 +351,19 @@ pub fn compute_scrollbar_ticks(
 }
 
 /// Whether the cursor should blink: requires the user's `cursor_blink` setting AND the
-/// emulator's resolved DECSCUSR / DEC private mode 12 blinking flag.
+/// emulator's resolved DECSCUSR / DEC private mode 12 blinking flag, and is disabled whenever
+/// reduced motion is active.
 pub fn cursor_blinking(setting_enabled: bool, emu_blinking: bool) -> bool {
-    setting_enabled && emu_blinking
+    cursor_blinking_for(setting_enabled, emu_blinking, crate::ui::motion::reduced())
+}
+
+/// Pure helper for [`cursor_blinking`] with an explicit `reduced_motion` flag.
+pub fn cursor_blinking_for(
+    setting_enabled: bool,
+    emu_blinking: bool,
+    reduced_motion: bool,
+) -> bool {
+    !reduced_motion && setting_enabled && emu_blinking
 }
 
 /// Has the blink timer run long enough without activity to stop?
@@ -8354,11 +8373,15 @@ mod tests {
     #[test]
     fn visual_bell_decays_after_duration() {
         use std::time::Duration;
-        assert_eq!(visual_bell_alpha(None), 0.0);
-        assert!(visual_bell_alpha(Some(Duration::ZERO)) > 0.0);
-        assert!(visual_bell_alpha(Some(Duration::from_millis(149))) > 0.0);
-        assert_eq!(visual_bell_alpha(Some(BELL_FLASH_DURATION)), 0.0);
-        assert_eq!(visual_bell_alpha(Some(Duration::from_secs(1))), 0.0);
+        assert_eq!(visual_bell_alpha_for(None, false), 0.0);
+        assert!(visual_bell_alpha_for(Some(Duration::ZERO), false) > 0.0);
+        assert!(visual_bell_alpha_for(Some(Duration::from_millis(149)), false) > 0.0);
+        assert_eq!(visual_bell_alpha_for(Some(BELL_FLASH_DURATION), false), 0.0);
+        assert_eq!(
+            visual_bell_alpha_for(Some(Duration::from_secs(1)), false),
+            0.0
+        );
+        assert_eq!(visual_bell_alpha_for(Some(Duration::ZERO), true), 0.0);
     }
 
     #[test]
@@ -8387,10 +8410,11 @@ mod tests {
 
     #[test]
     fn cursor_blink_honors_setting_and_emulator_override() {
-        assert!(!cursor_blinking(false, false));
-        assert!(!cursor_blinking(false, true));
-        assert!(!cursor_blinking(true, false));
-        assert!(cursor_blinking(true, true));
+        assert!(!cursor_blinking_for(false, false, false));
+        assert!(!cursor_blinking_for(false, true, false));
+        assert!(!cursor_blinking_for(true, false, false));
+        assert!(cursor_blinking_for(true, true, false));
+        assert!(!cursor_blinking_for(true, true, true));
     }
 
     #[test]

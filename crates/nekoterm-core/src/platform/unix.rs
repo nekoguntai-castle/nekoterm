@@ -1083,10 +1083,29 @@ mod editor_tests {
     }
 }
 
-/// Whether the desktop says to keep motion down. Not read yet on Linux and macOS: animations
-/// stay on (`NEKOTERM_REDUCE_MOTION` turns them off, see `super::reduce_motion`).
+/// Pure check for Unix reduced-motion environment hint (`GTK_ENABLE_ANIMATIONS=0`).
+pub(super) fn unix_reduce_motion_from(gtk_enable_animations: Option<&std::ffi::OsStr>) -> bool {
+    gtk_enable_animations
+        .and_then(|v| v.to_str())
+        .is_some_and(|s| matches!(s.trim(), "0" | "false" | "FALSE" | "no" | "NO"))
+}
+
+/// Pure check for Unix high-contrast theme hint (`GTK_THEME` containing `HighContrast` or `high-contrast`).
+pub(super) fn unix_high_contrast_from(gtk_theme: Option<&std::ffi::OsStr>) -> bool {
+    gtk_theme.and_then(|v| v.to_str()).is_some_and(|s| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("highcontrast") || lower.contains("high-contrast")
+    })
+}
+
+/// Whether the desktop says to keep motion down (fast, non-blocking check so headless CI never hangs).
 pub(super) fn system_reduce_motion() -> bool {
-    false
+    unix_reduce_motion_from(std::env::var_os("GTK_ENABLE_ANIMATIONS").as_deref())
+}
+
+/// Whether the desktop says to use high contrast (fast, non-blocking check so headless CI never hangs).
+pub(super) fn system_high_contrast() -> bool {
+    unix_high_contrast_from(std::env::var_os("GTK_THEME").as_deref())
 }
 
 #[cfg(target_os = "macos")]
@@ -1104,5 +1123,33 @@ pub(super) fn keychain_names() -> super::KeychainNames {
         store: "the system secret service (keyring)",
         protection: "your desktop login",
         may_ask_unlock: true,
+    }
+}
+
+#[cfg(test)]
+mod a11y_unix_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn unix_reduce_motion_parses_gtk_enable_animations() {
+        assert!(!unix_reduce_motion_from(None));
+        assert!(!unix_reduce_motion_from(Some(OsStr::new("1"))));
+        assert!(!unix_reduce_motion_from(Some(OsStr::new("true"))));
+        assert!(unix_reduce_motion_from(Some(OsStr::new("0"))));
+        assert!(unix_reduce_motion_from(Some(OsStr::new("false"))));
+    }
+
+    #[test]
+    fn unix_high_contrast_detects_gtk_theme_variants() {
+        assert!(!unix_high_contrast_from(None));
+        assert!(!unix_high_contrast_from(Some(OsStr::new("Adwaita:dark"))));
+        assert!(unix_high_contrast_from(Some(OsStr::new("HighContrast"))));
+        assert!(unix_high_contrast_from(Some(OsStr::new(
+            "HighContrastInverse"
+        ))));
+        assert!(unix_high_contrast_from(Some(OsStr::new(
+            "Adwaita-high-contrast"
+        ))));
     }
 }

@@ -205,6 +205,19 @@ pub struct ToastHost {
 impl EventEmitter<ToastEvent> for ToastHost {}
 
 impl ToastHost {
+    /// Semantic accessibility metadata for a toast notification (`Alert`/`Assertive` for errors
+    /// and warnings, `Status`/`Polite` for info and success).
+    pub fn toast_a11y(toast: &Toast) -> crate::ui::a11y::A11yProps {
+        match toast.level {
+            ToastLevel::Error | ToastLevel::Warning => {
+                crate::ui::a11y::A11yProps::alert(toast.text.clone())
+            }
+            ToastLevel::Info | ToastLevel::Success => {
+                crate::ui::a11y::A11yProps::status(toast.text.clone())
+            }
+        }
+    }
+
     pub fn new(palette: Palette) -> ToastHost {
         ToastHost {
             queue: ToastQueue::default(),

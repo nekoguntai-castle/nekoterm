@@ -107,6 +107,16 @@ pub const PLAN: &[SectionPlan] = &[
         ],
     ),
     sec(
+        P::Appearance,
+        "accessibility",
+        false,
+        &[
+            "ui.reduced_motion",
+            "ui.high_contrast",
+            "ui.always_show_focus_ring",
+        ],
+    ),
+    sec(
         P::Background,
         "look",
         false,
@@ -193,6 +203,9 @@ pub const PLAN: &[SectionPlan] = &[
             "ui.status_bar_git",
             "ui.status_bar_command_status",
             "ui.status_bar_clock",
+            "ui.visor_enabled",
+            "ui.visor_height_pct",
+            "ui.minimize_to_tray",
         ],
     ),
     sec(P::Window, "startup", false, &["ui.startup_restore"]),
@@ -317,7 +330,7 @@ pub fn advanced_names(section: SettingsSection) -> Option<&'static str> {
             "tint, behind the window, sidebar opacity, picture fit, contrast, pane dimming, background pack"
         }
         SettingsSection::Window => {
-            "tab bar position, tab numbers, tab activity, title bar, toolbar names, status bar segments"
+            "tab bar position, tab numbers, tab activity, title bar, toolbar names, status bar segments, visor, system tray"
         }
         SettingsSection::Connections => {
             "host discovery, timeouts, connection sharing, history size, more Prod Shield rules"

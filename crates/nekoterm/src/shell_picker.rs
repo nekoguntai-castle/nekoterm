@@ -16,6 +16,7 @@ pub const QUICK_CONNECT_ID: &str = "quick_connect";
 pub const CONTAINERS_ID: &str = "containers";
 pub const DISCOVER_HOSTS_ID: &str = "discover_hosts";
 pub const OPEN_CAST_REPLAY_ID: &str = "open_cast_replay";
+pub const TOGGLE_VISOR_ID: &str = "toggle_visor";
 pub const SHELL_PREFIX: &str = "shell:";
 
 /// Result of building the shell picker menu from discovered shells.
@@ -75,6 +76,7 @@ pub struct MenuKeys {
     pub containers: Option<String>,
     pub discover_hosts: Option<String>,
     pub open_cast_replay: Option<String>,
+    pub toggle_visor: Option<String>,
 }
 
 impl MenuKeys {
@@ -86,6 +88,7 @@ impl MenuKeys {
             containers: label(&Action::Containers),
             discover_hosts: label(&Action::DiscoverHosts),
             open_cast_replay: label(&Action::OpenCastReplay),
+            toggle_visor: label(&Action::ToggleVisor),
         }
     }
 }
@@ -195,6 +198,10 @@ pub fn build_menu(profiles: &[ShellProfile], keys: &MenuKeys) -> ShellMenuPlan {
         MenuItem::new(OPEN_CAST_REPLAY_ID, Action::OpenCastReplay.title()),
         keys.open_cast_replay.as_deref(),
     ));
+    items.push(with_key(
+        MenuItem::new(TOGGLE_VISOR_ID, Action::ToggleVisor.title()),
+        keys.toggle_visor.as_deref(),
+    ));
 
     ShellMenuPlan {
         items,
@@ -291,6 +298,7 @@ mod tests {
             containers: None,
             discover_hosts: Some(String::new()),
             open_cast_replay: None,
+            toggle_visor: None,
         };
         let plan = build_menu(&input, &keys);
         let labels: Vec<&str> = plan.items.iter().map(|i| i.label.as_str()).collect();
@@ -306,6 +314,7 @@ mod tests {
                 "Containers (Docker / Kubernetes)...",
                 "Discover hosts (Tailscale / Cloud / VMs)...",
                 "Open recording...",
+                "Toggle drop-down visor",
             ]
         );
         // "New tab" first (the menu selects it: "+" then Enter is the plain new tab), the shells
@@ -337,6 +346,7 @@ mod tests {
             CONTAINERS_ID,
             DISCOVER_HOSTS_ID,
             OPEN_CAST_REPLAY_ID,
+            TOGGLE_VISOR_ID,
         ] {
             assert_eq!(chosen_profile(&plan, fixed), None, "{fixed}");
         }

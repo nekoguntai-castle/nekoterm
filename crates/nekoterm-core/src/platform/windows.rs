@@ -926,6 +926,28 @@ pub(super) fn system_reduce_motion() -> bool {
     ok != 0 && on == 0
 }
 
+/// Whether Windows High Contrast mode is active (`SPI_GETHIGHCONTRAST` + `HCF_HIGHCONTRASTON`).
+/// A failed query means high contrast is off.
+pub(super) fn system_high_contrast() -> bool {
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hc` is a valid, properly sized `HIGHCONTRASTW` struct; the OS only reads `cbSize`
+    // and writes `dwFlags` / `lpszDefaultScheme` (pointer into OS-managed static memory).
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            (&mut hc as *mut HIGHCONTRASTW).cast(),
+            0,
+        )
+    };
+    ok != 0 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
+}
+
 pub(super) fn keychain_names() -> super::KeychainNames {
     super::KeychainNames {
         store: "Windows Credential Manager",

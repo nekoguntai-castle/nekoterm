@@ -61,6 +61,9 @@ pub struct Request {
     /// Open a new OS window instead of reusing the active window (`nekoterm --new-window`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub new_window: bool,
+    /// Toggle the top-anchored drop-down visor window (`nekoterm --toggle-visor`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub toggle_visor: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,9 +110,9 @@ const OLDEST_WIRE_VERSION: u32 = 1;
 
 /// The version a launch sends: 1 (byte for byte what an older NekoTerm sent, `open` left out)
 /// when it has nothing to open, so a plain start still reaches an older running instance after
-/// an upgrade; 2 when it carries links, `--bookmark`, `--connect`, `--dir` or `--new-window`.
+/// an upgrade; 2 when it carries links, `--bookmark`, `--connect`, `--dir`, `--new-window`, or `--toggle-visor`.
 fn wire_version_for(request: &Request) -> u32 {
-    if request.open.is_empty() && !request.new_window {
+    if request.open.is_empty() && !request.new_window && !request.toggle_visor {
         OLDEST_WIRE_VERSION
     } else {
         WIRE_VERSION
@@ -118,7 +121,7 @@ fn wire_version_for(request: &Request) -> u32 {
 
 /// What a launch tells its user when the running instance refuses a request with something to
 /// open: only an older version answers a plain "not accepted" to a well-formed version 2 request.
-const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links, --bookmark, --connect, --dir or --new-window requests. Close it and start NekoTerm again. Nothing was opened.";
+const OLDER_INSTANCE: &str = "The NekoTerm that is already running for this profile is an older version and cannot take links, --bookmark, --connect, --dir, --new-window or --toggle-visor requests. Close it and start NekoTerm again. Nothing was opened.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal<'a> {
@@ -130,7 +133,9 @@ enum Refusal<'a> {
 /// be accepted (so waiting longer is pointless).
 fn final_refusal<'a>(answer: &'a str, request: &Request) -> Option<Refusal<'a>> {
     let trimmed = answer.trim();
-    if trimmed == "not accepted" && (!request.open.is_empty() || request.new_window) {
+    if trimmed == "not accepted"
+        && (!request.open.is_empty() || request.new_window || request.toggle_visor)
+    {
         Some(Refusal::OlderInstance)
     } else if trimmed.starts_with("not accepted:") || trimmed == "bad request" {
         Some(Refusal::Permanent(trimmed))
@@ -1036,5 +1041,35 @@ mod tests {
     #[test]
     fn tokens_compare_whole() {
         assert!(token_ok("abc", "abc") && !token_ok("abc", "abd") && !token_ok("ab", "abc"));
+    }
+
+    #[test]
+    fn toggle_visor_uses_wire_version_2_and_round_trips() {
+        let req = Request {
+            toggle_visor: true,
+            ..Default::default()
+        };
+        assert_eq!(wire_version_for(&req), WIRE_VERSION);
+        assert_eq!(
+            final_refusal("not accepted", &req),
+            Some(Refusal::OlderInstance)
+        );
+        // Default request still stays v1 and omits toggle_visor in JSON.
+        let plain = Request::default();
+        assert_eq!(wire_version_for(&plain), OLDEST_WIRE_VERSION);
+        let j = serde_json::to_string(&plain).expect("json");
+        assert!(!j.contains("toggle_visor"), "{j}");
+
+        let dir = tempfile::tempdir().expect("dir");
+        let Outcome::Primary(mut first) = acquire(dir.path(), &Request::default()) else {
+            panic!("primary")
+        };
+        assert!(matches!(
+            acquire(dir.path(), &req),
+            Outcome::HandedOver(None)
+        ));
+        let got = futures::executor::block_on(first.requests.as_mut().expect("listening").next())
+            .expect("request");
+        assert_eq!(got, req);
     }
 }

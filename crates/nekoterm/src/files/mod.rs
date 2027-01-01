@@ -23,6 +23,7 @@ pub mod dest;
 pub mod dialogs;
 pub mod drag;
 pub mod edit;
+pub mod inline_edit;
 pub mod local;
 pub mod menu;
 pub mod model;
@@ -32,6 +33,8 @@ pub mod preview;
 pub mod preview_model;
 pub mod registry;
 pub mod rows;
+pub mod search;
+pub mod server_copy;
 pub mod symlink;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
@@ -305,6 +308,17 @@ fn must_wait_for_modals(host: Option<gpui::WindowId>, cx: &App) -> bool {
     crate::ui::focus::WindowGates::question_must_wait(host, cx)
 }
 
+/// Payload emitted when the user asks to copy remote items directly to another connected server.
+#[derive(Clone)]
+pub struct CopyToServerRequest {
+    pub items: Vec<(Vec<u8>, FileType)>,
+    pub from_dir: RemotePath,
+    pub src_client: SftpClient,
+    pub src_label: String,
+    pub src_owner: u64,
+    pub preferred_target: Option<(u64, RemotePath)>,
+}
+
 pub enum FilesEvent {
     /// A request for the root (a dialog, a toast).
     App(AppRequest),
@@ -320,6 +334,8 @@ pub enum FilesEvent {
     TransfersChanged,
     /// A local folder was modified by downloads or Compare & Sync operations.
     LocalChanged(PathBuf),
+    /// Copy selected remote items directly to another connected server's SFTP browser.
+    CopyToServer(CopyToServerRequest),
 }
 
 /// The state of the connection under the pane, as the SSH view reports it.
@@ -703,6 +719,12 @@ pub struct FilesView {
     chmod_dialog: Option<(Entity<chmod::ChmodDialog>, Subscription)>,
     symlink_dialog: Option<(Entity<symlink::SymlinkDialog>, Subscription)>,
     compare_dialog: Option<(Entity<compare::CompareDialog>, Subscription)>,
+    search_dialog: Option<(Entity<search::RemoteSearchDialog>, Subscription)>,
+    inline_edit_dialog: Option<(Entity<inline_edit::InlineEditDialog>, Subscription)>,
+    archive_cancel: Option<nekoterm_core::ssh::sftp::CancellationToken>,
+    archive_gen: u64,
+    reveal_on_download_batch: Option<(u64, PathBuf)>,
+    view_owner_id: registry::OwnerId,
     edit_conflict_dialogs: HashMap<u64, (Entity<edit::EditConflictDialog>, Subscription)>,
     edit_conflict_seq: HashMap<u64, u64>,
     conflict_retry: bool,
@@ -924,6 +946,12 @@ impl FilesView {
             chmod_dialog: None,
             symlink_dialog: None,
             compare_dialog: None,
+            search_dialog: None,
+            inline_edit_dialog: None,
+            archive_cancel: None,
+            archive_gen: 0,
+            reveal_on_download_batch: None,
+            view_owner_id: registry::next_owner(),
             edit_conflict_dialogs: HashMap::new(),
             edit_conflict_seq: HashMap::new(),
             conflict_retry: false,
@@ -1034,6 +1062,11 @@ impl FilesView {
             self.close_chmod_dialog(cx);
             self.close_symlink_dialog(cx);
             self.close_compare_dialog(cx);
+            self.close_search_dialog(cx);
+            self.close_inline_edit_dialog(cx);
+            if let Some(tok) = self.archive_cancel.take() {
+                tok.cancel();
+            }
             self.sync_ops = None;
             self.close_edit_conflict_dialogs_for_link_change(cx);
             // A listing running on the dead session ends with what it has.
@@ -1785,6 +1818,12 @@ impl FilesView {
             ids.push(d.entity_id());
         }
         if let Some((d, _)) = &self.compare_dialog {
+            ids.push(d.entity_id());
+        }
+        if let Some((d, _)) = &self.search_dialog {
+            ids.push(d.entity_id());
+        }
+        if let Some((d, _)) = &self.inline_edit_dialog {
             ids.push(d.entity_id());
         }
         for (d, _) in self.edit_conflict_dialogs.values() {
@@ -3041,6 +3080,16 @@ impl FilesView {
                 _ => {}
             }
         }
+        // Ctrl+Shift+F opens recursive Pure-SFTP Remote Search.
+        if (m.control || m.platform)
+            && m.shift
+            && !m.alt
+            && ev.keystroke.key.eq_ignore_ascii_case("f")
+        {
+            self.open_search_dialog(cx);
+            cx.stop_propagation();
+            return;
+        }
         let len = self.listing.len();
         let cur = self.sel.cursor_row(&self.listing);
         match rows::classify_list_key(ev, cur, len, 10) {
@@ -3240,6 +3289,12 @@ impl FilesView {
             }
             if let Some((d, _)) = &self.symlink_dialog {
                 d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
+            }
+            if let Some((d, _)) = &self.inline_edit_dialog {
+                d.update(cx, |d, cx| d.set_prod_lock(locked, cx));
+            }
+            if locked && let Some(tok) = self.archive_cancel.take() {
+                tok.cancel();
             }
             if !locked {
                 // An answer to a question of this period cannot confirm a later one.
@@ -3468,7 +3523,8 @@ impl FilesView {
         let target = name.to_vec();
         let kind = self.listing.at(row).map_or(FileType::Unknown, |e| e.kind);
         let picked = self.sel.visible_count(&self.listing);
-        let items = menu::remote_items(kind, picked, self.link == Link::Up, !self.private);
+        let items =
+            menu::remote_items_for_name(kind, name, picked, self.link == Link::Up, !self.private);
         let me = cx.weak_entity();
         cx.emit(FilesEvent::Menu(menu::MenuRequest {
             items,
@@ -3491,8 +3547,12 @@ impl FilesView {
                 }
             }
             Some(Choice::Preview) => self.start_preview_target(target.as_deref(), cx),
+            Some(Choice::QuickEdit) => self.start_inline_edit_target(target.as_deref(), cx),
             Some(Choice::Edit) => self.start_edit_target(target.as_deref(), cx),
             Some(Choice::Download) => self.download_selected(cx),
+            Some(Choice::CopyToServer) => self.request_copy_to_server(None, cx),
+            Some(Choice::CompressTarGz) => self.compress_selected_prompt(cx),
+            Some(Choice::ExtractArchive) => self.extract_archive_prompt(target.as_deref(), cx),
             Some(Choice::Permissions) => self.show_chmod_target(target.as_deref(), cx),
             Some(Choice::CreateSymlink) => self.show_symlink_for_target(target.as_deref(), cx),
             Some(Choice::Rename) => self.rename_prompt(cx),
@@ -3503,6 +3563,722 @@ impl FilesView {
         }
         // Back to the list: the keyboard goes on from there.
         self.focus_list_soon(cx);
+    }
+
+    /// Unique runtime identity of this `FilesView` (used to distinguish source vs destination
+    /// during remote-to-remote copies and drags).
+    pub fn owner_id(&self) -> u64 {
+        self.view_owner_id
+    }
+
+    /// Whether SFTP Prod-Lock is currently active on this file browser.
+    pub fn is_prod_locked(&self) -> bool {
+        self.prod_lock.is_some()
+    }
+
+    /// Current live SFTP client if connected and open.
+    pub fn current_client(&self) -> Option<SftpClient> {
+        if self.link != Link::Up {
+            return None;
+        }
+        self.slot.get()
+    }
+
+    /// Build a [`server_copy::RemoteCopyTarget`] descriptor for this view when connected.
+    pub fn copy_target_info(
+        &self,
+        weak: gpui::WeakEntity<Self>,
+    ) -> Option<server_copy::RemoteCopyTarget> {
+        let client = self.current_client()?;
+        let label = self
+            .origin_bookmark
+            .clone()
+            .or_else(|| self.origin_connection.clone())
+            .unwrap_or_else(|| self.host.clone());
+        Some(server_copy::RemoteCopyTarget {
+            owner_id: self.view_owner_id,
+            label,
+            cwd: self.cwd.clone(),
+            client,
+            prod_lock: self.prod_lock.is_some(),
+            view: weak,
+        })
+    }
+
+    /// Request copying selected remote entries directly to another connected server.
+    fn request_copy_to_server(
+        &mut self,
+        preferred_target: Option<(u64, RemotePath)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src_client) = self.current_client() else {
+            self.toast(
+                ToastLevel::Warning,
+                "Not connected to the remote server.".into(),
+                cx,
+            );
+            return;
+        };
+        let items: Vec<(Vec<u8>, FileType)> = self
+            .sel
+            .entries_in_order(&self.listing)
+            .into_iter()
+            .map(|e| (e.raw.to_vec(), e.kind))
+            .collect();
+        if items.is_empty() {
+            self.toast(ToastLevel::Info, "Select items to copy first.".into(), cx);
+            return;
+        }
+        let src_label = self
+            .origin_bookmark
+            .clone()
+            .or_else(|| self.origin_connection.clone())
+            .unwrap_or_else(|| self.host.clone());
+        cx.emit(FilesEvent::CopyToServer(CopyToServerRequest {
+            items,
+            from_dir: self.cwd.clone(),
+            src_client,
+            src_label,
+            src_owner: self.view_owner_id,
+            preferred_target,
+        }));
+    }
+
+    /// Open the Pure-SFTP Remote Search modal rooted at the current remote folder.
+    pub fn open_search_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = self.current_client() else {
+            self.toast(
+                ToastLevel::Warning,
+                "Connect to the server before searching.".into(),
+                cx,
+            );
+            return;
+        };
+        if self.cwd.is_empty() {
+            return;
+        }
+        self.close_search_dialog(cx);
+        let root = self.cwd.clone();
+        let dialog = cx.new(|cx| search::RemoteSearchDialog::new(root, client, cx));
+        let sub = cx.subscribe(&dialog, |this, d, ev: &search::RemoteSearchEvent, cx| {
+            let eid = d.entity_id();
+            this.search_dialog = None;
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+            if let search::RemoteSearchEvent::Select { parent, name } = ev {
+                this.want_select = Some(name.clone());
+                if this.cwd == *parent {
+                    if let Some(row) = this.listing.row_of(name) {
+                        this.sel.click(row, Mods::None, &this.listing);
+                        scroll_to(&this.scroll, row);
+                    }
+                    cx.notify();
+                } else {
+                    this.go(parent.clone(), cx);
+                }
+            }
+            this.focus_list_soon(cx);
+        });
+        let focus = dialog.read(cx).focus_handle(cx);
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+            view: dialog.clone().into(),
+            focus,
+        })));
+        self.search_dialog = Some((dialog, sub));
+    }
+
+    fn close_search_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.search_dialog.take() {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    fn close_inline_edit_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some((d, _)) = self.inline_edit_dialog.take() {
+            cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(d.entity_id())));
+        }
+    }
+
+    /// Open a regular remote file (`<= 512 KiB`, valid UTF-8, no NUL bytes) in NekoTerm's
+    /// built-in in-memory editor. Works in Private tabs and registers a `SharedRegistry` claim.
+    fn start_inline_edit_target(&mut self, target: Option<&[u8]>, cx: &mut Context<Self>) {
+        let Some(row) = self.sel.target_row(&self.listing, target) else {
+            return;
+        };
+        let Some(entry) = self.listing.at(row).cloned() else {
+            return;
+        };
+        if entry.kind != FileType::File {
+            self.toast(
+                ToastLevel::Info,
+                "Only regular files can be edited in NekoTerm.".into(),
+                cx,
+            );
+            return;
+        }
+        let path = self.cwd.join(&entry.raw);
+        self.open_inline_edit_path(path, entry.size, cx);
+    }
+
+    fn start_inline_edit_previewed(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.preview.active() else {
+            return;
+        };
+        if active.entry_kind != FileType::File {
+            return;
+        }
+        let path = active.path.clone();
+        self.open_inline_edit_path(path, None, cx);
+    }
+
+    fn open_inline_edit_path(
+        &mut self,
+        path: RemotePath,
+        known_size: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.current_client() else {
+            self.toast(
+                ToastLevel::Warning,
+                "Connect to the server before editing.".into(),
+                cx,
+            );
+            return;
+        };
+        if let Some(sz) = known_size
+            && sz > inline_edit::MAX_INLINE_EDIT_BYTES
+        {
+            self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "File is larger than {} (built-in editor limit). Use Edit in local editor instead.",
+                    format_size(inline_edit::MAX_INLINE_EDIT_BYTES)
+                ),
+                cx,
+            );
+            return;
+        }
+        let reg = cx
+            .try_global::<registry::SharedRegistry>()
+            .cloned()
+            .unwrap_or_default();
+        let owner = registry::next_owner();
+        let server =
+            registry::server_key(self.origin_connection.as_deref().unwrap_or(""), &self.host);
+        let holder = self
+            .origin_bookmark
+            .clone()
+            .unwrap_or_else(|| self.host.clone());
+        let file_label = safe_text(path.as_bytes());
+        if let Err(existing_holder) = reg.with(|r| r.claim(owner, &server, &path, &holder)) {
+            self.toast(
+                ToastLevel::Warning,
+                registry::already_editing_text(&file_label, &existing_holder),
+                cx,
+            );
+            return;
+        }
+
+        // RAII guard: releases the `SharedRegistry` claim automatically on any early return,
+        // error, or `FilesView` drop while the remote file is loading, and is disarmed only when
+        // ownership transfers into `InlineEditDialog`.
+        struct ClaimGuard {
+            reg: registry::SharedRegistry,
+            owner: registry::OwnerId,
+            path: RemotePath,
+            armed: bool,
+        }
+        impl Drop for ClaimGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.reg.with(|r| r.release(self.owner, &self.path));
+                }
+            }
+        }
+        let mut guard = ClaimGuard {
+            reg: reg.clone(),
+            owner,
+            path: path.clone(),
+            armed: true,
+        };
+
+        let mono_family = cx
+            .try_global::<crate::app::SettingsGlobal>()
+            .map(|s| s.0.font_family.clone())
+            .unwrap_or_default();
+        let prod_lock = self.prod_lock.is_some();
+        let attach_epoch = self.attach_epoch;
+        let path_bg = path.clone();
+        let client_bg = client.clone();
+
+        let Ok(job) = runtime::spawn(async move {
+            let attrs = client_bg
+                .lstat(path_bg.clone())
+                .await
+                .map_err(|e| format!("Could not stat file: {e}"))?;
+            if attrs.file_type() != FileType::File {
+                return Err("Only regular files can be edited in NekoTerm.".to_string());
+            }
+            if let Some(sz) = attrs.size
+                && sz > inline_edit::MAX_INLINE_EDIT_BYTES
+            {
+                return Err(format!(
+                    "File is larger than {} (built-in editor limit).",
+                    format_size(inline_edit::MAX_INLINE_EDIT_BYTES)
+                ));
+            }
+            let bytes = inline_edit::read_remote_inline_file(&client_bg, &path_bg)
+                .await
+                .map_err(|e| format!("Could not read remote file: {e}"))?;
+            let text = inline_edit::validate_inline_bytes(&bytes)?;
+            let baseline = inline_edit::InlineBaseline {
+                size: bytes.len() as u64,
+                mtime: attrs.mtime.map(u64::from),
+                sha256: inline_edit::sha256_bytes(&bytes),
+            };
+            Ok::<(String, inline_edit::InlineBaseline), String>((text, baseline))
+        }) else {
+            drop(guard);
+            self.toast(
+                ToastLevel::Error,
+                "Background SSH runtime is unavailable.".into(),
+                cx,
+            );
+            return;
+        };
+
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(job).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.attach_epoch != attach_epoch {
+                    return;
+                }
+                match res {
+                    Ok(Ok((text, baseline))) => {
+                        v.close_inline_edit_dialog(cx);
+                        // Transfer claim ownership to `InlineEditDialog` (which releases on Drop).
+                        guard.armed = false;
+                        let dialog = cx.new(|cx| {
+                            inline_edit::InlineEditDialog::new(
+                                path.clone(),
+                                text,
+                                baseline,
+                                client,
+                                reg.clone(),
+                                owner,
+                                prod_lock || v.prod_lock.is_some(),
+                                mono_family,
+                                cx,
+                            )
+                        });
+                        let sub = cx.subscribe(
+                            &dialog,
+                            |this, d, ev: &inline_edit::InlineEditEvent, cx| match ev {
+                                inline_edit::InlineEditEvent::Saved { .. } => {
+                                    this.refresh(cx);
+                                }
+                                inline_edit::InlineEditEvent::Closed => {
+                                    let eid = d.entity_id();
+                                    this.inline_edit_dialog = None;
+                                    cx.emit(FilesEvent::App(AppRequest::CloseDialogOf(eid)));
+                                    this.focus_list_soon(cx);
+                                }
+                            },
+                        );
+                        let focus = dialog.read(cx).focus_handle(cx);
+                        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Custom {
+                            view: dialog.clone().into(),
+                            focus,
+                        })));
+                        v.inline_edit_dialog = Some((dialog, sub));
+                    }
+                    Ok(Err(msg)) => {
+                        v.toast(ToastLevel::Warning, msg, cx);
+                    }
+                    Err(_) => {
+                        v.toast(ToastLevel::Error, "Could not load remote file.".into(), cx);
+                    }
+                }
+            });
+            drop(guard);
+        })
+        .detach();
+    }
+
+    /// Prompt for a `.tar.gz` filename and compress the selected entries on the remote server
+    /// (gated by Prod-Lock confirmation when `self.prod_lock.is_some()`).
+    fn compress_selected_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.current_client().is_none() {
+            return;
+        }
+        let names: Vec<Vec<u8>> = self
+            .sel
+            .entries_in_order(&self.listing)
+            .into_iter()
+            .map(|e| e.raw.to_vec())
+            .collect();
+        if names.is_empty() {
+            self.toast(
+                ToastLevel::Info,
+                "Select files or folders to compress.".into(),
+                cx,
+            );
+            return;
+        }
+        let default_name = if names.len() == 1 {
+            format!("{}.tar.gz", safe_text(&names[0]))
+        } else {
+            "archive.tar.gz".to_string()
+        };
+        let folder = self.cwd.clone();
+        let prod_locked = self.prod_lock.is_some();
+        let me = cx.weak_entity();
+        self.prompt(
+            PromptSpec {
+                title: if prod_locked {
+                    "PROD LOCK: Compress to .tar.gz".into()
+                } else {
+                    "Compress to .tar.gz".into()
+                },
+                label: if prod_locked {
+                    "Archive filename (creates a new file on Production):".into()
+                } else {
+                    "Archive filename:".into()
+                },
+                initial: default_name,
+                allow_empty: false,
+                confirm_label: "Compress".into(),
+                then: Rc::new(move |val, _w, cx| {
+                    let archive_name = val.trim().to_string();
+                    let folder = folder.clone();
+                    let names = names.clone();
+                    let _ = me.update(cx, |v, cx| {
+                        let now_prod = prod_locked || v.prod_lock.is_some();
+                        if now_prod {
+                            v.confirm_compress_prod(folder, names, archive_name, cx);
+                        } else {
+                            v.run_compress_tar_gz(folder, names, archive_name, false, cx);
+                        }
+                    });
+                }),
+            },
+            cx,
+        );
+    }
+
+    /// Explicit Production confirmation (`danger: true`, `quiet_period: true`, default Cancel)
+    /// before writing a `.tar.gz` archive on a Production host.
+    fn confirm_compress_prod(
+        &mut self,
+        folder: RemotePath,
+        names: Vec<Vec<u8>>,
+        archive_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(why) = check_new_name(&archive_name) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        let lower = archive_name.to_ascii_lowercase();
+        if !(lower.ends_with(".tar.gz") || lower.ends_with(".tgz")) {
+            self.toast(
+                ToastLevel::Warning,
+                "Archive name must end with .tar.gz or .tgz.".into(),
+                cx,
+            );
+            return;
+        }
+        let me = cx.weak_entity();
+        let spec = ConfirmSpec {
+            title: "PROD LOCK: Create archive on Production?".into(),
+            message: format!(
+                "Create \"{}\" in {} on a Production host?",
+                safe_text(archive_name.as_bytes()),
+                safe_text(folder.as_bytes())
+            ),
+            confirm_label: "Compress".into(),
+            cancel_label: None,
+            danger: true,
+            starts_on_confirm: false,
+            unattended: false,
+            quiet_period: true,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let folder = folder.clone();
+                let names = names.clone();
+                let archive_name = archive_name.clone();
+                let _ = me.update(cx, |v, cx| {
+                    v.run_compress_tar_gz(folder, names, archive_name, true, cx)
+                });
+            }),
+        };
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+    }
+
+    fn run_compress_tar_gz(
+        &mut self,
+        folder: RemotePath,
+        names: Vec<Vec<u8>>,
+        archive_name: String,
+        confirmed_for_prod: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock turned on before compression started; try again to confirm."
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        if let Err(why) = check_new_name(&archive_name) {
+            self.toast(ToastLevel::Warning, why.into(), cx);
+            return;
+        }
+        let lower = archive_name.to_ascii_lowercase();
+        if !(lower.ends_with(".tar.gz") || lower.ends_with(".tgz")) {
+            self.toast(
+                ToastLevel::Warning,
+                "Archive name must end with .tar.gz or .tgz.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(client) = self.current_client() else {
+            return;
+        };
+        if let Some(prev) = self.archive_cancel.take() {
+            prev.cancel();
+        }
+        self.archive_gen = self.archive_gen.wrapping_add(1);
+        let run_gen = self.archive_gen;
+        let tok = nekoterm_core::ssh::sftp::CancellationToken::new();
+        self.archive_cancel = Some(tok.clone());
+        let dest = folder.join(archive_name.as_bytes());
+        self.toast(
+            ToastLevel::Info,
+            format!("Creating {archive_name} over SFTP..."),
+            cx,
+        );
+
+        let dest_bg = dest.clone();
+        let Ok(job) = runtime::spawn(async move {
+            nekoterm_core::ssh::sftp::create_remote_tar_gz(&client, &folder, &names, dest_bg, tok)
+                .await
+        }) else {
+            if self.archive_gen == run_gen {
+                self.archive_cancel = None;
+            }
+            self.toast(
+                ToastLevel::Error,
+                "Background SSH runtime is unavailable.".into(),
+                cx,
+            );
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(job).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.archive_gen == run_gen {
+                    v.archive_cancel = None;
+                }
+                match res {
+                    Ok(Ok(rep)) => {
+                        v.want_select = Some(archive_name.as_bytes().to_vec());
+                        v.refresh(cx);
+                        let mut msg = format!(
+                            "Created {archive_name} ({} file{}, {} folder{}).",
+                            rep.files,
+                            plural(rep.files as u64),
+                            rep.dirs,
+                            plural(rep.dirs as u64),
+                        );
+                        if rep.skipped_symlinks > 0 {
+                            msg.push_str(&format!(
+                                " Skipped {} symlink{}.",
+                                rep.skipped_symlinks,
+                                plural(rep.skipped_symlinks as u64)
+                            ));
+                        }
+                        v.toast(ToastLevel::Success, msg, cx);
+                    }
+                    Ok(Err(e)) => {
+                        v.toast(
+                            ToastLevel::Error,
+                            format!("Could not create archive: {e}"),
+                            cx,
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Confirm and extract a remote `.tar.gz`/`.tgz`/`.tar` archive into the current folder
+    /// (gated by Prod-Lock confirmation when `self.prod_lock.is_some()`).
+    fn extract_archive_prompt(&mut self, target: Option<&[u8]>, cx: &mut Context<Self>) {
+        let Some(row) = self.sel.target_row(&self.listing, target) else {
+            return;
+        };
+        let Some(entry) = self.listing.at(row).cloned() else {
+            return;
+        };
+        if entry.kind != FileType::File || !nekoterm_core::ssh::sftp::is_archive_name(&entry.raw) {
+            return;
+        }
+        let archive_path = self.cwd.join(&entry.raw);
+        let dest_dir = self.cwd.clone();
+        let shown = safe_text(&entry.raw);
+        let prod_locked = self.prod_lock.is_some();
+        let me = cx.weak_entity();
+        let spec = ConfirmSpec {
+            title: if prod_locked {
+                "PROD LOCK: Extract archive on Production?".into()
+            } else {
+                "Extract archive here?".into()
+            },
+            message: if prod_locked {
+                format!(
+                    "Extract \"{shown}\" into {} on a Production host? Existing files with matching paths will be replaced. Symlinks and path traversal entries are rejected.",
+                    safe_text(dest_dir.as_bytes())
+                )
+            } else {
+                format!(
+                    "Extract \"{shown}\" into {}? Existing files with matching paths will be replaced. Symlinks and path traversal entries are rejected.",
+                    safe_text(dest_dir.as_bytes())
+                )
+            },
+            confirm_label: "Extract".into(),
+            cancel_label: None,
+            danger: prod_locked,
+            starts_on_confirm: !prod_locked,
+            unattended: false,
+            quiet_period: prod_locked,
+            alt: None,
+            details: Vec::new(),
+            require_phrase: None,
+            then: Rc::new(move |_w, cx| {
+                let archive_path = archive_path.clone();
+                let dest_dir = dest_dir.clone();
+                let shown = shown.clone();
+                let _ = me.update(cx, |v, cx| {
+                    v.run_extract_archive(archive_path, dest_dir, shown, prod_locked, cx)
+                });
+            }),
+        };
+        cx.emit(FilesEvent::App(AppRequest::Open(DialogKind::Confirm(spec))));
+    }
+
+    fn run_extract_archive(
+        &mut self,
+        archive_path: RemotePath,
+        dest_dir: RemotePath,
+        shown: String,
+        confirmed_for_prod: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if dialogs::prod_lock_mid_dialog_aborted(confirmed_for_prod, self.prod_lock.is_some()) {
+            self.toast(
+                ToastLevel::Warning,
+                "Production lock turned on before extraction started; try again to confirm.".into(),
+                cx,
+            );
+            return;
+        }
+        let Some(client) = self.current_client() else {
+            return;
+        };
+        if let Some(prev) = self.archive_cancel.take() {
+            prev.cancel();
+        }
+        self.archive_gen = self.archive_gen.wrapping_add(1);
+        let run_gen = self.archive_gen;
+        let tok = nekoterm_core::ssh::sftp::CancellationToken::new();
+        self.archive_cancel = Some(tok.clone());
+        self.toast(
+            ToastLevel::Info,
+            format!("Extracting {shown} over SFTP..."),
+            cx,
+        );
+
+        let Ok(job) = runtime::spawn(async move {
+            nekoterm_core::ssh::sftp::extract_remote_archive(&client, &archive_path, &dest_dir, tok)
+                .await
+        }) else {
+            if self.archive_gen == run_gen {
+                self.archive_cancel = None;
+            }
+            self.toast(
+                ToastLevel::Error,
+                "Background SSH runtime is unavailable.".into(),
+                cx,
+            );
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(job).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.archive_gen == run_gen {
+                    v.archive_cancel = None;
+                }
+                match res {
+                    Ok(Ok(rep)) => {
+                        v.refresh(cx);
+                        v.toast(
+                            ToastLevel::Success,
+                            format!(
+                                "Extracted {shown} ({} file{}, {} folder{}).",
+                                rep.files,
+                                plural(rep.files as u64),
+                                rep.dirs,
+                                plural(rep.dirs as u64),
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        v.toast(
+                            ToastLevel::Error,
+                            format!("Archive extraction refused or failed: {e}"),
+                            cx,
+                        );
+                    }
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Download selected entries to a picked local folder and reveal that folder in the OS file
+    /// manager upon completion.
+    fn export_and_reveal_selected(&mut self, cx: &mut Context<Self>) {
+        let items: Vec<(Vec<u8>, FileType)> = self
+            .sel
+            .entries_in_order(&self.listing)
+            .into_iter()
+            .map(|e| (e.raw.to_vec(), e.kind))
+            .collect();
+        if items.is_empty() {
+            self.toast(ToastLevel::Info, "Select what to export first.".into(), cx);
+            return;
+        }
+        let from = self.cwd.clone();
+        let route = self.list_route;
+        self.pick_folder(
+            "Export & reveal here",
+            "Folder on this computer to export into (will open when done):",
+            Box::new(move |v, mut dirs, cx| {
+                if let Some(dir) = dirs.pop() {
+                    v.download_to_inner(from, items, dir, route, true, cx);
+                }
+            }),
+            cx,
+        );
     }
 
     // ------------------------------------------------------------ quick preview
@@ -5902,6 +6678,18 @@ impl FilesView {
         route: StripRoute,
         cx: &mut Context<Self>,
     ) {
+        self.download_to_inner(from, items, dir, route, false, cx);
+    }
+
+    fn download_to_inner(
+        &mut self,
+        from: RemotePath,
+        items: Vec<(Vec<u8>, FileType)>,
+        dir: PathBuf,
+        route: StripRoute,
+        reveal_after: bool,
+        cx: &mut Context<Self>,
+    ) {
         let plan_gen = self.download_plan_gen;
         let attach_epoch = self.attach_epoch;
         let dir_bg = dir.clone();
@@ -5950,8 +6738,11 @@ impl FilesView {
                     );
                     return;
                 };
-                v.last_dir = Some(dir);
+                v.last_dir = Some(dir.clone());
                 let batch = v.new_batch(route);
+                if reveal_after && (!proceed.is_empty() || !merge.is_empty()) {
+                    v.reveal_on_download_batch = Some((batch, dir));
+                }
                 for why in warnings {
                     v.toast(ToastLevel::Warning, why, cx);
                 }
@@ -6554,6 +7345,34 @@ impl FilesView {
                 let dir = p.parent().unwrap_or(p).to_path_buf();
                 cx.emit(FilesEvent::LocalChanged(dir));
             }
+            if let QueueEvent::State { id, state, .. } = &ev
+                && let Some((reveal_batch, _)) = &self.reveal_on_download_batch
+                && self.batch_of.get(id) == Some(reveal_batch)
+            {
+                match state {
+                    TransferState::Failed { .. } | TransferState::Cancelled => {
+                        self.reveal_on_download_batch = None;
+                    }
+                    TransferState::Completed => {
+                        let batch_id = *reveal_batch;
+                        let all_done = self
+                            .board
+                            .rows
+                            .iter()
+                            .filter(|r| r.batch == batch_id)
+                            .all(|r| matches!(r.state, RowState::Completed));
+                        if all_done
+                            && let Some((_, reveal_dir)) = self.reveal_on_download_batch.take()
+                        {
+                            cx.background_spawn(async move {
+                                let _ = nekoterm_core::platform::open_in_file_manager(&reveal_dir);
+                            })
+                            .detach();
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let QueueEvent::State {
                 id,
                 state: TransferState::Completed,
@@ -6950,6 +7769,62 @@ impl FilesView {
     /// The plan runs on this pane's transfer queue, so conflicts, merging into a folder and the
     /// names are asked about exactly as for the buttons.
     fn dropped(&mut self, d: &rows::ResolvedDrag, onto: drag::Place, cx: &mut Context<Self>) {
+        if let (drag::Place::Remote(from_dir), drag::Place::Remote(onto_dir)) = (&d.from, &onto)
+            && let Some(src_view) = d.origin.as_ref().and_then(|w| w.upgrade())
+        {
+            let src_owner = src_view.read(cx).owner_id();
+            match drag::plan_remote_copy(
+                src_owner,
+                from_dir,
+                &d.items,
+                self.view_owner_id,
+                onto_dir,
+            ) {
+                drag::Plan::RemoteCopy { from, items, into } => {
+                    if self.current_client().is_none() {
+                        self.toast(
+                            ToastLevel::Warning,
+                            "Destination server is not connected.".into(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let src_info = {
+                        let sv = src_view.read(cx);
+                        sv.current_client().map(|client| {
+                            let label = sv
+                                .origin_bookmark
+                                .clone()
+                                .or_else(|| sv.origin_connection.clone())
+                                .unwrap_or_else(|| sv.host.clone());
+                            (client, label)
+                        })
+                    };
+                    if let Some((src_client, src_label)) = src_info {
+                        cx.emit(FilesEvent::CopyToServer(CopyToServerRequest {
+                            items,
+                            from_dir: from,
+                            src_client,
+                            src_label,
+                            src_owner,
+                            preferred_target: Some((self.view_owner_id, into)),
+                        }));
+                    } else {
+                        self.toast(
+                            ToastLevel::Warning,
+                            "Source server is not connected.".into(),
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                drag::Plan::Nothing(t) if !t.is_empty() => {
+                    self.toast(ToastLevel::Info, t.to_string(), cx);
+                    return;
+                }
+                _ => return,
+            }
+        }
         match drag::plan(&d.from, &d.items, &onto) {
             drag::Plan::Upload { into, paths } => {
                 let route = self.list_route;
@@ -7725,6 +8600,20 @@ impl Render for FilesView {
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.open_compare_picker(cx)),
             ))
+            .child(small_btn(
+                "files-search",
+                "Search...",
+                SmallBtnStyle::Toolbar(self.can_compare()),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.open_search_dialog(cx)),
+            ))
+            .child(small_btn(
+                "files-export-reveal",
+                "Export & reveal...",
+                SmallBtnStyle::Toolbar(connected && has_sel),
+                &p,
+                cx.listener(|this, _e: &ClickEvent, _w, cx| this.export_and_reveal_selected(cx)),
+            ))
             .child(rows::hidden_toggle(
                 "files-hidden",
                 self.listing.show_hidden(),
@@ -7956,6 +8845,7 @@ impl Render for FilesView {
             let me_pretty = me.clone();
             let me_hex = me.clone();
             let me_copy = me.clone();
+            let me_quick_edit = me.clone();
             let me_dl = me.clone();
             let me_reload = me.clone();
             let me_close = me.clone();
@@ -7985,6 +8875,9 @@ impl Render for FilesView {
                     }),
                     on_copy: Rc::new(move |_, _, cx| {
                         me_copy.update(cx, |v, cx| v.copy_preview_text(cx));
+                    }),
+                    on_quick_edit: Rc::new(move |_, _, cx| {
+                        me_quick_edit.update(cx, |v, cx| v.start_inline_edit_previewed(cx));
                     }),
                     on_download: Rc::new(move |_, _, cx| {
                         me_dl.update(cx, |v, cx| v.download_previewed(cx));
@@ -8094,6 +8987,9 @@ fn combine_close_decision(
 impl Drop for FilesView {
     fn drop(&mut self) {
         self.preview.close();
+        if let Some(tok) = self.archive_cancel.take() {
+            tok.cancel();
+        }
         self.sync_ops = None;
         if let Some((store, id)) = self.pins_sub.take() {
             store.unsubscribe_events(id);
@@ -9426,7 +10322,8 @@ mod focus_tests {
                 FilesEvent::TitleChanged
                 | FilesEvent::Attention
                 | FilesEvent::TransfersChanged
-                | FilesEvent::LocalChanged(_) => {}
+                | FilesEvent::LocalChanged(_)
+                | FilesEvent::CopyToServer(_) => {}
             })
             .detach();
             view.update(cx, |v, _cx| {

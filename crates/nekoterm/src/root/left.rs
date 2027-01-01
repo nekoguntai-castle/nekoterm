@@ -1892,6 +1892,9 @@ impl Root {
             SshEvent::FilesLocalChanged(p) => {
                 self.refresh_local_if_affected(p, cx);
             }
+            SshEvent::FilesCopyToServer(req) => {
+                self.open_server_copy_dialog(req.clone(), window, cx);
+            }
             _ => {}
         }
     }

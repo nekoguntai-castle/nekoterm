@@ -143,6 +143,7 @@ pub fn group_of(a: &Action) -> Group {
         | Action::ImportSshConfig => Group::Vault,
         Action::Settings
         | Action::NewWindow
+        | Action::ToggleVisor
         | Action::CommandPalette
         | Action::Themes
         | Action::CustomizeToolbar
@@ -201,6 +202,7 @@ pub fn opens_dialog(a: &Action) -> bool {
         | Action::InbandSendFile
         | Action::InbandReceiveFile => true,
         Action::NewTab
+        | Action::ToggleVisor
         | Action::MoveTabToNewWindow
         | Action::NewTabWithShell
         | Action::CloseTab
@@ -296,6 +298,7 @@ pub fn keyboard_only(a: &Action) -> bool {
         | Action::FocusSidebar
         | Action::Quit => true,
         Action::NewTab
+        | Action::ToggleVisor
         | Action::MoveTabToNewWindow
         | Action::SplitWithTab
         | Action::NewTabWithShell

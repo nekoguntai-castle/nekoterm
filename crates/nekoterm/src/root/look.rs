@@ -315,18 +315,30 @@ impl Root {
     /// and give the palette the ground's opacity: what a pane without a profile of its own (the
     /// Welcome and notice panes) is filled at. The palette works its text colours out from both.
     fn sync_chrome_alpha(&mut self, chrome: u8, window: &mut Window, cx: &mut Context<Self>) {
-        let alpha = bg_effect::chrome_alpha(self.window.see_through(), chrome);
-        let ground = pane_alpha(
-            &bg_effect::plan_for(&self.resolved_for(&Layers::default())),
-            &self.window,
+        let hc = crate::readable::high_contrast_effective(
+            &self.settings,
+            nekoterm_core::platform::high_contrast(),
         );
+        let (alpha, ground) = if hc {
+            (1.0, 1.0)
+        } else {
+            (
+                bg_effect::chrome_alpha(self.window.see_through(), chrome),
+                pane_alpha(
+                    &bg_effect::plan_for(&self.resolved_for(&Layers::default())),
+                    &self.window,
+                ),
+            )
+        };
         // This window's sidebar draws with this window's levels, not the global palette's.
         self.sidebar
             .update(cx, |s, cx| s.set_see_through(alpha, ground, cx));
         if self.palette.chrome_alpha == alpha && self.palette.ground_alpha == ground {
             return;
         }
-        self.palette.set_see_through(alpha, ground);
+        if !hc {
+            self.palette.set_see_through(alpha, ground);
+        }
         if self.owns_window_globals(window, cx) {
             cx.set_global(self.palette);
         }
@@ -339,14 +351,16 @@ impl Root {
     /// default button. The global is the one copy that counts (every window reads it); this
     /// window's own copy follows it here and in `render`.
     pub(super) fn set_focus_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.palette.focus_visible = visible;
-        crate::ui::palette::set_focus_visible(cx, visible);
+        let effective = visible || crate::ui::palette::always_show_focus_ring();
+        self.palette.focus_visible = effective;
+        crate::ui::palette::set_focus_visible(cx, effective);
     }
 
     /// Take the focus ring's visibility from the global, which another window may have changed.
     pub(super) fn follow_focus_visible(&mut self, cx: &Context<Self>) {
         if let Some(g) = cx.try_global::<crate::ui::palette::Palette>() {
-            self.palette.focus_visible = g.focus_visible;
+            self.palette.focus_visible =
+                g.focus_visible || crate::ui::palette::always_show_focus_ring();
         }
     }
 
@@ -932,8 +946,14 @@ impl Root {
                     b: c.b,
                 }
             });
-        s.min_contrast =
-            crate::readable::effective(crate::readable::setting(&r), spec.is_some(), alpha < 1.0);
+        let hc =
+            crate::readable::high_contrast_effective(&r, nekoterm_core::platform::high_contrast());
+        s.min_contrast = crate::readable::effective_with_accessibility(
+            crate::readable::setting(&r),
+            spec.is_some(),
+            alpha < 1.0,
+            hc,
+        );
     }
 }
 

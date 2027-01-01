@@ -15,6 +15,7 @@
 //! sizes are bounds not allocations, and a server that breaks the protocol or stops answering
 //! ends the session with a typed [`SftpError`].
 
+pub mod archive;
 mod client;
 mod compare;
 mod engine;
@@ -27,10 +28,17 @@ pub mod preview;
 mod progress;
 mod pump;
 mod queue;
+pub mod search;
 mod transfer;
 mod tree;
 mod wire;
 
+pub use archive::{
+    ArchiveEntry, ArchiveEntryKind, ArchiveReport, MAX_ARCHIVE_COMPRESSED_BYTES,
+    MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_UNCOMPRESSED_BYTES, compress_tar_gz, create_remote_tar_gz,
+    decompress_archive, decompress_tar_gz, extract_remote_archive, is_archive_name,
+    is_gzip_archive_name, read_ustar, read_ustar_from, validate_archive_rel_path, write_ustar,
+};
 pub use client::{
     DirEntry, DirReader, Extensions, Limits, LinkTarget, SftpClient, SftpFile, SftpOptions,
     VfsStat, mask_permission_bits,
@@ -65,6 +73,11 @@ pub use queue::{
     ClientProvider, ConflictAnswer, ConflictClosed, ConflictRequest, EndpointId, FixedClient,
     Location, QueueConfig, QueueEvent, QueueEvents, RetryPolicy, TransferId, TransferInfo,
     TransferQueue, TransferSpec, TransferState, backoff_delay, transition_allowed,
+};
+pub use search::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_MATCHES, HARD_MAX_DEPTH,
+    MAX_CONTENT_FILE_BYTES, MAX_TOTAL_CONTENT_READ_BYTES, SearchHit, SearchOptions, SearchReport,
+    find_content_match, is_likely_binary, name_matches, search_remote,
 };
 pub use transfer::{
     Conflict, ConflictAction, ConflictDecision, ConflictPolicy, ConflictResolver, ControlToken,

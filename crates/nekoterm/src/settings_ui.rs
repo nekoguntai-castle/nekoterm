@@ -1091,6 +1091,7 @@ pub struct SettingsDialog {
     locale_select: Entity<Select>,
     ssh_connect_timeout: Entity<NumberField>,
     ssh_keepalive: Entity<NumberField>,
+    visor_height: Entity<NumberField>,
     shell_select: Entity<Select>,
     shells: Vec<nekoterm_core::shell::ShellProfile>,
     /// The look for installed shells has finished (until then the drop-down says "Looking...").
@@ -1406,6 +1407,18 @@ impl SettingsDialog {
                 cx,
             )
         });
+        let vh = f64::from(crate::visor::height_pct(&s));
+        let visor_height = cx.new(|cx| {
+            NumberField::new(
+                "settings-visor-height",
+                vh,
+                f64::from(crate::visor::MIN_HEIGHT_PCT),
+                f64::from(crate::visor::MAX_HEIGHT_PCT),
+                1.0,
+                true,
+                cx,
+            )
+        });
         let default_exec = nekoterm_core::shell::default_profile();
         let shells = vec![default_exec.clone()];
         let (shell_opts, shell_sel) = pickers::looking_options();
@@ -1578,6 +1591,11 @@ impl SettingsDialog {
         num!(ssh_keepalive, |t, v, cx| t.queue(
             crate::connect::mapping::SSH_KEEPALIVE_KEY,
             move |s| crate::connect::mapping::set_ssh_keepalive_secs(s, v as u64),
+            cx
+        ));
+        num!(visor_height, |t, v, cx| t.queue(
+            crate::visor::VISOR_HEIGHT_PCT_KEY,
+            move |s| crate::visor::set_height_pct(s, v.round() as u8),
             cx
         ));
         // Text fields.
@@ -1791,6 +1809,10 @@ impl SettingsDialog {
                     ssh_keepalive.read(cx).focus_handle(cx),
                 ),
                 (
+                    crate::visor::VISOR_HEIGHT_PCT_KEY,
+                    visor_height.read(cx).focus_handle(cx),
+                ),
+                (
                     crate::sync_ui::SYNC_PATH_KEY,
                     sync_path.read(cx).focus_handle(cx),
                 ),
@@ -1854,6 +1876,7 @@ impl SettingsDialog {
             locale_select,
             ssh_connect_timeout,
             ssh_keepalive,
+            visor_height,
             shell_select,
             shells,
             shell_err: None,
@@ -3600,6 +3623,7 @@ impl SettingsDialog {
             &self.auto_lock,
             &self.ssh_connect_timeout,
             &self.ssh_keepalive,
+            &self.visor_height,
         ] {
             n.update(cx, |n, cx| n.set_palette(p, cx));
         }
@@ -3944,6 +3968,19 @@ impl SettingsDialog {
                     self.flag_row(crate::status_bar::GIT_KEY, "sb-git", "Show Git branch in status bar", crate::status_bar::git_enabled, true, true, WriteMode::Debounced, p, cx).into_any_element(),
                     self.flag_row(crate::status_bar::COMMAND_STATUS_KEY, "sb-cmd-status", "Show last command status in status bar", crate::status_bar::command_status_enabled, true, true, WriteMode::Debounced, p, cx).into_any_element(),
                     self.flag_row(crate::status_bar::CLOCK_KEY, "sb-clock", "Show clock in status bar", crate::status_bar::clock_enabled, false, true, WriteMode::Debounced, p, cx).into_any_element(),
+                    self.flag_row(crate::visor::VISOR_ENABLED_KEY, "visor-enabled", "Enable drop-down visor window", crate::visor::enabled, false, true, WriteMode::Debounced, p, cx).into_any_element(),
+                    self.setting_row(
+                        crate::visor::VISOR_HEIGHT_PCT_KEY,
+                        form_row(
+                            "Visor height (%)",
+                            Some("Screen height share (20\u{2013}90%). Bind an OS shortcut to nekoterm --toggle-visor.".into()),
+                            self.visor_height.clone(),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    ).into_any_element(),
+                    self.flag_row(crate::visor::MINIMIZE_TO_TRAY_KEY, "minimize-to-tray", "Minimize to system tray on close", crate::visor::minimize_to_tray, false, true, WriteMode::Debounced, p, cx).into_any_element(),
                 ];
                 // Start-up first: what happens to my tabs when the program starts is the question
                 // people look for on this page (B3-7).
@@ -5474,6 +5511,81 @@ impl SettingsDialog {
                     t(locale, Msg::CursorBlink),
                     |s| s.cursor_blink,
                     |s, v| s.cursor_blink = v,
+                    p,
+                    cx,
+                ))
+                .child(search::scoped_title(
+                    SettingsSection::Appearance,
+                    "accessibility",
+                    "Accessibility",
+                    p,
+                ))
+                .child({
+                    use crate::readable::{REDUCED_MOTION_KEY, TriState, reduced_motion_setting};
+                    let cur = reduced_motion_setting(&self.s);
+                    let rm_segs = extra_choice_segs(
+                        REDUCED_MOTION_KEY,
+                        cur,
+                        TriState::Auto,
+                        TriState::serialize,
+                        &[
+                            ("rm-auto", "Automatic", TriState::Auto),
+                            ("rm-on", "On", TriState::On),
+                            ("rm-off", "Off", TriState::Off),
+                        ],
+                        WriteMode::Immediate,
+                        p,
+                        cx,
+                    );
+                    self.setting_row_stacked(
+                        REDUCED_MOTION_KEY,
+                        form_row_stacked(
+                            "Reduced motion",
+                            Some("Turns off fades, blinking cursor, and visual bell flashes. Automatic follows the OS setting.".into()),
+                            segmented("reduced-motion", p, rm_segs),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    )
+                })
+                .child({
+                    use crate::readable::{HIGH_CONTRAST_KEY, TriState, high_contrast_setting};
+                    let cur = high_contrast_setting(&self.s);
+                    let hc_segs = extra_choice_segs(
+                        HIGH_CONTRAST_KEY,
+                        cur,
+                        TriState::Auto,
+                        TriState::serialize,
+                        &[
+                            ("hc-auto", "Automatic", TriState::Auto),
+                            ("hc-on", "On", TriState::On),
+                            ("hc-off", "Off", TriState::Off),
+                        ],
+                        WriteMode::Immediate,
+                        p,
+                        cx,
+                    );
+                    self.setting_row_stacked(
+                        HIGH_CONTRAST_KEY,
+                        form_row_stacked(
+                            "High contrast",
+                            Some("Boosts text, borders, and focus rings to WCAG AAA and disables translucency. Automatic follows the OS setting.".into()),
+                            segmented("high-contrast", p, hc_segs),
+                            p,
+                        ),
+                        p,
+                        cx,
+                    )
+                })
+                .child(self.flag_row(
+                    crate::readable::ALWAYS_SHOW_FOCUS_RING_KEY,
+                    "always-show-focus-ring",
+                    "Always show keyboard focus ring",
+                    crate::readable::always_show_focus_ring,
+                    false,
+                    true,
+                    WriteMode::Immediate,
                     p,
                     cx,
                 )),

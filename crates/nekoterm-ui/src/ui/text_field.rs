@@ -269,6 +269,8 @@ pub struct TextField {
     id: SharedString,
     /// A font family for the text (a field that holds code or a command); `None`: the window's.
     family: Option<SharedString>,
+    /// Semantic accessibility label (falls back to placeholder when unset).
+    a11y_label: Option<SharedString>,
     /// Room left and right of the text, for something drawn over the field (an icon, a hint).
     pad: (Pixels, Pixels),
 }
@@ -301,8 +303,27 @@ impl TextField {
             first_line: 0,
             id: id.into(),
             family: None,
+            a11y_label: None,
             pad: (px(6.0), px(6.0)),
         }
+    }
+
+    /// Attach an explicit semantic accessibility label (AccessKit-ready).
+    pub fn with_a11y_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.a11y_label = Some(label.into());
+        self
+    }
+
+    /// Semantic accessibility metadata for this text field.
+    pub fn a11y_props(&self) -> crate::ui::a11y::A11yProps {
+        let lbl = self
+            .a11y_label
+            .clone()
+            .unwrap_or_else(|| self.placeholder.clone());
+        crate::ui::a11y::A11yProps::text_input(lbl)
+            .disabled(!self.enabled)
+            .invalid(self.invalid)
+            .password(self.masked && !self.reveal)
     }
 
     /// Leave `left` and `right` pixels of room beside the text (default 6 each).

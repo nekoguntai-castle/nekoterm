@@ -702,6 +702,8 @@ pub enum SshEvent {
     FilesMenu(crate::files::menu::MenuRequest),
     /// The file browser modified a local folder (downloads or compare/sync ops): refresh local view.
     FilesLocalChanged(std::path::PathBuf),
+    /// Remote-to-remote SFTP copy requested by a `FilesView`.
+    FilesCopyToServer(crate::files::CopyToServerRequest),
     TitleChanged,
     /// "Use a separate connection" on the Shared chip: the root asks, then reconnects this pane on
     /// its own connection.
@@ -5221,6 +5223,9 @@ impl SshView {
                         FilesEvent::TransfersChanged => cx.emit(SshEvent::TransfersChanged),
                         FilesEvent::LocalChanged(p) => {
                             cx.emit(SshEvent::FilesLocalChanged(p.clone()))
+                        }
+                        FilesEvent::CopyToServer(req) => {
+                            cx.emit(SshEvent::FilesCopyToServer(req.clone()))
                         }
                     }));
                     self.files = Some((target, view));

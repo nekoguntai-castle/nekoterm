@@ -2276,6 +2276,9 @@ impl Root {
             crate::shell_picker::OPEN_CAST_REPLAY_ID => {
                 return self.run_action(Action::OpenCastReplay, window, cx);
             }
+            crate::shell_picker::TOGGLE_VISOR_ID => {
+                return self.run_action(Action::ToggleVisor, window, cx);
+            }
             _ => {}
         }
         if id == "save_current" {

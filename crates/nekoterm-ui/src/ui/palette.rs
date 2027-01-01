@@ -4,6 +4,21 @@
 
 use nekoterm_store::theme::Appearance;
 use nekoterm_store::{Color, Theme};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Process-wide override forcing keyboard focus rings to stay visible even after mouse presses
+/// (set by the app when `ui.always_show_focus_ring` or high-contrast mode is active).
+static ALWAYS_SHOW_FOCUS_RING: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable always-visible focus rings across all windows.
+pub fn set_always_show_focus_ring(always: bool) {
+    ALWAYS_SHOW_FOCUS_RING.store(always, Ordering::Relaxed);
+}
+
+/// Whether keyboard focus rings are forced visible regardless of pointer input.
+pub fn always_show_focus_ring() -> bool {
+    ALWAYS_SHOW_FOCUS_RING.load(Ordering::Relaxed)
+}
 
 fn srgb_lut() -> &'static [f32; 256] {
     static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
@@ -377,7 +392,7 @@ impl Palette {
             focus_ring,
             // Hidden until the first key, like a browser: a dialog that opens on its own (at
             // start, after a click elsewhere) does not light up its default button.
-            focus_visible: false,
+            focus_visible: always_show_focus_ring(),
             edge: raised.mix(ink, if dark { 0.12 } else { 0.14 }),
             badge_blue,
             badge_blue_text: text_on(badge_blue),
@@ -527,6 +542,87 @@ impl Palette {
     pub fn dim_on_panel(&self) -> Color {
         self.text_dim
     }
+
+    /// Derive a WCAG AAA high-contrast variant of this palette:
+    /// - `text` and `text_dim` boosted to >= 7.0:1 across all UI grounds;
+    /// - `border` and `edge` boosted to >= 4.5:1 across grounds;
+    /// - `focus_ring` boosted to >= 7.0:1 against grounds and kept visible;
+    /// - window translucency disabled (`chrome_alpha = 1.0`, `ground_alpha = 1.0`).
+    pub fn with_high_contrast(mut self) -> Palette {
+        let ink = if self.dark {
+            Color::new(255, 255, 255)
+        } else {
+            Color::new(0, 0, 0)
+        };
+        let grounds = [
+            self.panel,
+            self.raised,
+            self.input_bg,
+            self.bg,
+            self.hover,
+            self.local_tint,
+            self.remote_tint,
+        ];
+        self.chrome_alpha = 1.0;
+        self.ground_alpha = 1.0;
+        self.sheet_floor = 1.0;
+        self.ground_text_floor = 1.0;
+        self.chrome_text_floor = 1.0;
+
+        self.text = ensure_contrast_all(self.solid_text, &grounds, 7.0);
+        self.text_dim = ensure_contrast_all(self.solid_text_dim, &grounds, 7.0);
+        self.solid_text = self.text;
+        self.solid_text_dim = self.text_dim;
+
+        let chrome_grounds = [self.panel, self.raised, self.input_bg, self.bg];
+        self.border = ensure_contrast_all(self.border.mix(ink, 0.5), &chrome_grounds, 4.5);
+        self.edge = ensure_contrast_all(self.edge.mix(ink, 0.5), &chrome_grounds, 4.5);
+        self.focus_ring = ensure_contrast_all(ink, &chrome_grounds, 7.0);
+        self.focus_visible = true;
+
+        self.accent_fg = ensure_contrast_all(self.accent_fg, &grounds, 7.0);
+        // Ensure accent fill and its button label meet WCAG AAA (7.0:1) while staying distinct
+        // from surfaces.
+        let accent_ok =
+            |c: Color| contrast(text_on(c), c) >= 7.0 && contrast(c, self.raised) >= 3.0;
+        if !accent_ok(self.accent) {
+            let mut best = self.accent;
+            for step in 1..=20 {
+                let t = step as f32 / 20.0;
+                for cand in [
+                    self.accent.mix(Color::new(255, 255, 255), t),
+                    self.accent.mix(Color::new(0, 0, 0), t),
+                ] {
+                    if accent_ok(cand) {
+                        best = cand;
+                        break;
+                    }
+                }
+                if accent_ok(best) {
+                    break;
+                }
+            }
+            if !accent_ok(best) {
+                best = ensure_contrast(self.accent, self.raised, 7.0);
+            }
+            self.accent = best;
+        }
+        self.accent_text = text_on(self.accent);
+        self.pane_active = self.accent_fg;
+        self.pane_active_quiet =
+            ensure_contrast_all(self.accent.mix(self.bg, 0.5), &[self.bg, self.panel], 4.5);
+        self.selected_text = ensure_contrast(self.text, self.selected, 7.0);
+        self.disabled_fg =
+            ensure_contrast_all(self.disabled_fg, &[self.disabled_bg, self.raised], 7.0);
+        self.danger =
+            ensure_contrast_all(self.danger, &[self.raised, self.panel, self.input_bg], 7.0);
+        self.warn = ensure_contrast_all(self.warn, &[self.raised, self.panel, self.input_bg], 7.0);
+        self.ok = ensure_contrast_all(self.ok, &[self.raised, self.panel, self.input_bg], 7.0);
+        self.side_local = ensure_contrast_all(self.side_local, &chrome_grounds, 7.0);
+        self.side_remote = ensure_contrast_all(self.side_remote, &chrome_grounds, 7.0);
+        self.server_text = ensure_contrast(self.server_text, self.raised, 7.0);
+        self
+    }
 }
 
 pub fn hsla(c: Color) -> gpui::Hsla {
@@ -558,13 +654,14 @@ pub fn current(cx: &gpui::App) -> Palette {
 /// is the one copy that counts: a window's own palette takes the flag from it when it draws.
 /// Only a change redraws; returns whether it changed.
 pub fn set_focus_visible(cx: &mut gpui::App, visible: bool) -> bool {
+    let effective = visible || always_show_focus_ring();
     let Some(mut p) = cx.try_global::<Palette>().copied() else {
         return false;
     };
-    if p.focus_visible == visible {
+    if p.focus_visible == effective {
         return false;
     }
-    p.focus_visible = visible;
+    p.focus_visible = effective;
     cx.set_global(p);
     cx.refresh_windows();
     true
@@ -1153,5 +1250,95 @@ mod focus_visible_tests {
             assert!(set_focus_visible(cx, false));
             assert!(!cx.global::<Palette>().focus_visible);
         });
+    }
+
+    #[test]
+    fn high_contrast_palette_meets_wcag_aaa_and_disables_translucency() {
+        for t in builtin_themes() {
+            let mut p = Palette::from_theme(&t);
+            p.set_see_through(0.7, 0.7);
+            let hc = p.with_high_contrast();
+            assert_eq!(hc.chrome_alpha, 1.0, "{}", t.name);
+            assert_eq!(hc.ground_alpha, 1.0, "{}", t.name);
+            assert!(hc.focus_visible, "{}", t.name);
+            let grounds = [hc.panel, hc.raised, hc.input_bg, hc.bg];
+            for g in grounds {
+                assert!(
+                    contrast(hc.text, g) >= 7.0 - 0.05,
+                    "{}: text contrast {} on {:?}",
+                    t.name,
+                    contrast(hc.text, g),
+                    g
+                );
+                assert!(
+                    contrast(hc.text_dim, g) >= 7.0 - 0.05,
+                    "{}: text_dim contrast {} on {:?}",
+                    t.name,
+                    contrast(hc.text_dim, g),
+                    g
+                );
+                assert!(
+                    contrast(hc.border, g) >= 4.5 - 0.05,
+                    "{}: border contrast {} on {:?}",
+                    t.name,
+                    contrast(hc.border, g),
+                    g
+                );
+                assert!(
+                    contrast(hc.edge, g) >= 4.5 - 0.05,
+                    "{}: edge contrast {} on {:?}",
+                    t.name,
+                    contrast(hc.edge, g),
+                    g
+                );
+                assert!(
+                    contrast(hc.focus_ring, g) >= 7.0 - 0.05,
+                    "{}: focus_ring contrast {} on {:?}",
+                    t.name,
+                    contrast(hc.focus_ring, g),
+                    g
+                );
+            }
+            assert!(
+                contrast(hc.accent_text, hc.accent) >= 7.0 - 0.05,
+                "{}: accent_text contrast {}",
+                t.name,
+                contrast(hc.accent_text, hc.accent)
+            );
+            assert!(
+                contrast(hc.pane_active, hc.bg) >= 7.0 - 0.05,
+                "{}: pane_active contrast {}",
+                t.name,
+                contrast(hc.pane_active, hc.bg)
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_high_contrast_themes_satisfy_wcag_aaa() {
+        use nekoterm_store::theme::{HIGH_CONTRAST_DARK_ID, HIGH_CONTRAST_LIGHT_ID, builtin_theme};
+        let dark = builtin_theme(HIGH_CONTRAST_DARK_ID).expect("high-contrast-dark");
+        assert_eq!(dark.background, Color::hex(0x000000));
+        assert_eq!(dark.foreground, Color::hex(0xffffff));
+        assert!(contrast(dark.foreground, dark.background) >= 20.9);
+        for (i, &c) in dark.ansi.iter().enumerate().skip(1) {
+            assert!(
+                contrast(c, dark.background) >= 7.0,
+                "dark ansi[{i}] contrast {}",
+                contrast(c, dark.background)
+            );
+        }
+
+        let light = builtin_theme(HIGH_CONTRAST_LIGHT_ID).expect("high-contrast-light");
+        assert_eq!(light.background, Color::hex(0xffffff));
+        assert_eq!(light.foreground, Color::hex(0x000000));
+        assert!(contrast(light.foreground, light.background) >= 20.9);
+        for (i, &c) in light.ansi.iter().enumerate().take(15) {
+            assert!(
+                contrast(c, light.background) >= 7.0,
+                "light ansi[{i}] contrast {}",
+                contrast(c, light.background)
+            );
+        }
     }
 }

@@ -91,6 +91,11 @@ pub fn dialog_footer_centered() -> Div {
     dialog_footer().items_center()
 }
 
+/// Semantic accessibility metadata for a modal dialog frame.
+pub fn modal_a11y(title: impl Into<SharedString>) -> crate::ui::a11y::A11yProps {
+    crate::ui::a11y::A11yProps::dialog(title)
+}
+
 /// The dialog box. `body` fills the middle; `footer` holds the buttons.
 pub fn modal_frame(
     p: &Palette,

@@ -691,6 +691,8 @@ const TMUX_CC_MODES: &[Choice] = &[ch("off", "Off"), ch("ask", "Ask"), ch("auto"
 
 const TAB_BAR_POSITIONS: &[Choice] = &[ch("top", "Top"), ch("left", "Left"), ch("right", "Right")];
 
+const AUTO_ON_OFF: &[Choice] = &[ch("auto", "Automatic"), ch("on", "On"), ch("off", "Off")];
+
 /// Validate `ui.discovery_aws_profile` / `ui.discovery_aws_region`: empty (default) or
 /// `^[A-Za-z0-9._-]{1,64}$` with no leading `-`.
 fn check_aws_identifier_or_empty(s: &str) -> bool {
@@ -991,6 +993,33 @@ static REGISTRY: &[SettingInfo] = &[
         "Display the local time (HH:MM) on the right side of the bottom status bar. Absent means off",
     )
     .keywords(&["status bar", "clock", "time"]),
+    row(
+        "ui.visor_enabled",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Window),
+        "Drop-down visor window",
+        "Allow toggling a top-anchored drop-down terminal window with --toggle-visor or the menu. Absent means off",
+    )
+    .keywords(&["visor", "quake", "dropdown", "drop-down", "hotkey", "overlay"]),
+    row(
+        "ui.visor_height_pct",
+        Kind::int(20, 90),
+        DefaultValue::Absent(&DefaultValue::Int(45)),
+        Some(Page::Window),
+        "Visor height (%)",
+        "Percentage of the screen height occupied by the drop-down visor window (20 to 90). Absent means 45",
+    )
+    .keywords(&["visor", "quake", "dropdown", "height", "size"]),
+    row(
+        "ui.minimize_to_tray",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Window),
+        "Minimize to system tray on close",
+        "Keep NekoTerm running in the system tray when closing a window instead of exiting. Absent means off",
+    )
+    .keywords(&["tray", "minimize", "close", "background", "notification area"]),
     row(
         "check_updates",
         Kind::Bool,
@@ -1360,6 +1389,33 @@ static REGISTRY: &[SettingInfo] = &[
         "bigger",
         "smaller",
     ]),
+    row(
+        "ui.reduced_motion",
+        Kind::Choice(AUTO_ON_OFF),
+        DefaultValue::Absent(&DefaultValue::Text("auto")),
+        Some(Page::Appearance),
+        "Reduced motion",
+        "Turn off fades, blinking cursors, and visual bell flashes. Automatic follows the operating system setting",
+    )
+    .keywords(&["accessibility", "a11y", "motion", "animation", "fade", "blink", "reduce"]),
+    row(
+        "ui.high_contrast",
+        Kind::Choice(AUTO_ON_OFF),
+        DefaultValue::Absent(&DefaultValue::Text("auto")),
+        Some(Page::Appearance),
+        "High contrast",
+        "Boost chrome borders, focus rings, text contrast (WCAG AAA), and disable window translucency. Automatic follows the operating system setting",
+    )
+    .keywords(&["accessibility", "a11y", "contrast", "wcag", "aaa", "borders", "vision"]),
+    row(
+        "ui.always_show_focus_ring",
+        Kind::Bool,
+        DefaultValue::Absent(&DefaultValue::Bool(false)),
+        Some(Page::Appearance),
+        "Always show keyboard focus ring",
+        "Keep the focus outline visible after mouse clicks as well as keyboard navigation. Absent means off",
+    )
+    .keywords(&["accessibility", "a11y", "focus", "ring", "outline", "keyboard"]),
     row(
         "theme_id",
         Kind::Text,
@@ -3265,5 +3321,45 @@ mod search_reset_tests {
             assert!(!s.is_changed(&app), "{key}");
             assert!(!app.extra.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn visor_tray_and_accessibility_settings_are_registered_and_validated() {
+        let ve = find("ui.visor_enabled").expect("ui.visor_enabled");
+        assert_eq!(ve.kind, Kind::Bool);
+        assert_eq!(ve.default.effective_json(), json!(false));
+        assert_eq!(ve.page, Some(Page::Window));
+        assert!(!ve.portable);
+
+        let vh = find("ui.visor_height_pct").expect("ui.visor_height_pct");
+        assert_eq!(vh.kind, Kind::Int { min: 20, max: 90 });
+        assert_eq!(vh.default.effective_json(), json!(45));
+        assert_eq!(vh.page, Some(Page::Window));
+        assert!(vh.check_value(&json!(20)));
+        assert!(vh.check_value(&json!(90)));
+        assert!(!vh.check_value(&json!(19)));
+        assert!(!vh.check_value(&json!(91)));
+
+        let mt = find("ui.minimize_to_tray").expect("ui.minimize_to_tray");
+        assert_eq!(mt.kind, Kind::Bool);
+        assert_eq!(mt.default.effective_json(), json!(false));
+        assert_eq!(mt.page, Some(Page::Window));
+        assert!(!mt.portable);
+
+        for key in ["ui.reduced_motion", "ui.high_contrast"] {
+            let s = find(key).unwrap_or_else(|| panic!("{key} registered"));
+            assert_eq!(s.page, Some(Page::Appearance));
+            assert_eq!(s.default.effective_json(), json!("auto"));
+            assert!(s.check_value(&Value::Null));
+            assert!(s.check_value(&json!("auto")));
+            assert!(s.check_value(&json!("on")));
+            assert!(s.check_value(&json!("off")));
+            assert!(!s.check_value(&json!("always")));
+        }
+
+        let fr = find("ui.always_show_focus_ring").expect("ui.always_show_focus_ring");
+        assert_eq!(fr.kind, Kind::Bool);
+        assert_eq!(fr.default.effective_json(), json!(false));
+        assert_eq!(fr.page, Some(Page::Appearance));
     }
 }

@@ -576,6 +576,7 @@ pub struct PreviewCallbacks {
     pub on_toggle_pretty: PreviewClickCb,
     pub on_toggle_hex: PreviewClickCb,
     pub on_copy: PreviewClickCb,
+    pub on_quick_edit: PreviewClickCb,
     pub on_download: PreviewClickCb,
     pub on_reload: PreviewClickCb,
     pub on_close: PreviewClickCb,
@@ -756,29 +757,39 @@ pub fn render_preview_pane(
     } else {
         "Copy is only available for text previews"
     };
-    controls = controls
-        .child(header_button(
-            "files-preview-copy",
-            "Copy",
-            copyable,
-            false,
-            copy_tip,
-            p,
-            cb.on_copy,
-        ))
-        .child(header_button(
-            "files-preview-download",
-            "Download",
+    controls = controls.child(header_button(
+        "files-preview-copy",
+        "Copy",
+        copyable,
+        false,
+        copy_tip,
+        p,
+        cb.on_copy,
+    ));
+    if !is_symlink && is_text {
+        controls = controls.child(header_button(
+            "files-preview-quick-edit",
+            "Edit in NekoTerm",
             connected,
             false,
-            if active.is_stale() {
-                "Download the current version of this file (not the older text shown)..."
-            } else {
-                "Download this file..."
-            },
+            "Open this file in NekoTerm's built-in editor",
             p,
-            cb.on_download,
+            cb.on_quick_edit,
         ));
+    }
+    controls = controls.child(header_button(
+        "files-preview-download",
+        "Download",
+        connected,
+        false,
+        if active.is_stale() {
+            "Download the current version of this file (not the older text shown)..."
+        } else {
+            "Download this file..."
+        },
+        p,
+        cb.on_download,
+    ));
 
     let hover = p.hover;
     let close_cb = cb.on_close;

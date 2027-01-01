@@ -13,8 +13,75 @@ use nekoterm_store::Color;
 use nekoterm_store::settings::AppSettings;
 
 pub const KEY: &str = "ui.min_contrast";
+pub const REDUCED_MOTION_KEY: &str = "ui.reduced_motion";
+pub const HIGH_CONTRAST_KEY: &str = "ui.high_contrast";
+pub const ALWAYS_SHOW_FOCUS_RING_KEY: &str = "ui.always_show_focus_ring";
 /// The ratio "automatic" uses (WCAG AA for normal text).
 pub const AUTO_RATIO: f32 = 4.5;
+/// The ratio "automatic" enforces when high-contrast mode is active (WCAG AAA).
+pub const HIGH_CONTRAST_RATIO: f32 = 7.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriState {
+    Auto,
+    On,
+    Off,
+}
+
+impl TriState {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "on" => TriState::On,
+            "off" => TriState::Off,
+            _ => TriState::Auto,
+        }
+    }
+
+    pub fn serialize(self) -> &'static str {
+        match self {
+            TriState::Auto => "auto",
+            TriState::On => "on",
+            TriState::Off => "off",
+        }
+    }
+
+    pub fn resolve(self, os_value: bool) -> bool {
+        match self {
+            TriState::Auto => os_value,
+            TriState::On => true,
+            TriState::Off => false,
+        }
+    }
+}
+
+pub fn reduced_motion_setting(s: &AppSettings) -> TriState {
+    s.extra
+        .get(REDUCED_MOTION_KEY)
+        .and_then(|v| v.as_str())
+        .map_or(TriState::Auto, TriState::parse)
+}
+
+pub fn high_contrast_setting(s: &AppSettings) -> TriState {
+    s.extra
+        .get(HIGH_CONTRAST_KEY)
+        .and_then(|v| v.as_str())
+        .map_or(TriState::Auto, TriState::parse)
+}
+
+pub fn always_show_focus_ring(s: &AppSettings) -> bool {
+    s.extra
+        .get(ALWAYS_SHOW_FOCUS_RING_KEY)
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn reduced_motion_effective(s: &AppSettings, os_reduced: bool) -> bool {
+    reduced_motion_setting(s).resolve(os_reduced)
+}
+
+pub fn high_contrast_effective(s: &AppSettings, os_high_contrast: bool) -> bool {
+    high_contrast_setting(s).resolve(os_high_contrast)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MinContrast {
@@ -43,11 +110,24 @@ pub fn setting(s: &AppSettings) -> MinContrast {
 
 /// The ratio to enforce, 0 meaning "leave colours alone".
 pub fn effective(m: MinContrast, has_image: bool, see_through: bool) -> f32 {
+    effective_with_accessibility(m, has_image, see_through, false)
+}
+
+/// Like [`effective`], also enforcing WCAG AAA (`7.0`) automatically when high-contrast mode is
+/// active and `ui.min_contrast` is `Auto`.
+pub fn effective_with_accessibility(
+    m: MinContrast,
+    has_image: bool,
+    see_through: bool,
+    high_contrast: bool,
+) -> f32 {
     match m {
         MinContrast::Off => 0.0,
         MinContrast::Ratio(r) => r,
         MinContrast::Auto => {
-            if has_image || see_through {
+            if high_contrast {
+                HIGH_CONTRAST_RATIO
+            } else if has_image || see_through {
                 AUTO_RATIO
             } else {
                 0.0
@@ -213,6 +293,30 @@ mod tests {
         assert_eq!(effective(MinContrast::Auto, false, true), AUTO_RATIO);
         assert_eq!(effective(MinContrast::Off, true, true), 0.0);
         assert_eq!(effective(MinContrast::Ratio(7.0), false, false), 7.0);
+    }
+
+    #[test]
+    fn high_contrast_enforces_wcag_aaa_under_auto_and_tristate_resolves() {
+        assert_eq!(
+            effective_with_accessibility(MinContrast::Auto, false, false, true),
+            HIGH_CONTRAST_RATIO
+        );
+        assert_eq!(
+            effective_with_accessibility(MinContrast::Auto, true, false, true),
+            HIGH_CONTRAST_RATIO
+        );
+        assert_eq!(
+            effective_with_accessibility(MinContrast::Off, false, false, true),
+            0.0
+        );
+        assert_eq!(
+            effective_with_accessibility(MinContrast::Ratio(4.5), false, false, true),
+            4.5
+        );
+        assert!(!TriState::Auto.resolve(false));
+        assert!(TriState::Auto.resolve(true));
+        assert!(TriState::On.resolve(false));
+        assert!(!TriState::Off.resolve(true));
     }
 
     #[test]
