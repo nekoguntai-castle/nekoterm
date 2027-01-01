@@ -324,6 +324,19 @@ CREATE INDEX idx_serial_macros_bookmark ON serial_macros(bookmark_id) WHERE book
 ",
         apply: None,
     },
+    Migration {
+        version: 15,
+        name: "external secret approvals",
+        sql: "
+CREATE TABLE ext_secret_approvals (
+    bookmark_id TEXT NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+    slot        TEXT NOT NULL,
+    tag         TEXT NOT NULL,
+    PRIMARY KEY (bookmark_id, slot)
+);
+",
+        apply: None,
+    },
 ];
 
 /// Migration 8: populate `env_label` and `profile_id` summary columns from existing `data` JSON,

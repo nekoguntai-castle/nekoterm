@@ -334,6 +334,15 @@ OS keychain otherwise, entry `meta:binding/key`, never listed), so the database 
   import with Overwrite) still runs for every backend, but the guarantee is the check at use. `secrets::unbound_secret_keys` is
   defined through the same `binding_for` rule. Import writes the secrets and their digests in the same transaction.
 
+## External password managers (`src/ext_secrets.rs`)
+
+A bookmark's `external_refs` maps a slot (`password`, `passphrase`, `proxy.password`, `hop.<id>.password`,
+`hop.<id>.passphrase`) to a reference (`op://`, `bw://`, `keepassxc://`, `vault://`, `pass://`): entry names only, omitted
+when empty. How to reach a manager is in the machine-local `ui.ext_secrets` (JSON, everything off by default), and the
+three tokens are in the secret store under `meta:ext_secrets`. `ext_secret_approvals` (schema 15) holds an opaque tag per
+bookmark and slot: approvals of this computer, never exported or synced, removed with the reference or the bookmark.
+Nothing in this crate looks a secret up.
+
 ## Settings
 
 `AppSettings` (font family and size, theme id, scrollback, cursor style/blink,

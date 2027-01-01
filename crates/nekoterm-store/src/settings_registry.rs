@@ -205,6 +205,8 @@ impl SettingInfo {
                     "ui.discovery_proxmox_url" | "ui.discovery_netbox_url"
                 ) {
                     check_discovery_url_or_empty(s)
+                } else if self.key == EXT_SECRETS_KEY {
+                    crate::ext_secrets::ExternalSecretsSettings::parse(s).is_ok()
                 } else if self.key == WINDOW_TINT_KEY {
                     // Empty is the theme's own background colour.
                     s.is_empty() || crate::theme::Color::parse_hex6(s).is_some()
@@ -247,6 +249,10 @@ impl SettingInfo {
 
 /// The colour of a see-through window (`#rrggbb`; empty or absent: the theme's background).
 pub const WINDOW_TINT_KEY: &str = "ui.window_tint";
+
+/// Machine-local JSON object: which external password managers are on and how to reach them
+/// (see [`crate::ext_secrets::ExternalSecretsSettings`]).
+pub const EXT_SECRETS_KEY: &str = "ui.ext_secrets";
 
 /// Machine-local live MCP bridge mode (`"off"`, `"read"`, or `"act"`; absent means `"off"`).
 pub const MCP_BRIDGE_MODE_KEY: &str = "ui.mcp_bridge_mode";
@@ -753,7 +759,7 @@ fn check_azure_rg_or_empty(s: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
 }
 
-fn check_discovery_url_or_empty(s: &str) -> bool {
+pub(crate) fn check_discovery_url_or_empty(s: &str) -> bool {
     if s.is_empty() {
         return true;
     }
@@ -1285,6 +1291,16 @@ static REGISTRY: &[SettingInfo] = &[
     )
     .secret()
     .keywords(&["mcp", "model context protocol", "tools", "servers", "ai"]),
+    row(
+        EXT_SECRETS_KEY,
+        Kind::Text,
+        DefaultValue::Absent(&DefaultValue::Text("{}")),
+        None,
+        "External password managers",
+        "Which external password managers are on and how to reach them (all off by default; machine-local, never exported)",
+    )
+    .secret()
+    .keywords(&["password manager", "1password", "bitwarden", "keepassxc", "vault", "pass"]),
     row(
         MCP_BRIDGE_MODE_KEY,
         Kind::Choice(MCP_BRIDGE_MODES),

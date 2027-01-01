@@ -881,6 +881,9 @@ fn hash_bookmark(b: &Bookmark) -> String {
         profile_id: &'a Option<String>,
         overrides: &'a Map<String, Value>,
         log: &'a Option<crate::model::LogOverrides>,
+        // Skipped when empty, so bookmarks without references keep the hash they had.
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        external_refs: &'a std::collections::BTreeMap<String, String>,
         session: &'a crate::model::Session,
         extra: &'a Map<String, Value>,
     }
@@ -897,6 +900,7 @@ fn hash_bookmark(b: &Bookmark) -> String {
             profile_id: &norm.profile_id,
             overrides: &norm.overrides,
             log: &norm.log,
+            external_refs: &norm.external_refs,
             session: &norm.session,
             extra: &norm.extra,
         },
@@ -4856,6 +4860,105 @@ mod tests {
             kdf: WEAK,
         };
         prepare_sync(store, &opts).unwrap()
+    }
+
+    /// A field missing from `BookmarkWire` or from `hash_bookmark` fails silently otherwise.
+    /// The literal below names every field, so a new one does not compile until it is here.
+    #[test]
+    fn every_bookmark_field_is_read_back_and_hashed() {
+        use serde_json::json;
+        let full = Bookmark {
+            id: "id".into(),
+            title: "title".into(),
+            group_id: Some("g".into()),
+            color: Some("#112233".into()),
+            tags: vec!["tag".into()],
+            sort_order: 1,
+            description: "d".into(),
+            created_at: 2,
+            updated_at: 3,
+            last_used_at: Some(4),
+            use_count: 5,
+            profile_id: Some("p".into()),
+            overrides: Map::from_iter([("ui.font_size".to_string(), json!(12))]),
+            log: Some(crate::model::LogOverrides {
+                log_input: Some(false),
+                ..Default::default()
+            }),
+            external_refs: BTreeMap::from([("password".into(), "pass://a".into())]),
+            session: Bookmark::ssh("t", "h", "u").session,
+            extra: Map::from_iter([("later".to_string(), json!(1))]),
+        };
+        let doc = serde_json::to_value(&full).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Bookmark>(doc.clone()).unwrap(),
+            full
+        );
+        // Local bookkeeping that is not synced content.
+        let unhashed = ["created_at", "updated_at", "last_used_at", "use_count"];
+        let changed = |key: &str| match key {
+            "id" | "title" | "group_id" | "description" | "profile_id" => json!("other"),
+            "color" => json!("#445566"),
+            "tags" => json!(["other"]),
+            "sort_order" | "created_at" | "updated_at" | "last_used_at" | "use_count" => json!(9),
+            "overrides" => json!({"ui.font_size": 13}),
+            "log" => json!({"mode": "off"}),
+            "external_refs" => json!([["password", "pass://b"]]),
+            "session" => serde_json::to_value(Bookmark::ssh("t", "x", "u").session).unwrap(),
+            "later" => json!(2),
+            other => panic!("new bookmark field {other}: add it here and to hash_bookmark"),
+        };
+        for key in doc.as_object().unwrap().keys() {
+            let mut d = doc.clone();
+            d[key.as_str()] = changed(key);
+            let b: Bookmark = serde_json::from_value(d).unwrap();
+            assert_ne!(b, full, "{key} was not read back");
+            assert_eq!(
+                hash_bookmark(&b) == hash_bookmark(&full),
+                unhashed.contains(&key.as_str()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bookmark_without_references_keeps_its_hash() {
+        let mut b = Bookmark::ssh("title", "host", "user");
+        b.id = "fixed-id".into();
+        // Taken from the build before the field existed.
+        assert_eq!(
+            hash_bookmark(&b),
+            "56886cea2aea1cefe9ad37c74903237331e90f7bae316969bf96272629a97a7b"
+        );
+    }
+
+    #[test]
+    fn sync_carries_references_and_never_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sync.nts");
+        let (a, b) = (open_test_store(), open_test_store());
+        let mut bm = Bookmark::ssh("t", "host", "user");
+        bm.external_refs
+            .insert("password".into(), "op://v/i/password".into());
+        let bm = a.create_bookmark(bm).unwrap();
+        a.set_ext_secret_approval(&bm.id, "password", "APPROVAL-TAG")
+            .unwrap();
+        let plan = prep(&a, &file, &dir.path().join("a"), "pw");
+        apply_sync(&a, &plan, "pw", None, None).unwrap();
+        let env = parse_envelope(&std::fs::read(&file).unwrap()).unwrap();
+        let text = serde_json::to_string(&open_envelope(&env, "pw").unwrap()).unwrap();
+        assert!(!text.contains("APPROVAL-TAG"));
+        let plan = prep(&b, &file, &dir.path().join("b"), "pw");
+        apply_sync(&b, &plan, "pw", None, None).unwrap();
+        assert_eq!(
+            b.get_bookmark(&bm.id).unwrap().external_refs,
+            bm.external_refs
+        );
+        assert_eq!(b.ext_secret_approval(&bm.id, "password").unwrap(), None);
+        // The second round finds nothing to do, and the approval is still there.
+        let plan = prep(&a, &file, &dir.path().join("a"), "pw");
+        assert_eq!((plan.push_count(), plan.pull_count()), (0, 0));
+        assert!(a.ext_secret_approval(&bm.id, "password").unwrap().is_some());
     }
 
     #[test]
