@@ -6,9 +6,10 @@
 //! recorder, the conflict warning, reset and Save live.
 
 use crate::app::{AppRequest, DialogKind, KeymapGlobal, SettingsSection};
+use crate::dialogs::dialog_root_close;
 use crate::discover::{self, AboutInfo};
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::T_SMALL;
 use crate::ui::scroll::scroll_container;
@@ -16,7 +17,7 @@ use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::widgets::Btn;
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window, div, px,
+    ParentElement, Render, ScrollHandle, Styled, Subscription, Window, div, px,
 };
 
 pub struct ShortcutsDialog {
@@ -53,13 +54,6 @@ impl ShortcutsDialog {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             _sub: sub,
-        }
-    }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
         }
     }
 }
@@ -147,7 +141,7 @@ impl Render for ShortcutsDialog {
             .child(Btn::primary("shortcuts-close", "Close", &p).on(cx.listener(
                 |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
             )));
-        dialog_root("shortcuts-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+        dialog_root_close("shortcuts-dialog", &self.focus, cx).child(modal_frame(
             &p,
             window,
             "Keyboard shortcuts",
@@ -176,13 +170,6 @@ impl AboutDialog {
         let focus = cx.focus_handle();
         window.focus(&focus);
         AboutDialog { info, focus }
-    }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
     }
 }
 
@@ -227,7 +214,7 @@ impl Render for AboutDialog {
             .child(Btn::primary("about-close", "Close", &p).on(cx.listener(
                 |_this, _e: &gpui::ClickEvent, _w, cx| cx.emit(AppRequest::CloseDialog),
             )));
-        dialog_root("about-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+        dialog_root_close("about-dialog", &self.focus, cx).child(modal_frame(
             &p,
             window,
             "About NekoTerm",

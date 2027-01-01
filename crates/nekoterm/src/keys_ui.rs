@@ -6,16 +6,17 @@
 //! neutralised with [`display_text`] before it is drawn.
 
 use crate::app::{AppRequest, with_store};
+use crate::dialogs::dialog_root_close;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::modal_frame;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::T_SMALL;
 use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, message};
 use gpui::{
     AnyElement, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use nekoterm_core::ssh::key_list::{AgentKeys, KeyEntry, KeySource};
 use nekoterm_store::model::{Bookmark, JumpHost, Session};
@@ -174,13 +175,6 @@ impl KeysDialog {
         );
     }
 
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
-    }
-
     fn section(
         &self,
         title: &str,
@@ -273,7 +267,7 @@ impl Render for KeysDialog {
         let footer = Btn::primary("keys-close", "Close", &p)
             .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))
             .into_any_element();
-        dialog_root("keys-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+        dialog_root_close("keys-dialog", &self.focus, cx).child(modal_frame(
             &p,
             window,
             "SSH keys",

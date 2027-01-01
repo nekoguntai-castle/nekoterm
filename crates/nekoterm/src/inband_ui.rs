@@ -9,9 +9,9 @@ use crate::terminal::Shared;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
-use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
+use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::Btn;
+use crate::ui::widgets::{Btn, badge, progress_bar};
 use crate::view::TerminalView;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement, IntoElement, MouseButton,
@@ -2634,147 +2634,16 @@ impl TerminalView {
             entry.field.update(cx, |f, _| f.set_palette(p));
         }
 
-        let card = match &self.inband.state.phase {
-            InbandPhase::Idle => return None,
-            InbandPhase::Offered(offer) => {
-                let headline = offer_headline(offer.direction, offer.protocol);
-                let is_recv = offer.direction == Direction::Download;
-                let proto_badge = badge_pill(offer.protocol.to_string(), p.accent, p.accent_text);
-                let mut col = div().vbox().gap(px(6.0)).child(
-                    div()
-                        .hbox()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .hbox_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(proto_badge)
-                                .child(
-                                    div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(hsla(p.text))
-                                        .child(headline),
-                                ),
-                        )
-                        .child(offer_actions_row(
-                            is_recv,
-                            offer.dest_dir.is_some(),
-                            protocol_supports_batch(offer.protocol),
-                            &p,
-                            cx,
-                        )),
-                );
-                if !offer.files.is_empty() {
-                    let names: Vec<String> = offer
-                        .files
-                        .iter()
-                        .take(4)
-                        .map(|f| sanitize_filename(&f.name))
-                        .collect();
-                    let extra = offer.files.len().saturating_sub(names.len());
-                    let summary = if extra > 0 {
-                        format!("Files: {} (+{extra} more)", names.join(", "))
-                    } else {
-                        format!("Files: {}", names.join(", "))
-                    };
-                    col = col.child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text_dim))
-                            .child(summary),
-                    );
-                }
-                if let Some(note) = self.inband_line_note() {
-                    col = col.child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.warn))
-                            .child(note),
-                    );
-                }
-                if is_recv {
-                    let folder = offer
-                        .dest_dir
-                        .as_deref()
-                        .map(sanitize_path_display)
-                        .unwrap_or_else(|| "No folder selected".to_string());
-                    col = col.child(
-                        div()
-                            .hbox()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text_dim))
-                            .child(format!("Save to: {folder}"))
-                            .child(
-                                Btn::secondary("inband-choose-folder", "Choose folder...", &p).on(
-                                    cx.listener(|this, _e, window, cx| {
-                                        this.choose_inband_folder(window, cx)
-                                    }),
-                                ),
-                            ),
-                    );
-                }
-                if let Some(line) = self.inband.state.leftovers_offer() {
-                    col = col.child(leftovers_row(line, &p, cx));
-                }
-                if let Some(err) = &offer.error {
-                    col = col.child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.danger))
-                            .child(err.clone()),
-                    );
-                }
-                if let Some(entry) = &self.inband.path_entry {
-                    col = col.child(render_path_entry_row(entry, &p, cx));
-                }
-                banner_frame(p.accent, &p, col)
-            }
-            InbandPhase::ManualPicker(manual) => {
-                let is_recv = manual.direction == Direction::Download;
-                let title = if is_recv {
-                    "Receive files (manual start)"
-                } else {
-                    "Send file (manual start)"
-                };
-                let protos = if is_recv {
-                    MANUAL_RECEIVE_PROTOCOLS
-                } else {
-                    MANUAL_SEND_PROTOCOLS
-                };
-                let mut proto_row = div().hbox().flex_wrap().items_center().gap(px(4.0));
-                for (i, &proto) in protos.iter().enumerate() {
-                    let selected = proto == manual.protocol;
-                    proto_row = proto_row.child(
-                        div()
-                            .id(("inband-proto", i))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(R_CONTROL))
-                            .border_1()
-                            .border_color(hsla(if selected { p.accent } else { p.border }))
-                            .bg(hsla(if selected { p.accent } else { p.input_bg }))
-                            .text_color(hsla(if selected { p.accent_text } else { p.text }))
-                            .text_size(px(T_SMALL))
-                            .cursor_pointer()
-                            .child(proto.to_string())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                this.inband.state.set_manual_protocol(proto);
-                                cx.notify();
-                            })),
-                    );
-                }
-                let mut col = div()
-                    .vbox()
-                    .gap(px(6.0))
-                    .child(
+        let card =
+            match &self.inband.state.phase {
+                InbandPhase::Idle => return None,
+                InbandPhase::Offered(offer) => {
+                    let headline = offer_headline(offer.direction, offer.protocol);
+                    let is_recv = offer.direction == Direction::Download;
+                    let proto_badge = badge(offer.protocol.to_string(), p.accent, p.accent_text)
+                        .flex_none()
+                        .font_weight(gpui::FontWeight::SEMIBOLD);
+                    let mut col = div().vbox().gap(px(6.0)).child(
                         div()
                             .hbox()
                             .flex_wrap()
@@ -2783,115 +2652,247 @@ impl TerminalView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(hsla(p.text))
-                                    .child(title),
+                                    .hbox_center()
+                                    .gap(px(8.0))
+                                    .min_w_0()
+                                    .child(proto_badge)
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(hsla(p.text))
+                                            .child(headline),
+                                    ),
                             )
-                            .child(manual_actions_row(
+                            .child(offer_actions_row(
                                 is_recv,
-                                manual.dest_dir.is_some(),
-                                protocol_supports_batch(manual.protocol),
+                                offer.dest_dir.is_some(),
+                                protocol_supports_batch(offer.protocol),
                                 &p,
                                 cx,
                             )),
-                    )
-                    .child(proto_row);
-                if let Some(note) = self.inband_line_note() {
-                    col = col.child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.warn))
-                            .child(note),
                     );
-                }
-                if is_recv {
-                    let folder = manual
-                        .dest_dir
-                        .as_deref()
-                        .map(sanitize_path_display)
-                        .unwrap_or_else(|| "No folder selected".to_string());
-                    col = col.child(
-                        div()
-                            .hbox()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text_dim))
-                            .child(format!("Save to: {folder}"))
-                            .child(
-                                Btn::secondary("inband-choose-folder", "Choose folder...", &p).on(
-                                    cx.listener(|this, _e, window, cx| {
-                                        this.choose_inband_folder(window, cx)
-                                    }),
+                    if !offer.files.is_empty() {
+                        let names: Vec<String> = offer
+                            .files
+                            .iter()
+                            .take(4)
+                            .map(|f| sanitize_filename(&f.name))
+                            .collect();
+                        let extra = offer.files.len().saturating_sub(names.len());
+                        let summary = if extra > 0 {
+                            format!("Files: {} (+{extra} more)", names.join(", "))
+                        } else {
+                            format!("Files: {}", names.join(", "))
+                        };
+                        col = col.child(
+                            div()
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.text_dim))
+                                .child(summary),
+                        );
+                    }
+                    if let Some(note) = self.inband_line_note() {
+                        col = col.child(
+                            div()
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.warn))
+                                .child(note),
+                        );
+                    }
+                    if is_recv {
+                        let folder = offer
+                            .dest_dir
+                            .as_deref()
+                            .map(sanitize_path_display)
+                            .unwrap_or_else(|| "No folder selected".to_string());
+                        col = col.child(
+                            div()
+                                .hbox()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.text_dim))
+                                .child(format!("Save to: {folder}"))
+                                .child(
+                                    Btn::secondary("inband-choose-folder", "Choose folder...", &p)
+                                        .on(cx.listener(|this, _e, window, cx| {
+                                            this.choose_inband_folder(window, cx)
+                                        })),
                                 ),
-                            ),
-                    );
+                        );
+                    }
+                    if let Some(line) = self.inband.state.leftovers_offer() {
+                        col = col.child(leftovers_row(line, &p, cx));
+                    }
+                    if let Some(err) = &offer.error {
+                        col = col.child(
+                            div()
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.danger))
+                                .child(err.clone()),
+                        );
+                    }
+                    if let Some(entry) = &self.inband.path_entry {
+                        col = col.child(render_path_entry_row(entry, &p, cx));
+                    }
+                    banner_frame(p.accent, &p, col)
                 }
-                if let Some(line) = self.inband.state.leftovers_offer() {
-                    col = col.child(leftovers_row(line, &p, cx));
+                InbandPhase::ManualPicker(manual) => {
+                    let is_recv = manual.direction == Direction::Download;
+                    let title = if is_recv {
+                        "Receive files (manual start)"
+                    } else {
+                        "Send file (manual start)"
+                    };
+                    let protos = if is_recv {
+                        MANUAL_RECEIVE_PROTOCOLS
+                    } else {
+                        MANUAL_SEND_PROTOCOLS
+                    };
+                    let mut proto_row = div().hbox().flex_wrap().items_center().gap(px(4.0));
+                    for (i, &proto) in protos.iter().enumerate() {
+                        let selected = proto == manual.protocol;
+                        proto_row = proto_row.child(
+                            div()
+                                .id(("inband-proto", i))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(R_CONTROL))
+                                .border_1()
+                                .border_color(hsla(if selected { p.accent } else { p.border }))
+                                .bg(hsla(if selected { p.accent } else { p.input_bg }))
+                                .text_color(hsla(if selected { p.accent_text } else { p.text }))
+                                .text_size(px(T_SMALL))
+                                .cursor_pointer()
+                                .child(proto.to_string())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.inband.state.set_manual_protocol(proto);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    let mut col = div()
+                        .vbox()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .hbox()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(hsla(p.text))
+                                        .child(title),
+                                )
+                                .child(manual_actions_row(
+                                    is_recv,
+                                    manual.dest_dir.is_some(),
+                                    protocol_supports_batch(manual.protocol),
+                                    &p,
+                                    cx,
+                                )),
+                        )
+                        .child(proto_row);
+                    if let Some(note) = self.inband_line_note() {
+                        col = col.child(
+                            div()
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.warn))
+                                .child(note),
+                        );
+                    }
+                    if is_recv {
+                        let folder = manual
+                            .dest_dir
+                            .as_deref()
+                            .map(sanitize_path_display)
+                            .unwrap_or_else(|| "No folder selected".to_string());
+                        col = col.child(
+                            div()
+                                .hbox()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.text_dim))
+                                .child(format!("Save to: {folder}"))
+                                .child(
+                                    Btn::secondary("inband-choose-folder", "Choose folder...", &p)
+                                        .on(cx.listener(|this, _e, window, cx| {
+                                            this.choose_inband_folder(window, cx)
+                                        })),
+                                ),
+                        );
+                    }
+                    if let Some(line) = self.inband.state.leftovers_offer() {
+                        col = col.child(leftovers_row(line, &p, cx));
+                    }
+                    if let Some(err) = &manual.error {
+                        col = col.child(
+                            div()
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.danger))
+                                .child(err.clone()),
+                        );
+                    }
+                    if let Some(entry) = &self.inband.path_entry {
+                        col = col.child(render_path_entry_row(entry, &p, cx));
+                    }
+                    banner_frame(p.accent, &p, col)
                 }
-                if let Some(err) = &manual.error {
-                    col = col.child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.danger))
-                            .child(err.clone()),
-                    );
+                InbandPhase::Starting(s) => {
+                    let tmp = TransferState {
+                        id: s.id,
+                        direction: s.direction,
+                        protocol: s.protocol,
+                        dest_dir: s.dest_dir.clone(),
+                        current_file: None,
+                        file_index: 0,
+                        file_bytes: 0,
+                        file_total: None,
+                        rate_bps: 0.0,
+                        last_stored_as: None,
+                        last_file_error: None,
+                        cancelling: s.cancelling,
+                        cancelled_for_dirs: s.cancelled_for_dirs,
+                        ask: None,
+                    };
+                    self.render_transfer_banner(&tmp, &p, cx)
                 }
-                if let Some(entry) = &self.inband.path_entry {
-                    col = col.child(render_path_entry_row(entry, &p, cx));
+                InbandPhase::Transferring(t) => self.render_transfer_banner(t, &p, cx),
+                InbandPhase::Done(done) => {
+                    let border = match done.tone {
+                        DoneTone::Success => p.ok,
+                        DoneTone::Warning => p.warn,
+                        DoneTone::Info => p.border,
+                        DoneTone::Error => p.danger,
+                    };
+                    let row = div()
+                        .hbox_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(T_SMALL))
+                                .text_color(hsla(p.text))
+                                .child(done.message.clone()),
+                        )
+                        .child(
+                            Btn::ghost("inband-done-close", "Dismiss", &p)
+                                .on(cx.listener(|this, _e, window, cx| {
+                                    this.dismiss_inband_done(cx);
+                                    this.focus_terminal_pane(window, cx);
+                                }))
+                                .debug_selector(|| "inband-done-close".to_string()),
+                        );
+                    banner_frame(border, &p, row)
                 }
-                banner_frame(p.accent, &p, col)
-            }
-            InbandPhase::Starting(s) => {
-                let tmp = TransferState {
-                    id: s.id,
-                    direction: s.direction,
-                    protocol: s.protocol,
-                    dest_dir: s.dest_dir.clone(),
-                    current_file: None,
-                    file_index: 0,
-                    file_bytes: 0,
-                    file_total: None,
-                    rate_bps: 0.0,
-                    last_stored_as: None,
-                    last_file_error: None,
-                    cancelling: s.cancelling,
-                    cancelled_for_dirs: s.cancelled_for_dirs,
-                    ask: None,
-                };
-                self.render_transfer_banner(&tmp, &p, cx)
-            }
-            InbandPhase::Transferring(t) => self.render_transfer_banner(t, &p, cx),
-            InbandPhase::Done(done) => {
-                let border = match done.tone {
-                    DoneTone::Success => p.ok,
-                    DoneTone::Warning => p.warn,
-                    DoneTone::Info => p.border,
-                    DoneTone::Error => p.danger,
-                };
-                let row = div()
-                    .hbox_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(T_SMALL))
-                            .text_color(hsla(p.text))
-                            .child(done.message.clone()),
-                    )
-                    .child(
-                        Btn::ghost("inband-done-close", "Dismiss", &p)
-                            .on(cx.listener(|this, _e, window, cx| {
-                                this.dismiss_inband_done(cx);
-                                this.focus_terminal_pane(window, cx);
-                            }))
-                            .debug_selector(|| "inband-done-close".to_string()),
-                    );
-                banner_frame(border, &p, row)
-            }
-        };
+            };
 
         Some(
             div()
@@ -2943,7 +2944,11 @@ impl TerminalView {
                             .hbox_center()
                             .gap(px(8.0))
                             .min_w_0()
-                            .child(badge_pill(t.protocol.to_string(), p.accent, p.accent_text))
+                            .child(
+                                badge(t.protocol.to_string(), p.accent, p.accent_text)
+                                    .flex_none()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD),
+                            )
                             .child(
                                 div()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2970,19 +2975,8 @@ impl TerminalView {
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .h(px(4.0))
-                    .rounded(px(2.0))
-                    .bg(hsla(p.border))
-                    .overflow_hidden()
-                    .debug_selector(|| "inband-progress-bar".to_string())
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(fill_pct))
-                            .bg(hsla(p.accent)),
-                    ),
+                progress_bar(fill_pct, 4.0, p.border, p.accent)
+                    .debug_selector(|| "inband-progress-bar".to_string()),
             )
             .child(
                 div()
@@ -3068,19 +3062,6 @@ fn banner_frame(
         .shadow_md()
         .text_size(px(T_BODY))
         .child(child)
-}
-
-fn badge_pill(label: String, bg: nekoterm_store::Color, fg: nekoterm_store::Color) -> gpui::Div {
-    div()
-        .flex_none()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(R_CONTROL))
-        .bg(hsla(bg))
-        .text_color(hsla(fg))
-        .text_size(px(T_CAPTION))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(label)
 }
 
 /// The line that offers to remove unfinished download files, with its Remove button.

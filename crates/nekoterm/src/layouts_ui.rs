@@ -3,10 +3,11 @@
 
 use crate::app::{AppRequest, describe_store_error};
 use crate::binding_trust::DetailLine;
+use crate::dialogs::dialog_root_close;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
 use crate::ui::in_flight::InFlight;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::panes::{Axis, Layout, PaneId};
 use crate::ui::scale::{T_BODY, T_SMALL};
@@ -16,8 +17,8 @@ use crate::ui::toast::ToastLevel;
 use crate::ui::widgets::{Btn, ButtonKind, button, message_slot};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
-    canvas, div, px,
+    IntoElement, ParentElement, Render, ScrollHandle, Styled, Subscription, Window, canvas, div,
+    px,
 };
 /// One wording of "make a layout from the current tab": the tab menu, the "+" menu, the tmux window
 /// menu, the Layouts section of the sidebar and the palette (which adds nothing). It ends in dots
@@ -794,23 +795,14 @@ impl Render for SaveLayoutDialog {
             )
             .into_any_element();
 
-        div()
-            .id("save-layout-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, window, cx| {
-                if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                "Save tab as layout",
-                440.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root_close("save-layout-dialog", &self.focus, cx).child(modal_frame(
+            &p,
+            window,
+            "Save tab as layout",
+            440.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 
@@ -1049,23 +1041,14 @@ impl Render for LayoutParamsDialog {
             )
             .into_any_element();
 
-        div()
-            .id("layout-params-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, window, cx| {
-                if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                "Open layout",
-                460.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        dialog_root_close("layout-params-dialog", &self.focus, cx).child(modal_frame(
+            &p,
+            window,
+            "Open layout",
+            460.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 

@@ -1073,6 +1073,176 @@ pub fn badge(
         .child(text.into())
 }
 
+/// Clamp a progress fraction to `0.0..=1.0`, mapping non-finite values (`NaN`, `±inf`) to `0.0`.
+pub fn clamp_progress(frac: f32) -> f32 {
+    if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Horizontal progress bar with track and filled portion. Non-finite or out-of-range fractions are
+/// clamped to `0.0..=1.0`.
+pub fn progress_bar(
+    frac: f32,
+    height: f32,
+    track: nekoterm_store::Color,
+    fill: nekoterm_store::Color,
+) -> Div {
+    let frac = clamp_progress(frac);
+    let height = if height.is_finite() {
+        height.max(0.0)
+    } else {
+        0.0
+    };
+    let radius = (height * 0.5).min(R_CONTROL);
+    div()
+        .w_full()
+        .h(px(height))
+        .rounded(px(radius))
+        .bg(hsla(track))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(gpui::relative(frac))
+                .rounded(px(radius))
+                .bg(hsla(fill)),
+        )
+}
+
+/// Header bar shell for side/bottom panels (`flex_none`, horizontal row, space-between, bottom border).
+pub fn panel_header_bar(p: &Palette) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .border_b_1()
+        .border_color(hsla(p.border))
+}
+
+/// Standard panel header with a title on the left; callers can append trailing controls with `.child(...)`.
+pub fn panel_header(title: impl Into<SharedString>, p: &Palette) -> Div {
+    panel_header_bar(p).child(
+        div()
+            .text_size(px(T_BODY))
+            .text_color(hsla(p.text))
+            .child(title.into()),
+    )
+}
+
+/// Standard bordered card box (`p(8)`, rounded control radius, `border`, `input_bg` fill).
+pub fn card_box(p: &Palette) -> Div {
+    div()
+        .p(px(8.0))
+        .rounded(px(R_CONTROL))
+        .border_1()
+        .border_color(hsla(p.border))
+        .bg(hsla(p.input_bg))
+}
+
+/// Ghost close ("×") icon button with an optional tooltip, for panel headers and compact bars.
+pub fn close_icon_btn(
+    id: impl Into<ElementId>,
+    tip: &'static str,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let btn = Btn::ghost(id, "\u{00d7}", p).on(on_click);
+    if tip.is_empty() {
+        btn
+    } else {
+        crate::ui::tooltip::with_tooltip(btn, tip, *p)
+    }
+}
+
+/// Visual shape of a swatch in [`color_swatch_strip`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwatchShape {
+    /// Rounded 18 px squares with a `"None"` text pill when a clear option is included.
+    Square,
+    /// 22 px circles with a `"×"` circle when a clear option is included.
+    Circle,
+}
+
+/// One option in [`color_swatch_strip`].
+pub struct SwatchItem {
+    pub id: ElementId,
+    /// `None` renders the "clear / no colour" swatch; `Some(c)` paints a colour fill.
+    pub color: Option<nekoterm_store::Color>,
+    pub selected: bool,
+    pub tooltip: Option<SharedString>,
+    pub on_pick: PickFn,
+}
+
+/// A keyboard-accessible row of colour swatches: one Tab stop with arrow keys moving and choosing
+/// ([`radio_keys`]) and a visible [`focus_ring`].
+pub fn color_swatch_strip(shape: SwatchShape, items: Vec<SwatchItem>, p: &Palette) -> Div {
+    let picks: Rc<Vec<PickFn>> = Rc::new(items.iter().map(|it| it.on_pick.clone()).collect());
+    let gap = match shape {
+        SwatchShape::Square => px(4.0),
+        SwatchShape::Circle => px(6.0),
+    };
+    let mut row = div().flex().flex_row().flex_wrap().items_center().gap(gap);
+    for (i, item) in items.into_iter().enumerate() {
+        let pick = item.on_pick;
+        let unselected_border = match shape {
+            SwatchShape::Square => p.border,
+            SwatchShape::Circle => p.raised,
+        };
+        let mut base = div()
+            .id(item.id)
+            .flex_none()
+            .border_2()
+            .border_color(hsla(if item.selected {
+                p.text
+            } else {
+                unselected_border
+            }))
+            .tab_index(0)
+            .cursor_pointer()
+            .on_click(move |e, w, app| pick(e, w, app))
+            .on_key_down(radio_keys(i, picks.clone()));
+        base = match (shape, item.color) {
+            (SwatchShape::Square, None) => base
+                .h(px(18.0))
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(p.input_bg))
+                .text_size(px(11.0))
+                .text_color(hsla(p.text_dim))
+                .child("None"),
+            (SwatchShape::Square, Some(c)) => base.size(px(18.0)).rounded(px(3.0)).bg(hsla(c)),
+            (SwatchShape::Circle, None) => base
+                .size(px(22.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(p.input_bg))
+                .text_size(px(12.0))
+                .text_color(hsla(p.text_dim))
+                .child("\u{00d7}"),
+            (SwatchShape::Circle, Some(c)) => base.size(px(22.0)).rounded_full().bg(hsla(c)),
+        };
+        if let Some(tip) = item.tooltip {
+            base = crate::ui::tooltip::with_tooltip(base, tip, *p);
+        }
+        // After the fill is set: `focus_ring` chooses outside shadow vs border based on own fill.
+        row = row.child(focus_ring(base, p));
+    }
+    row
+}
+
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
@@ -1414,6 +1584,57 @@ mod tests {
         cx.simulate_click(gpui::point(px(40.0), px(20.0)), gpui::Modifiers::none());
         assert!(focused(cx, &a), "the field lost the keyboard to the row");
     }
+
+    struct SwatchProbe {
+        picked: Rc<std::cell::Cell<Option<usize>>>,
+    }
+
+    impl Render for SwatchProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+            let colors = [
+                None,
+                Some(nekoterm_store::Color::new(0xe5, 0x48, 0x4d)),
+                Some(nekoterm_store::Color::new(0x00, 0x91, 0xff)),
+            ];
+            let items = colors
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let picked = self.picked.clone();
+                    SwatchItem {
+                        id: ElementId::Name(format!("sw-{i}").into()),
+                        color: *c,
+                        selected: i == 0,
+                        tooltip: None,
+                        on_pick: Rc::new(move |_, _, _| picked.set(Some(i))),
+                    }
+                })
+                .collect();
+            div()
+                .size_full()
+                .child(color_swatch_strip(SwatchShape::Square, items, &p))
+        }
+    }
+
+    #[gpui::test]
+    fn color_swatch_strip_moves_and_picks_with_arrow_keys(cx: &mut TestAppContext) {
+        let picked = Rc::new(std::cell::Cell::new(None));
+        let p2 = picked.clone();
+        let (_, cx): (_, &mut VisualTestContext) =
+            cx.add_window_view(move |_, _| SwatchProbe { picked: p2 });
+        cx.simulate_resize(size(px(300.0), px(100.0)));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.update(|window, _| window.focus_next());
+        cx.simulate_keystrokes("right");
+        assert_eq!(picked.get(), Some(1));
+        cx.simulate_keystrokes("right");
+        assert_eq!(picked.get(), Some(2));
+        cx.simulate_keystrokes("left");
+        assert_eq!(picked.get(), Some(1));
+    }
 }
 
 #[cfg(test)]
@@ -1519,6 +1740,28 @@ mod ring_tests {
             assert_eq!(shadows[1].color, hsla(p.raised));
             assert!(shadows[0].spread_radius > shadows[1].spread_radius);
             assert!(f.border_color.is_none(), "the button's own edge stays");
+        }
+    }
+
+    #[test]
+    fn clamp_progress_handles_bounds_and_non_finite() {
+        assert_eq!(clamp_progress(0.0), 0.0);
+        assert_eq!(clamp_progress(0.5), 0.5);
+        assert_eq!(clamp_progress(1.0), 1.0);
+        assert_eq!(clamp_progress(-0.25), 0.0);
+        assert_eq!(clamp_progress(1.75), 1.0);
+        assert_eq!(clamp_progress(f32::NAN), 0.0);
+        assert_eq!(clamp_progress(f32::INFINITY), 0.0);
+        assert_eq!(clamp_progress(f32::NEG_INFINITY), 0.0);
+    }
+
+    #[test]
+    fn progress_bar_builds_for_edge_fractions() {
+        let p = Palette::from_theme(&nekoterm_store::theme::builtin_themes()[0]);
+        for height in [6.0, 0.0, -4.0, f32::NAN] {
+            for frac in [-1.0, 0.0, 0.42, 1.0, 2.5, f32::NAN, f32::INFINITY] {
+                let _bar = progress_bar(frac, height, p.border, p.accent);
+            }
         }
     }
 }

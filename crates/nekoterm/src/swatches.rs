@@ -2,14 +2,13 @@
 //! Settings and the highlight colours of keyword rules. The stored text is the same hex text as
 //! before; a colour made earlier that is not one of the squares shows as one more square.
 
-use crate::ui::palette::{Palette, hsla};
+use crate::ui::palette::Palette;
 use crate::ui::text_field::TextField;
-use gpui::{
-    Context, Div, ElementId, Entity, InteractiveElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px,
-};
+use crate::ui::widgets::{PickFn, SwatchItem, SwatchShape, color_swatch_strip};
+use gpui::{Context, Div, ElementId, Entity, Styled, px};
 use nekoterm_store::Color;
 use nekoterm_store::env_label;
+use std::rc::Rc;
 
 /// The colours offered: name and `#rrggbb`. Chosen to read on light and dark themes.
 /// A strip wide enough for every square on one line (9 squares of 18 px and 8 gaps of 4 px make
@@ -61,56 +60,37 @@ pub fn swatch_strip<V: 'static>(
     cx: &mut Context<V>,
 ) -> Div {
     let current = field.read(cx).text().to_string();
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.0))
-        .flex_wrap()
-        .w(px(width));
     let any = env_label::parse_color(current.trim()).is_some();
+    let mut items = Vec::new();
     if allow_none {
         let f = field.clone();
-        row = row.child(crate::ui::tooltip::with_tooltip(
-            div()
-                .id(ElementId::Name(format!("{id}-none").into()))
-                .h(px(18.0))
-                .px(px(6.0))
-                .rounded(px(3.0))
-                .border_2()
-                .border_color(hsla(if any { p.border } else { p.text }))
-                .text_size(px(11.0))
-                .text_color(hsla(p.text_dim))
-                .cursor_pointer()
-                .on_click(cx.listener(move |_this, _e, _w, cx| {
-                    f.update(cx, |f, cx| f.set_text("", cx));
-                }))
-                .child("None"),
-            "No colour",
-            *p,
-        ));
+        let on_pick: PickFn = Rc::new(cx.listener(move |_this, _e, _w, cx| {
+            f.update(cx, |f, cx| f.set_text("", cx));
+        }));
+        items.push(SwatchItem {
+            id: ElementId::Name(format!("{id}-none").into()),
+            color: None,
+            selected: !any,
+            tooltip: Some("No colour".into()),
+            on_pick,
+        });
     }
     for (i, (name, hex, on)) in swatch_choices(&current).into_iter().enumerate() {
         let c = env_label::parse_color(&hex).unwrap_or(Color::new(0x80, 0x80, 0x80));
         let f = field.clone();
         let text = hex.clone();
-        row = row.child(crate::ui::tooltip::with_tooltip(
-            div()
-                .id(ElementId::Name(format!("{id}-{i}").into()))
-                .size(px(18.0))
-                .rounded(px(3.0))
-                .border_2()
-                .border_color(hsla(if on { p.text } else { p.border }))
-                .bg(hsla(c))
-                .cursor_pointer()
-                .on_click(cx.listener(move |_this, _e, _w, cx| {
-                    f.update(cx, |f, cx| f.set_text(&text, cx));
-                })),
-            name,
-            *p,
-        ));
+        let on_pick: PickFn = Rc::new(cx.listener(move |_this, _e, _w, cx| {
+            f.update(cx, |f, cx| f.set_text(&text, cx));
+        }));
+        items.push(SwatchItem {
+            id: ElementId::Name(format!("{id}-{i}").into()),
+            color: Some(c),
+            selected: on,
+            tooltip: Some(name.into()),
+            on_pick,
+        });
     }
-    row
+    color_swatch_strip(SwatchShape::Square, items, p).w(px(width))
 }
 
 #[cfg(test)]

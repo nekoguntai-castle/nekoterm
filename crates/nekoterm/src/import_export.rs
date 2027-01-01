@@ -7,7 +7,7 @@
 
 use crate::app::{AppRequest, DialogKind, Services, describe_store_error, services};
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -2155,7 +2155,7 @@ impl Render for ImportExportDialog {
             .into_any_element();
         // Preview and Import live in the footer on the Import tab: they stay in reach whatever the preview
         // below scrolled to (the confirmation box is at the bottom of the body, the buttons are not).
-        let mut footer = div().flex().gap(px(8.0));
+        let mut footer = dialog_footer();
         if self.tab == Tab::Import {
             let busy = self.state.busy();
             footer = footer

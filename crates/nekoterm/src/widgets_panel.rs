@@ -5,7 +5,7 @@
 //! 2. Notes (this window): in-memory non-secret quick-copy notes, sanitized, bounded; lost when the window closes.
 //! 3. UTC / Local Clock & App uptime (since the program started). The panel owns a one-second timer while shown.
 
-use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
+use crate::ui::scale::{T_CAPTION, T_SMALL};
 use gpui::{
     AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled,
@@ -19,7 +19,7 @@ use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::Btn;
+use crate::ui::widgets::{Btn, card_box, close_icon_btn, panel_header};
 
 pub const MAX_SCRATCHPAD_BYTES: usize = 8 * 1024;
 
@@ -350,43 +350,24 @@ impl Render for WidgetsPanel {
         let (utc_str, local_str, uptime_str) =
             format_clock_lines(epoch_secs, local_hm, uptime_secs);
 
-        let header = div()
-            .hbox_center()
-            .justify_between()
-            .px(px(10.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(hsla(p.border))
-            .child(
-                div()
-                    .text_size(px(T_BODY))
-                    .text_color(hsla(p.text))
-                    .child("Widgets"),
-            )
-            .child(
-                Btn::ghost("widgets-close", "×", &p)
-                    .on(cx.listener(|_t, _e, _w, cx| cx.emit(WidgetsPanelEvent::Close))),
-            );
+        let header = panel_header("Widgets", &p).child(close_icon_btn(
+            "widgets-close",
+            "Close Widgets",
+            &p,
+            cx.listener(|_t, _e, _w, cx| cx.emit(WidgetsPanelEvent::Close)),
+        ));
 
-        let mut fleet_card = div()
-            .vbox()
-            .gap(px(6.0))
-            .p(px(8.0))
-            .rounded(px(R_CONTROL))
-            .border_1()
-            .border_color(hsla(p.border))
-            .bg(hsla(p.input_bg))
-            .child(self.card_header(
-                "w-toggle-fleet",
-                "Session & Fleet Summary",
-                self.show_fleet,
-                &p,
-                |this, _e, _w, cx| {
-                    this.show_fleet = !this.show_fleet;
-                    cx.notify();
-                },
-                cx,
-            ));
+        let mut fleet_card = card_box(&p).vbox().gap(px(6.0)).child(self.card_header(
+            "w-toggle-fleet",
+            "Session & Fleet Summary",
+            self.show_fleet,
+            &p,
+            |this, _e, _w, cx| {
+                this.show_fleet = !this.show_fleet;
+                cx.notify();
+            },
+            cx,
+        ));
         if self.show_fleet {
             let f = &self.fleet;
             let row = |label: &str, val: String| {
@@ -402,28 +383,20 @@ impl Render for WidgetsPanel {
             }
         }
 
-        let mut notes_card = div()
-            .vbox()
-            .gap(px(6.0))
-            .p(px(8.0))
-            .rounded(px(R_CONTROL))
-            .border_1()
-            .border_color(hsla(p.border))
-            .bg(hsla(p.input_bg))
-            .child(self.card_header(
-                "w-toggle-notes",
-                "Notes (this window)",
-                self.show_notes,
-                &p,
-                |this, _e, window, cx| {
-                    this.show_notes = !this.show_notes;
-                    if !this.show_notes && this.notes.read(cx).focus_handle(cx).is_focused(window) {
-                        window.focus(&this.focus);
-                    }
-                    cx.notify();
-                },
-                cx,
-            ));
+        let mut notes_card = card_box(&p).vbox().gap(px(6.0)).child(self.card_header(
+            "w-toggle-notes",
+            "Notes (this window)",
+            self.show_notes,
+            &p,
+            |this, _e, window, cx| {
+                this.show_notes = !this.show_notes;
+                if !this.show_notes && this.notes.read(cx).focus_handle(cx).is_focused(window) {
+                    window.focus(&this.focus);
+                }
+                cx.notify();
+            },
+            cx,
+        ));
         if self.show_notes {
             let cur = sanitize_notes(self.notes.read(cx).text());
             let bytes = cur.len();
@@ -467,25 +440,17 @@ impl Render for WidgetsPanel {
             );
         }
 
-        let mut clock_card = div()
-            .vbox()
-            .gap(px(6.0))
-            .p(px(8.0))
-            .rounded(px(R_CONTROL))
-            .border_1()
-            .border_color(hsla(p.border))
-            .bg(hsla(p.input_bg))
-            .child(self.card_header(
-                "w-toggle-clock",
-                "Clock & App uptime",
-                self.show_clock,
-                &p,
-                |this, _e, _w, cx| {
-                    this.show_clock = !this.show_clock;
-                    cx.notify();
-                },
-                cx,
-            ));
+        let mut clock_card = card_box(&p).vbox().gap(px(6.0)).child(self.card_header(
+            "w-toggle-clock",
+            "Clock & App uptime",
+            self.show_clock,
+            &p,
+            |this, _e, _w, cx| {
+                this.show_clock = !this.show_clock;
+                cx.notify();
+            },
+            cx,
+        ));
         if self.show_clock {
             clock_card = clock_card
                 .child(

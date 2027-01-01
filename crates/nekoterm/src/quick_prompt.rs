@@ -9,7 +9,7 @@ use crate::confirm::{UNATTENDED_TAB_GRACE, confirm_click_in_grace, in_grace, key
 use crate::quick_review;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use crate::ui::scroll::scroll_container;
@@ -404,10 +404,8 @@ impl Render for QuickCommandPromptDialog {
                 .child(preview_list),
         );
 
-        let footer = div()
+        let footer = dialog_footer()
             .debug_selector(|| "quick-prompt-footer".to_string())
-            .flex()
-            .gap(px(8.0))
             .child(
                 Btn::secondary("quick-prompt-cancel", "Cancel", &p)
                     .on(cx.listener(|_this, _e, _w, cx| cx.emit(AppRequest::CloseDialog)))

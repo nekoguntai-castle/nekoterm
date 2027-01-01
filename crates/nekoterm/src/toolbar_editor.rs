@@ -13,7 +13,7 @@ use crate::ui::scale::{R_CONTROL, T_CAPTION, T_HEADING, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::tiles::{Dir, FocusTarget, SplitDirection};
 use crate::ui::toolbar::{ToolbarDrag, ToolbarDragSource, ToolbarEditHooks, item_display_label};
-use crate::ui::widgets::{self, Btn, checkbox, section_title, segment, segmented};
+use crate::ui::widgets::{self, Btn, FloatFrame, checkbox, section_title, segment, segmented};
 use gpui::{
     App, AppContext, Context, Div, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
@@ -1858,11 +1858,7 @@ impl Render for ToolbarEditor {
                     .max_w(px(900.0))
                     .h(px(520.0))
                     .max_h_full()
-                    .bg(hsla(p.raised))
-                    .border_1()
-                    .border_color(hsla(p.border))
-                    .rounded(px(R_CONTROL))
-                    .shadow_lg()
+                    .float_frame(&p, R_CONTROL)
                     .p_3()
                     .vbox()
                     .gap_3()

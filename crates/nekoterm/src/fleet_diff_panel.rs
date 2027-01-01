@@ -23,7 +23,7 @@ use crate::ui::list::{SCROLLBAR_GUTTER, scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla, hsla_a, text_on};
 use crate::ui::panes::PaneId;
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{Btn, badge};
+use crate::ui::widgets::{Btn, badge, close_icon_btn, panel_header_bar};
 
 /// Default bottom drawer height in logical pixels.
 pub const DEFAULT_HEIGHT: f32 = 240.0;
@@ -942,25 +942,17 @@ impl FleetDiffPanel {
             _ => format!("{} ({})", entry.label, exit_str(entry.outcome.exit_code())),
         };
 
-        let mut hdr = div()
-            .hbox_center()
-            .justify_between()
-            .gap(px(8.0))
-            .px(px(10.0))
-            .py(px(5.0))
-            .border_b_1()
-            .border_color(hsla(p.border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text))
-                    .child(header_title),
-            );
+        let mut hdr = panel_header_bar(p).gap(px(8.0)).py(px(5.0)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text))
+                .child(header_title),
+        );
 
         let mut actions = div().hbox_center().gap(px(6.0));
         if can_set_baseline {
@@ -1368,13 +1360,9 @@ impl Render for FleetDiffPanel {
             })
             .unwrap_or_else(|| "Run a command during broadcast to compare outputs".to_string());
 
-        let top_bar = div()
-            .hbox_center()
+        let top_bar = panel_header_bar(&p)
             .gap(px(8.0))
-            .px(px(10.0))
             .py(px(5.0))
-            .border_b_1()
-            .border_color(hsla(p.border))
             .bg(p.chrome_inner(p.raised))
             .child(
                 div()
@@ -1476,10 +1464,12 @@ impl Render for FleetDiffPanel {
                         cx.notify();
                     })),
             )
-            .child(
-                Btn::ghost("fleet-close", "×", &p)
-                    .on(cx.listener(|_this, _e, _w, cx| cx.emit(FleetDiffPanelEvent::Close))),
-            );
+            .child(close_icon_btn(
+                "fleet-close",
+                "Close Fleet Diff",
+                &p,
+                cx.listener(|_this, _e, _w, cx| cx.emit(FleetDiffPanelEvent::Close)),
+            ));
 
         let content = match (round_opt, analysis_opt, selected_pane_id) {
             (Some(round), Some(analysis), Some(selected_pid)) => {

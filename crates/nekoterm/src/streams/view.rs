@@ -25,6 +25,7 @@ use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CARD, R_CONTROL, T_SMALL};
 use crate::ui::text_field::FieldEvent;
+use crate::ui::widgets::FloatFrame;
 use crate::view::{TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for};
 use gpui::AppContext as _;
 use gpui::{
@@ -1765,11 +1766,7 @@ impl StreamView {
             .gap(px(2.0))
             .p(px(8.0))
             .min_w(px(220.0))
-            .bg(hsla(pal.raised))
-            .border_1()
-            .border_color(hsla(pal.border))
-            .rounded(px(R_CARD))
-            .shadow_lg()
+            .float_frame(pal, R_CARD)
             .text_size(px(T_SMALL))
             .text_color(hsla(pal.text))
             .occlude();

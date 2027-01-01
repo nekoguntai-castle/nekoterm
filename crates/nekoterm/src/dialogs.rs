@@ -1,14 +1,114 @@
 //! Builds the dialog for a `DialogKind` and hands it to the root as the topmost modal.
 //! The one place that knows every dialog type.
 
-use crate::app::DialogKind;
+use crate::app::{AppRequest, DialogKind, SettingsSection};
 use crate::confirm::{ConfirmDialog, PromptDialog};
 use crate::editor::BookmarkEditor;
 use crate::import_export::{ImportExportDialog, StartTab};
 use crate::root::{ModalRole, Root};
 use crate::secrets_ui::{SecretsManagerDialog, UnlockDialog};
 use crate::settings_ui::SettingsDialog;
-use gpui::{AppContext, Context, FocusHandle, Window};
+use gpui::{
+    AppContext, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, Render, Stateful, Window,
+};
+
+/// Standard dialog root for modals whose only root-level key handling is
+/// `ModalKey::Cancel => AppRequest::CloseDialog` (plus Tab/Shift+Tab trapping via
+/// [`crate::ui::modal::dialog_key`]).
+pub(crate) fn dialog_root_close<V: EventEmitter<AppRequest> + 'static>(
+    id: impl Into<ElementId>,
+    focus: &FocusHandle,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    crate::ui::modal::dialog_root(
+        id,
+        focus,
+        cx.listener(|_this, ev: &KeyDownEvent, window, cx| {
+            if crate::ui::modal::dialog_key(ev, window, cx)
+                == Some(crate::ui::modal::ModalKey::Cancel)
+            {
+                cx.emit(AppRequest::CloseDialog);
+                cx.stop_propagation();
+            }
+        }),
+    )
+}
+
+trait VaultAwareDialog: Sized + 'static {
+    fn on_vault_unlocked(&mut self, cx: &mut Context<Self>);
+    fn on_vault_locked(&mut self, cx: &mut Context<Self>);
+}
+
+impl VaultAwareDialog for SecretsManagerDialog {
+    fn on_vault_unlocked(&mut self, cx: &mut Context<Self>) {
+        self.vault_unlocked(cx);
+    }
+    fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
+        self.vault_locked(cx);
+    }
+}
+
+impl VaultAwareDialog for ImportExportDialog {
+    fn on_vault_unlocked(&mut self, cx: &mut Context<Self>) {
+        self.vault_unlocked(cx);
+    }
+    fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
+        self.vault_locked(cx);
+    }
+}
+
+impl VaultAwareDialog for crate::sync_ui::SyncDialog {
+    fn on_vault_unlocked(&mut self, cx: &mut Context<Self>) {
+        self.vault_unlocked(cx);
+    }
+    fn on_vault_locked(&mut self, cx: &mut Context<Self>) {
+        self.vault_locked(cx);
+    }
+}
+
+fn push_vault_modal<D>(
+    root: &mut Root,
+    dialog: Entity<D>,
+    role: ModalRole,
+    prev: Option<FocusHandle>,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+) -> u64
+where
+    D: VaultAwareDialog + Focusable + EventEmitter<AppRequest> + Render,
+{
+    let id = root.push_modal(dialog.clone(), role, prev, window, cx);
+    let d2 = dialog.clone();
+    root.on_unlock_for(
+        id,
+        std::rc::Rc::new(move |_w, cx| dialog.update(cx, |d, cx| d.on_vault_unlocked(cx))),
+    );
+    root.on_lock_for(
+        id,
+        std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.on_vault_locked(cx))),
+    );
+    id
+}
+
+fn open_settings(
+    root: &mut Root,
+    section: SettingsSection,
+    prev: Option<FocusHandle>,
+    window: &mut Window,
+    cx: &mut Context<Root>,
+    init: impl FnOnce(&mut SettingsDialog, &mut Window, &mut Context<SettingsDialog>),
+) -> (u64, Entity<SettingsDialog>) {
+    let ctl = root.update_controller();
+    let d = cx.new(|cx| {
+        let mut d = SettingsDialog::new(section, window, cx);
+        d.attach_update(ctl, cx);
+        init(&mut d, window, cx);
+        d
+    });
+    let id = root.push_modal(d.clone(), ModalRole::Settings, prev, window, cx);
+    (id, d)
+}
 
 /// Whether `kind` may open right now given whether the store services are ready.
 pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> bool {
@@ -82,51 +182,39 @@ pub fn open(
             );
         }
         DialogKind::Settings(s) => {
-            let ctl = root.update_controller();
-            let d = cx.new(|cx| {
-                let mut d = SettingsDialog::new(s, window, cx);
-                d.attach_update(ctl, cx);
-                d
-            });
-            settings_dismiss = Some(d.clone());
-            pushed = Some(root.push_modal(d, ModalRole::Settings, prev, window, cx));
+            let (id, d) = open_settings(root, s, prev, window, cx, |_, _, _| {});
+            settings_dismiss = Some(d);
+            pushed = Some(id);
         }
         DialogKind::SettingsAt(s, row) => {
-            let ctl = root.update_controller();
-            let d = cx.new(|cx| {
-                let mut d = SettingsDialog::new(s, window, cx);
-                d.attach_update(ctl, cx);
+            let (id, d) = open_settings(root, s, prev, window, cx, |d, _, cx| {
                 d.open_at_row(row, cx);
-                d
             });
-            settings_dismiss = Some(d.clone());
-            pushed = Some(root.push_modal(d, ModalRole::Settings, prev, window, cx));
+            settings_dismiss = Some(d);
+            pushed = Some(id);
         }
         DialogKind::SettingsQuickNew => {
-            let ctl = root.update_controller();
-            let d = cx.new(|cx| {
-                let mut d =
-                    SettingsDialog::new(crate::app::SettingsSection::QuickCommands, window, cx);
-                d.attach_update(ctl, cx);
-                d.open_quick_new(window, cx);
-                d
-            });
-            settings_dismiss = Some(d.clone());
-            pushed = Some(root.push_modal(d, ModalRole::Settings, prev, window, cx));
+            let (id, d) = open_settings(
+                root,
+                SettingsSection::QuickCommands,
+                prev,
+                window,
+                cx,
+                |d, window, cx| d.open_quick_new(window, cx),
+            );
+            settings_dismiss = Some(d);
+            pushed = Some(id);
         }
         DialogKind::SecretsManager => {
             let d = cx.new(|cx| SecretsManagerDialog::new(window, cx));
-            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
-            pushed = Some(id);
-            let d2 = d.clone();
-            root.on_unlock_for(
-                id,
-                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
-            );
-            root.on_lock_for(
-                id,
-                std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.vault_locked(cx))),
-            );
+            pushed = Some(push_vault_modal(
+                root,
+                d,
+                ModalRole::General,
+                prev,
+                window,
+                cx,
+            ));
         }
         DialogKind::ImportExport | DialogKind::ImportBookmarks => {
             let start = if matches!(kind, DialogKind::ImportBookmarks) {
@@ -135,32 +223,19 @@ pub fn open(
                 StartTab::Export
             };
             let d = cx.new(|cx| ImportExportDialog::new_on(start, window, cx));
-            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
-            pushed = Some(id);
-            let d2 = d.clone();
-            root.on_unlock_for(
-                id,
-                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
-            );
-            root.on_lock_for(
-                id,
-                std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.vault_locked(cx))),
-            );
+            pushed = Some(push_vault_modal(
+                root,
+                d,
+                ModalRole::General,
+                prev,
+                window,
+                cx,
+            ));
         }
         DialogKind::Sync => {
             let d = cx.new(|cx| crate::sync_ui::SyncDialog::new(window, cx));
-            let id = root.push_modal(d.clone(), ModalRole::Sync, prev, window, cx);
-            pushed = Some(id);
+            pushed = Some(push_vault_modal(root, d, ModalRole::Sync, prev, window, cx));
             crate::window_hub::on_sync_dialog_opened(window.window_handle().window_id(), cx);
-            let d2 = d.clone();
-            root.on_unlock_for(
-                id,
-                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
-            );
-            root.on_lock_for(
-                id,
-                std::rc::Rc::new(move |cx| d2.update(cx, |d, cx| d.vault_locked(cx))),
-            );
         }
         DialogKind::SshConfigImport { preselect } => {
             let d =

@@ -100,28 +100,40 @@ pub enum GateButton {
 /// The quiet-period rule for a dialog that something outside the user's hands raised. Keys the
 /// user was already typing (into a terminal underneath, say) can land on the dialog; so every key
 /// press restarts the wait, and the buttons that act (Connect, the alt choice) answer only once
-/// the dialog has seen [`QUIET_PERIOD`] with no key press. The first key that arrives after such a
+/// the dialog has seen its quiet window with no key press. The first key that arrives after such a
 /// pause arms the dialog, so "pause, Tab, Return" works while continuous typing never gets
 /// through. A mouse click needs only the pause. Pure: the caller passes the time.
 #[derive(Clone, Copy, Debug)]
 pub struct QuietGate {
     enabled: bool,
     last_key: std::time::Instant,
+    duration: std::time::Duration,
     armed: bool,
 }
 
 impl QuietGate {
     /// A gate for a dialog opened at `opened`; with `enabled` false every button answers always.
     pub fn new(enabled: bool, opened: std::time::Instant) -> QuietGate {
+        Self::with_duration(enabled, opened, QUIET_PERIOD)
+    }
+
+    /// A gate with an explicit quiet window `duration` (e.g. [`DANGER_GRACE`] for 500 ms consent
+    /// dialogs).
+    pub fn with_duration(
+        enabled: bool,
+        opened: std::time::Instant,
+        duration: std::time::Duration,
+    ) -> QuietGate {
         QuietGate {
             enabled,
             last_key: opened,
+            duration,
             armed: false,
         }
     }
 
     fn quiet_at(&self, now: std::time::Instant) -> bool {
-        now.saturating_duration_since(self.last_key) >= QUIET_PERIOD
+        now.saturating_duration_since(self.last_key) >= self.duration
     }
 
     /// Record a key press (any key, Escape included) at `now`.
@@ -132,7 +144,7 @@ impl QuietGate {
         self.last_key = now.max(self.last_key);
     }
 
-    /// Has no key been pressed for [`QUIET_PERIOD`] before `now`? Unlike [`QuietGate::allows`] this
+    /// Has no key been pressed for the quiet window before `now`? Unlike [`QuietGate::allows`] this
     /// forgets any earlier pause (the `armed` flag): a caller that must never let typed text answer
     /// asks this BEFORE recording the key.
     pub fn quiet_now(&self, now: std::time::Instant) -> bool {
@@ -149,6 +161,92 @@ impl QuietGate {
     pub fn allows(&self, button: GateButton, now: std::time::Instant) -> bool {
         !self.enabled || button == GateButton::Cancel || self.armed || self.quiet_at(now)
     }
+}
+
+/// Outcome of one poll tick in [`watch_request_gone`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchPoll {
+    /// Request is still waiting and unanswered: keep polling.
+    Wait,
+    /// Request went away before being answered: emit [`AppRequest::CloseDialog`] and stop polling.
+    Close,
+    /// Dialog was already answered: stop polling immediately without emitting again.
+    Stop,
+}
+
+/// Poll every 250 ms via `poll`: emit [`AppRequest::CloseDialog`] on [`WatchPoll::Close`] and exit
+/// immediately on either [`WatchPoll::Close`] or [`WatchPoll::Stop`]. Shared by unattended
+/// trust-consent dialogs (`X11TrustDialog`, `AgentFwdTrustDialog`).
+pub(crate) fn watch_request_gone<V: EventEmitter<AppRequest> + 'static>(
+    cx: &mut Context<V>,
+    poll: impl Fn(&mut V) -> WatchPoll + 'static,
+) -> gpui::Task<()> {
+    const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(WATCH_EVERY).await;
+            let keep_going = this.update(cx, |d, cx| match poll(d) {
+                WatchPoll::Wait => true,
+                WatchPoll::Close => {
+                    cx.emit(AppRequest::CloseDialog);
+                    false
+                }
+                WatchPoll::Stop => false,
+            });
+            if !keep_going.unwrap_or(false) {
+                break;
+            }
+        }
+    })
+}
+
+/// Capture-phase key handler for unattended trust-consent dialogs: optionally advances a
+/// [`QuietGate`] on non-Escape keys, then swallows keys within [`key_in_grace`].
+pub(crate) fn trust_key_capture(
+    ev: &KeyDownEvent,
+    opened: std::time::Instant,
+    gate: Option<&mut QuietGate>,
+    cx: &mut gpui::App,
+) {
+    let now = std::time::Instant::now();
+    if let Some(g) = gate
+        && ev.keystroke.key != "escape"
+    {
+        g.key(now);
+    }
+    if key_in_grace(true, true, &ev.keystroke.key, opened, now) {
+        cx.stop_propagation();
+    }
+}
+
+/// True when a keyboard-activated button click landed inside [`DANGER_GRACE`].
+pub(crate) fn keyboard_click_in_grace(e: &gpui::ClickEvent, opened: std::time::Instant) -> bool {
+    e.is_keyboard() && in_grace(opened, std::time::Instant::now())
+}
+
+/// Shared body layout for trust-consent dialogs (`X11TrustDialog`, `AgentFwdTrustDialog`):
+/// primary warning paragraph, dim explanation paragraph, and dim caption metadata lines.
+pub(crate) fn trust_consent_body(
+    warning: String,
+    explanation: &'static str,
+    metadata: impl IntoIterator<Item = String>,
+    p: &palette::Palette,
+) -> gpui::Div {
+    let mut body = div()
+        .vbox()
+        .gap(px(8.0))
+        .text_color(hsla(p.text))
+        .child(div().child(warning))
+        .child(div().text_color(hsla(p.text_dim)).child(explanation));
+    for line in metadata {
+        body = body.child(
+            div()
+                .text_size(px(T_CAPTION))
+                .text_color(hsla(p.text_dim))
+                .child(line),
+        );
+    }
+    body
 }
 
 /// Where the keyboard is when Enter or Space is pressed or released in a confirm dialog.
@@ -727,23 +825,14 @@ impl Render for PromptDialog {
                     .on(cx.listener(|this, _e, window, cx| this.accept(window, cx))),
             )
             .into_any_element();
-        div()
-            .id("prompt-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, window, cx| {
-                if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                self.spec.title.clone(),
-                420.0,
-                body.into_any_element(),
-                Some(footer),
-            ))
+        crate::dialogs::dialog_root_close("prompt-dialog", &self.focus, cx).child(modal_frame(
+            &p,
+            window,
+            self.spec.title.clone(),
+            420.0,
+            body.into_any_element(),
+            Some(footer),
+        ))
     }
 }
 
@@ -822,6 +911,19 @@ mod tests {
         g.key(t);
         assert!(g.allows(GateButton::Confirm, t));
         assert!(g.allows(GateButton::Alt, t));
+    }
+
+    #[test]
+    fn quiet_gate_with_custom_duration_respects_that_window() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut g = QuietGate::with_duration(true, t, DANGER_GRACE);
+        assert!(g.allows(GateButton::Cancel, t));
+        assert!(!g.allows(GateButton::Confirm, ms(499)));
+        assert!(g.allows(GateButton::Confirm, ms(500)));
+        g.key(ms(400));
+        assert!(!g.allows(GateButton::Confirm, ms(899)));
+        assert!(g.allows(GateButton::Confirm, ms(900)));
     }
 
     /// Owner decision D8: a Delete or Remove question about something the person asked to delete

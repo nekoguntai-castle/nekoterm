@@ -8,9 +8,10 @@ use crate::app::{
     AppRequest, ConfirmSpec, DialogKind, Services, bg, describe_store_error,
     describe_store_error_for, services,
 };
+use crate::dialogs::dialog_root_close;
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, dialog_root, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -866,13 +867,6 @@ impl UnlockDialog {
         );
         cx.notify();
     }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
-    }
 }
 
 impl Render for UnlockDialog {
@@ -943,7 +937,7 @@ impl Render for UnlockDialog {
         } else if let Some(e) = &self.error {
             body = body.child(message(e.clone(), p.danger));
         }
-        let mut footer = div().flex().gap(px(8.0));
+        let mut footer = dialog_footer();
         if self.can_reset && !busy {
             footer = footer.child(
                 Btn::danger("reset", "Reset vault...", &p)
@@ -978,7 +972,7 @@ impl Render for UnlockDialog {
                     .on(cx.listener(|this, _e, window, cx| this.submit(window, cx))),
             );
         }
-        dialog_root("unlock-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+        dialog_root_close("unlock-dialog", &self.focus, cx).child(modal_frame(
             &p,
             window,
             title,

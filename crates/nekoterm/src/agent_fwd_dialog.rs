@@ -1,59 +1,26 @@
 //! Danger confirmation dialog before SSH agent forwarding is enabled for a host.
 //!
 //! Default focus starts on Cancel, keys typed right as the dialog opens are swallowed, and the
-//! dangerous allow buttons enforce a 500 ms [`AgentConsentGate`] (`QuietGate` over
-//! [`DANGER_GRACE`]) so a keystroke or click that was already in flight cannot grant signing
-//! access to the remote host.
+//! dangerous allow buttons enforce a 500 ms [`QuietGate`] over [`DANGER_GRACE`] so a keystroke or
+//! click that was already in flight cannot grant signing access to the remote host.
 
 use crate::agent_fwd::{Answer, allow_writes};
 use crate::app::{AgentFwdTrustSpec, AppRequest};
-use crate::confirm::{DANGER_GRACE, key_in_grace};
-use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, modal_frame};
-use crate::ui::palette::{self, hsla};
-use crate::ui::scale::T_CAPTION;
+use crate::confirm::{
+    DANGER_GRACE, GateButton, QuietGate, WatchPoll, keyboard_click_in_grace, trust_consent_body,
+    trust_key_capture, watch_request_gone,
+};
+use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::palette;
 use crate::ui::widgets::Btn;
 use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, Window, div, px,
+    ParentElement, Render, Styled, Window, div,
 };
-
-/// 500 ms quiet-period gate for SSH agent forwarding consent.
-/// Cancel (and Esc) always work at once; Allow once / Remember for this host require at least
-/// `DANGER_GRACE` (500 ms) since open and since the last keystroke (or a post-pause arming key).
-#[derive(Clone, Copy, Debug)]
-pub struct AgentConsentGate {
-    last_key: std::time::Instant,
-    armed: bool,
-}
-
-impl AgentConsentGate {
-    pub fn new(opened: std::time::Instant) -> Self {
-        Self {
-            last_key: opened,
-            armed: false,
-        }
-    }
-
-    fn quiet_at(&self, now: std::time::Instant) -> bool {
-        now.saturating_duration_since(self.last_key) >= DANGER_GRACE
-    }
-
-    pub fn key(&mut self, now: std::time::Instant) {
-        if self.quiet_at(now) {
-            self.armed = true;
-        }
-        self.last_key = now.max(self.last_key);
-    }
-
-    pub fn allows(&self, allow_immediately: bool, now: std::time::Instant) -> bool {
-        allow_immediately || self.armed || self.quiet_at(now)
-    }
-}
 
 pub struct AgentFwdTrustDialog {
     spec: AgentFwdTrustSpec,
-    gate: AgentConsentGate,
+    gate: QuietGate,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
     skip_focus: FocusHandle,
@@ -63,8 +30,6 @@ pub struct AgentFwdTrustDialog {
     answered: bool,
     _watch: gpui::Task<()>,
 }
-
-const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl EventEmitter<AppRequest> for AgentFwdTrustDialog {}
 
@@ -83,26 +48,20 @@ impl AgentFwdTrustDialog {
         let cancel_focus = cx.focus_handle().tab_stop(true);
         // Default focus is Cancel: stray Enter or Space cannot enable agent forwarding.
         window.focus(&cancel_focus);
-        let watch = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(WATCH_EVERY).await;
-                let keep_going = this.update(cx, |d, cx| {
-                    if d.answered || !d.spec.ask.reply.is_gone() {
-                        return true;
-                    }
-                    d.answered = true;
-                    cx.emit(AppRequest::CloseDialog);
-                    false
-                });
-                if !keep_going.unwrap_or(false) {
-                    break;
-                }
+        let watch = watch_request_gone(cx, |d| {
+            if d.answered {
+                return WatchPoll::Stop;
             }
+            if !d.spec.ask.reply.is_gone() {
+                return WatchPoll::Wait;
+            }
+            d.answered = true;
+            WatchPoll::Close
         });
         let opened = std::time::Instant::now();
         AgentFwdTrustDialog {
             spec,
-            gate: AgentConsentGate::new(opened),
+            gate: QuietGate::with_duration(true, opened, DANGER_GRACE),
             focus: cx.focus_handle(),
             cancel_focus,
             skip_focus: cx.focus_handle().tab_stop(true),
@@ -128,11 +87,9 @@ impl AgentFwdTrustDialog {
     }
 
     fn danger_blocked(&self) -> bool {
-        !self.gate.allows(false, std::time::Instant::now())
-    }
-
-    fn too_early_keyboard(&self, e: &gpui::ClickEvent) -> bool {
-        e.is_keyboard() && crate::confirm::in_grace(self.opened, std::time::Instant::now())
+        !self
+            .gate
+            .allows(GateButton::Confirm, std::time::Instant::now())
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -143,18 +100,7 @@ impl AgentFwdTrustDialog {
     }
 
     fn on_key_capture(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if ev.keystroke.key != "escape" {
-            self.gate.key(std::time::Instant::now());
-        }
-        if key_in_grace(
-            true,
-            true,
-            &ev.keystroke.key,
-            self.opened,
-            std::time::Instant::now(),
-        ) {
-            cx.stop_propagation();
-        }
+        trust_key_capture(ev, self.opened, Some(&mut self.gate), cx);
     }
 }
 
@@ -171,36 +117,23 @@ impl Render for AgentFwdTrustDialog {
         let label = crate::ui::display::display_text(&self.spec.ask.label, 80);
         let key = crate::ui::display::display_text(&self.spec.ask.key, 80);
         let endpoint = crate::ui::display::display_text(&self.spec.ask.endpoint, 120);
-        let body = div()
-            .vbox()
-            .gap(px(8.0))
-            .text_color(hsla(p.text))
-            .child(div().child(format!(
+        let body = trust_consent_body(
+            format!(
                 "The bookmark \"{title}\" ({label}) is set to forward your local SSH agent. Anyone with access to your forwarded socket on that server (including root) can sign authentication requests using every key loaded in your local SSH agent while this session is active."
-            )))
-            .child(div().text_color(hsla(p.text_dim)).child(
-                "Allow agent forwarding only for a host you trust. Your remembered decision is bound to this host key fingerprint: if the host presents another key, NekoTerm asks again.",
-            ))
-            .child(
-                div()
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.text_dim))
-                    .child(format!("Host: {label}   •   Host key: {key}")),
-            )
-            .child(
-                div()
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.text_dim))
-                    .child(format!("Local agent: {endpoint}")),
-            );
-        let footer = div()
-            .flex()
+            ),
+            "Allow agent forwarding only for a host you trust. Your remembered decision is bound to this host key fingerprint: if the host presents another key, NekoTerm asks again.",
+            [
+                format!("Host: {label}   •   Host key: {key}"),
+                format!("Local agent: {endpoint}"),
+            ],
+            &p,
+        );
+        let footer = dialog_footer()
             .flex_wrap()
-            .gap(px(8.0))
             .child(
                 Btn::secondary("agent-fwd-cancel", "Cancel", &p)
                     .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                        if !this.too_early_keyboard(e) {
+                        if !keyboard_click_in_grace(e, this.opened) {
                             this.answer(Answer::Cancel, window, cx)
                         }
                     }))
@@ -209,7 +142,7 @@ impl Render for AgentFwdTrustDialog {
             .child(
                 Btn::secondary("agent-fwd-skip", "Skip forwarding", &p)
                     .on(cx.listener(|this, e: &gpui::ClickEvent, window, cx| {
-                        if !this.too_early_keyboard(e) {
+                        if !keyboard_click_in_grace(e, this.opened) {
                             this.answer(Answer::SkipForwarding, window, cx)
                         }
                     }))
@@ -258,18 +191,18 @@ mod tests {
     #[test]
     fn consent_gate_blocks_danger_actions_for_500ms_and_across_typing() {
         let t0 = Instant::now();
-        let mut g = AgentConsentGate::new(t0);
+        let mut g = QuietGate::with_duration(true, t0, DANGER_GRACE);
         let ms = |n| t0 + Duration::from_millis(n);
 
-        assert!(g.allows(true, t0), "cancel always works");
-        assert!(!g.allows(false, ms(499)));
-        assert!(g.allows(false, ms(500)));
+        assert!(g.allows(GateButton::Cancel, t0), "cancel always works");
+        assert!(!g.allows(GateButton::Confirm, ms(499)));
+        assert!(g.allows(GateButton::Confirm, ms(500)));
 
         // Typing at 400ms pushes the quiet window out by another 500ms.
         g.key(ms(400));
-        assert!(!g.allows(false, ms(500)));
-        assert!(!g.allows(false, ms(899)));
-        assert!(g.allows(false, ms(900)));
+        assert!(!g.allows(GateButton::Confirm, ms(500)));
+        assert!(!g.allows(GateButton::Confirm, ms(899)));
+        assert!(g.allows(GateButton::Confirm, ms(900)));
     }
 
     #[cfg(not(windows))]
@@ -294,8 +227,14 @@ mod tests {
         let focused = cx.update(|w, app| w.focused(app));
         dialog.read_with(cx, |d, _| {
             assert_eq!(focused, Some(d.cancel_focus.clone()));
-            assert!(!d.gate.allows(false, d.opened + Duration::from_millis(100)));
-            assert!(d.gate.allows(false, d.opened + Duration::from_millis(500)));
+            assert!(
+                !d.gate
+                    .allows(GateButton::Confirm, d.opened + Duration::from_millis(100))
+            );
+            assert!(
+                d.gate
+                    .allows(GateButton::Confirm, d.opened + Duration::from_millis(500))
+            );
         });
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();

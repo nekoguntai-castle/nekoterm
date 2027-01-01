@@ -11,16 +11,16 @@
 use super::UpdateController;
 use super::state::Phase;
 use crate::app::AppRequest;
+use crate::dialogs::dialog_root_close;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
-use crate::ui::widgets::Btn;
+use crate::ui::widgets::{Btn, progress_bar};
 use gpui::{
     ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
-    div, px,
+    IntoElement, ParentElement, Render, ScrollHandle, Styled, Subscription, Window, div, px,
 };
 
 pub struct UpdateDialog {
@@ -83,13 +83,6 @@ impl UpdateDialog {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         cx.emit(AppRequest::CloseDialog);
-    }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            self.close(cx);
-            cx.stop_propagation();
-        }
     }
 }
 
@@ -174,20 +167,7 @@ impl Render for UpdateDialog {
                         megabytes(done),
                         megabytes(total)
                     )))
-                    .child(
-                        div()
-                            .h(px(8.0))
-                            .w_full()
-                            .bg(hsla(p.border))
-                            .rounded(px(R_CONTROL))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(frac))
-                                    .bg(hsla(p.accent))
-                                    .rounded(px(R_CONTROL)),
-                            ),
-                    );
+                    .child(progress_bar(frac, 8.0, p.border, p.accent));
             }
             Phase::Quitting | Phase::Started => {
                 body = body.child(
@@ -230,7 +210,7 @@ impl Render for UpdateDialog {
         }))
         .track_focus(&self.later_focus);
         let footer = match phase {
-            Phase::Downloading => div().flex().gap(px(8.0)).child(
+            Phase::Downloading => dialog_footer().child(
                 Btn::secondary("update-dlg-cancel", "Cancel", &p)
                     .enabled(cancellable)
                     .on(cx.listener(|this, _e: &gpui::ClickEvent, _w, cx| {
@@ -238,7 +218,7 @@ impl Render for UpdateDialog {
                     })),
             ),
             _ => {
-                let mut f = div().flex().gap(px(8.0));
+                let mut f = dialog_footer();
                 if version.is_some() {
                     if ready || installable {
                         f = f.child(
@@ -283,7 +263,7 @@ impl Render for UpdateDialog {
                 f
             }
         };
-        dialog_root("update-dialog", &self.focus, cx.listener(Self::on_key)).child(modal_frame(
+        dialog_root_close("update-dialog", &self.focus, cx).child(modal_frame(
             &p,
             window,
             heading,

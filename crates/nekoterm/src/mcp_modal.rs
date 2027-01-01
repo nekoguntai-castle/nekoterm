@@ -12,8 +12,7 @@ use std::rc::Rc;
 
 use gpui::{
     AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
-    div, px,
+    IntoElement, ParentElement, Render, ScrollHandle, Styled, Subscription, Window, div, px,
 };
 use nekoterm_core::mcp::{
     MAX_MCP_ENV_ENTRIES, MAX_MCP_SERVERS, MCP_INITIALIZE_TIMEOUT, McpAuthSource, McpClient,
@@ -24,9 +23,10 @@ use nekoterm_core::mcp::{
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, bg, with_store};
 use crate::binding_trust::DetailLine;
+use crate::dialogs::dialog_root_close;
 use crate::ui::display::display_text;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_key, dialog_root, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
@@ -1579,13 +1579,6 @@ impl McpServersDialog {
         }
         cx.notify();
     }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
-    }
 }
 
 impl Render for McpServersDialog {
@@ -2127,17 +2120,15 @@ impl Render for McpServersDialog {
             );
         }
 
-        let footer = div()
+        let footer = dialog_footer()
             .debug_selector(|| "mcp-modal-footer".to_string())
-            .flex()
-            .gap(px(8.0))
             .child(
                 Btn::primary("mcp-close", "Close", &p)
                     .on(cx.listener(|_t, _e, _w, cx| cx.emit(AppRequest::CloseDialog))),
             )
             .into_any_element();
 
-        dialog_root("mcp-servers-dialog", &self.focus, cx.listener(Self::on_key)).child(
+        dialog_root_close("mcp-servers-dialog", &self.focus, cx).child(
             modal_frame(
                 &p,
                 window,

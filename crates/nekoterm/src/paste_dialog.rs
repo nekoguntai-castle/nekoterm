@@ -11,10 +11,11 @@
 
 use crate::app::AppRequest;
 use crate::confirm::{confirm_click_in_grace, in_grace, key_in_grace};
+use crate::dialogs::dialog_root_close;
 use crate::paste_confirm::{PASSWORD_HINT, Preview, preview};
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::virtual_list;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::widgets::{Btn, checkbox};
@@ -275,13 +276,6 @@ impl PasteDialog {
             self.space_pressed = false;
         }
     }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if dialog_key(ev, window, cx) == Some(ModalKey::Cancel) {
-            cx.emit(AppRequest::CloseDialog);
-            cx.stop_propagation();
-        }
-    }
 }
 
 impl Render for PasteDialog {
@@ -359,12 +353,9 @@ impl Render for PasteDialog {
                     .track_focus(&self.confirm_focus),
             )
             .into_any_element();
-        div()
-            .id("paste-dialog")
-            .track_focus(&self.focus)
+        dialog_root_close("paste-dialog", &self.focus, cx)
             .capture_key_down(cx.listener(Self::on_key_capture))
             .capture_key_up(cx.listener(Self::on_key_up_capture))
-            .on_key_down(cx.listener(Self::on_key))
             .child(modal_frame(
                 &p,
                 window,

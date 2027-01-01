@@ -45,7 +45,7 @@ use crate::ui::palette::{self, hsla};
 use crate::ui::scroll::scroll_container;
 use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
-use crate::ui::widgets::{Btn, checkbox, message};
+use crate::ui::widgets::{Btn, card_box, checkbox, close_icon_btn, message, panel_header_bar};
 
 pub const AI_PROVIDER_KEY: &str = "ui.ai_provider";
 pub const AI_ENDPOINT_KEY: &str = "ui.ai_endpoint";
@@ -4926,14 +4926,9 @@ impl AiPanel {
         let inner: AnyElement = match row {
             HistoryRow::DisabledNotice => {
                 let me_open = me.clone();
-                div()
+                card_box(p)
                     .vbox()
                     .gap(px(6.0))
-                    .p(px(8.0))
-                    .rounded(px(R_CONTROL))
-                    .border_1()
-                    .border_color(hsla(p.border))
-                    .bg(hsla(p.input_bg))
                     .child(message(
                         "AI Assistant is disabled by default. Configure a local or HTTPS provider in Settings.",
                         p.text_dim,
@@ -5142,15 +5137,7 @@ impl Render for AiPanel {
         let enabled_servers = Arc::clone(&cached.enabled_servers);
         self.sync_history_list(false, provider, &current_fp);
 
-        let header = div()
-            .flex_none()
-            .hbox_center()
-            .justify_between()
-            .gap(px(6.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(hsla(p.border))
+        let header = panel_header_bar(&p)
             .child(
                 div()
                     .vbox()
@@ -5178,10 +5165,12 @@ impl Render for AiPanel {
                             .enabled(self.can_clear_history())
                             .on(cx.listener(|this, _e, _w, cx| this.clear_history(cx))),
                     )
-                    .child(
-                        Btn::ghost("ai-close", "×", &p)
-                            .on(cx.listener(|_this, _e, _w, cx| cx.emit(AiPanelEvent::Close))),
-                    ),
+                    .child(close_icon_btn(
+                        "ai-close",
+                        "Close AI Assistant",
+                        &p,
+                        cx.listener(|_this, _e, _w, cx| cx.emit(AiPanelEvent::Close)),
+                    )),
             );
 
         let me = cx.entity();

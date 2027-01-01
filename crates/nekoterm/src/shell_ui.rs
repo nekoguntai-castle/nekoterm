@@ -3,15 +3,16 @@
 //! `shell_state.rs` and `nekoterm_core::shell_integration`; nothing here touches a shell.
 
 use crate::app::AppRequest;
+use crate::dialogs::dialog_root_close;
 use crate::ui::flex::LayoutExt;
-use crate::ui::modal::{ModalKey, dialog_footer, dialog_key, modal_frame};
+use crate::ui::modal::{dialog_footer, modal_frame};
 use crate::ui::palette::{self, hsla};
 use crate::ui::scale::{R_CONTROL, T_SMALL};
 use crate::ui::scroll::scroll_container;
 use crate::ui::widgets::{Btn, segment, segmented};
 use gpui::{
-    ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, ScrollHandle, Styled, Window, div, px,
+    ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, IntoElement, ParentElement,
+    Render, ScrollHandle, Styled, Window, div, px,
 };
 use nekoterm_core::shell_integration::WorkingDir;
 use nekoterm_store::settings::AppSettings;
@@ -248,23 +249,14 @@ impl Render for ShellSetupDialog {
                 .on(cx.listener(|this, _e, _w, cx| this.copy(cx))),
             )
             .into_any_element();
-        div()
-            .id("shell-setup-dialog")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, w, cx| {
-                if dialog_key(ev, w, cx) == Some(ModalKey::Cancel) {
-                    cx.emit(AppRequest::CloseDialog);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(modal_frame(
-                &p,
-                window,
-                "Shell integration setup",
-                640.0,
-                body,
-                Some(footer),
-            ))
+        dialog_root_close("shell-setup-dialog", &self.focus, cx).child(modal_frame(
+            &p,
+            window,
+            "Shell integration setup",
+            640.0,
+            body,
+            Some(footer),
+        ))
     }
 }
 

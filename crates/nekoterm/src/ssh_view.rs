@@ -22,7 +22,7 @@ use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
 use crate::ui::scale::{R_CARD, R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
 use crate::ui::text_field::{FieldEvent, TextField};
-use crate::ui::widgets::{badge, checkbox};
+use crate::ui::widgets::{FloatFrame, badge, checkbox};
 use crate::view::{
     DropTargetKind, TermSettings, TerminalView, Typed, ViewEvent, estimate_grid_for,
 };
@@ -5670,15 +5670,11 @@ impl SshView {
             .p_4()
             .w(px(640.0))
             .max_w_full()
-            .bg(hsla(pal.raised))
-            .border_color(hsla(border))
-            .rounded(px(R_CARD))
-            .shadow_lg();
-        col = if server {
-            col.border_2()
-        } else {
-            col.border_1()
-        };
+            .float_frame(pal, R_CARD)
+            .border_color(hsla(border));
+        if server {
+            col = col.border_2();
+        }
         let header = match &t.server_hop {
             Some(h) => div()
                 .flex()
