@@ -31,6 +31,12 @@ a throwaway `NEKOTERM_DATA_DIR`; it saves numbered screenshots to `target/e2e-ap
 reconnect in the middle of a transfer, delete, a hostile file name, a 5,000-entry folder, a bookmark with a saved password); it checks
 checksums and temporary files on both sides and saves numbered screenshots to `target/e2e-sftp-browser`.
 
+`scripts/e2e-external-passwords.sh [dir]` takes passwords from a password manager ([external passwords](features/external-passwords.md))
+against the SSH fixture, with a stand-in `pass` on `PATH` and a throwaway `HOME` (the real tools are neither needed nor used):
+switching the manager on, the approval question (Cancel, Allow, a retargeted bookmark), an entry saved in the editor, a shared
+connection, a failing, a refused and a slow lookup, and that the looked-up password is in no log, data file or process argument. The
+wording on screen is not read by the script: look at the screenshots.
+
 Each script starts the app on its own temporary profile (its own `NEKOTERM_DATA_DIR`), so several can run at once; a second launch on
 one profile would be handed over to the first (see "One instance per profile" in [application-shell.md](features/application-shell.md)).
 `scripts/e2e-update.sh [dir]` drives the update notice against a local throwaway release server and a throwaway key, with a build made
@@ -192,7 +198,7 @@ group is `scripts/ci/e2e-groups.txt`:
 | group | needs | scripts |
 |---|---|---|
 | `gui` | nothing (own fake devices and servers) | `e2e-autolock.sh`, `e2e-shell-integration.sh`, `e2e-tmux.sh`, `e2e-update.sh`, `e2e-keychain-wait.sh`, `e2e-bindings.sh`, `e2e-mcp-bridge.sh`, `e2e-ai-mcp.sh`, `e2e.sh`, `e2e-serial.sh`, `e2e-flight-recorder.sh` |
-| `ssh-1` | SSH fixture | `e2e-batch.sh`, `e2e-x11.sh`, `e2e-focus.sh`, `e2e-secrets.sh` |
+| `ssh-1` | SSH fixture | `e2e-batch.sh`, `e2e-x11.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-external-passwords.sh` |
 | `ssh-2` | SSH fixture | `e2e-sftp-browser.sh`, `e2e-app.sh`, `e2e-panes.sh`, `e2e-paths.sh`, `e2e-ssh.sh` |
 | `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-quick-commands.sh`, `e2e-secrets-offers.sh`, `e2e-multi-runner.sh`) | `e2e-quick-commands.sh`, `e2e-logging.sh`, `e2e-telnet.sh`, `e2e-deep-links.sh`, `e2e-secrets-offers.sh`, `e2e-multi-runner.sh` |
 
