@@ -22,6 +22,7 @@ use crate::binding_trust;
 use crate::connect::PlanDefaults;
 use crate::connect::SavedSecrets;
 use crate::connect::flow::{self, Prepared};
+use crate::ext_connect::{self, ExtRef};
 use crate::files::board;
 use crate::files_toggle;
 use crate::notice_view::{NoticeEvent, NoticeKind, NoticeView, WelcomeAction};
@@ -9961,6 +9962,8 @@ impl Root {
             typed_user: false,
             keyed_address: None,
             degraded_secrets: false,
+            external: Default::default(),
+            ext_unattended: false,
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
@@ -12216,6 +12219,111 @@ impl Root {
 
     pub(crate) fn services_ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
+    }
+
+    /// A bookmark takes a password from an external password manager and this computer has not
+    /// allowed that entry for that destination. Ask once for everything shown; an automatic
+    /// reconnect does not ask and stops.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_external(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        expect: Option<String>,
+        auto: bool,
+        shown: Vec<ExtRef>,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
+        let managers = ext_connect::managers_of(&shown);
+        // Nothing waits for the answer: what was reserved for this connect is let go now, so
+        // Cancel leaves nothing behind.
+        match &dest {
+            Dest::Pane { id, .. } => {
+                let id = *id;
+                self.cancel_pane_drop_uploads(id, cx);
+                if auto {
+                    self.abort_auto_reconnect(id, cx);
+                } else if let Some(ps) = self.pane_any(id) {
+                    ps.view.notify_reconnect_question_open(cx);
+                }
+            }
+            Dest::Replace(old) | Dest::ReplaceInPlace(old) => self.end_reconnect(*old, cx),
+            Dest::Files(Placement::Dock) => {
+                self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id.clone()), cx);
+            }
+            _ => {}
+        }
+        if auto {
+            self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "\"{title}\" was not reconnected: its password comes from {managers}, and that has not been allowed on this computer. Connect to it again to review it."
+                ),
+                cx,
+            );
+            return;
+        }
+        let this = cx.entity();
+        let details = ext_connect::question_lines(&shown);
+        let spec = app::ConfirmSpec {
+            title: "Use a password from another password manager?".into(),
+            message: format!(
+                "\"{title}\" takes a password from {managers}. It will be given to what is listed below. Allow this only if you expect it."
+            ),
+            confirm_label: "Allow and connect".into(),
+            cancel_label: None,
+            danger: true,
+            starts_on_confirm: false,
+            unattended: true,
+            quiet_period: false,
+            alt: None,
+            details,
+            require_phrase: None,
+            then: std::rc::Rc::new(move |window, cx| {
+                let (id, dest, expect, shown) = (
+                    bookmark_id.clone(),
+                    dest.clone(),
+                    expect.clone(),
+                    shown.clone(),
+                );
+                this.update(cx, |r, cx| {
+                    r.allow_external(id, dest, expect, shown, window, cx)
+                })
+            }),
+        };
+        self.open_dialog(DialogKind::Confirm(spec), window, cx);
+    }
+
+    /// Record the answer for exactly what was shown, then connect. A bookmark that changed
+    /// meanwhile is still not allowed, so it is asked about again.
+    fn allow_external(
+        &mut self,
+        bookmark_id: String,
+        dest: Dest,
+        expect: Option<String>,
+        shown: Vec<ExtRef>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(svc) = app::services(cx) else {
+            return;
+        };
+        app::bg_in(
+            window,
+            cx,
+            move || ext_connect::approve(&svc, &shown),
+            move |root: &mut Root, done, window, cx| match done {
+                Ok(()) => root.connect_bookmark_expect(bookmark_id, dest, expect, window, cx),
+                Err(e) => root.toast(
+                    ToastLevel::Error,
+                    format!("That could not be saved, so nothing was connected: {e}"),
+                    cx,
+                ),
+            },
+        );
     }
 
     /// A connect needs the vault unlocked: queue it and make sure one Unlock dialog is open.
@@ -18925,6 +19033,21 @@ impl Root {
                 return;
             }
         }
+        // A password from another password manager goes only where the user allowed it.
+        if !r.approval().is_empty() {
+            let shown = r.approval().to_vec();
+            let title = r
+                .trust()
+                .map(|t| crate::ui::display::title_text(&t.title, "this bookmark"))
+                .unwrap_or_else(|| "this bookmark".to_string());
+            match r {
+                Prepared::Stream(plan) => plan.release_password(),
+                Prepared::RemoteDesktop(plan) => plan.release_password(),
+                _ => {}
+            }
+            self.ask_external(bookmark_id, dest, expect, auto, shown, title, window, cx);
+            return;
+        }
         let fingerprint = r.trust().map(|t| t.fingerprint.clone());
         // Files need an SSH login: any other kind of bookmark says so.
         if matches!(dest, Dest::Files(_))
@@ -18962,6 +19085,7 @@ impl Root {
                 notes,
                 left_behind,
                 degraded_secrets,
+                external,
                 ..
             } => {
                 let mut notices = notes;
@@ -19014,6 +19138,8 @@ impl Root {
                     typed_user: false,
                     keyed_address: None,
                     degraded_secrets,
+                    external: external.refs.clone(),
+                    ext_unattended: auto,
                     force_new_connection,
                     reuse_lease: None,
                     retargets: Default::default(),
@@ -19024,7 +19150,10 @@ impl Root {
                     && self.settings.ssh_connection_sharing
                     && !app::is_temporary(cx)
                 {
-                    let auth_mat = saved.auth_material_for_bookmark(Some(&bookmark.id));
+                    let auth_mat = start.external.tag_material(
+                        saved.auth_material_for_bookmark(Some(&bookmark.id)),
+                        Some(&bookmark.id),
+                    );
                     let candidate = target_pane
                         .into_iter()
                         .chain(
@@ -19122,7 +19251,8 @@ impl Root {
                     }
                 }
             }
-            Prepared::Stream(plan) => {
+            Prepared::Stream(mut plan) => {
+                plan.external.unattended = auto;
                 let existing = match dest {
                     Dest::Pane { id, .. } => self
                         .ws
@@ -19183,7 +19313,8 @@ impl Root {
                     }
                 }
             }
-            Prepared::RemoteDesktop(plan) => {
+            Prepared::RemoteDesktop(mut plan) => {
+                plan.external.unattended = auto;
                 let existing = match dest {
                     Dest::Pane { id, .. } => self
                         .ws
@@ -19284,6 +19415,15 @@ impl Root {
                 if auto {
                     if let Dest::Pane { id, .. } = dest {
                         self.abort_auto_reconnect(id, cx);
+                        let title =
+                            crate::ui::display::title_text(&bookmark_title, "this bookmark");
+                        self.toast(
+                            ToastLevel::Warning,
+                            format!(
+                                "\"{title}\" was not reconnected: the password vault is locked."
+                            ),
+                            cx,
+                        );
                     }
                 } else {
                     self.queue_unlock(bookmark_id, dest, expect, bookmark_title, window, cx)

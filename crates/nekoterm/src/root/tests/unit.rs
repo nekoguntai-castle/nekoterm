@@ -1487,6 +1487,7 @@ fn test_telnet_plan(host: &str, bookmark_id: Option<&str>) -> StreamPlan {
         terminal: Default::default(),
         notices: Vec::new(),
         private: false,
+        external: Default::default(),
     }
 }
 
@@ -1724,6 +1725,7 @@ async fn auto_reconnect_never_opens_unlock_or_bookmark_changed_dialogs(
                     notes: Vec::new(),
                     left_behind: Default::default(),
                     degraded_secrets: false,
+                    external: Default::default(),
                 },
                 w,
                 cx,
@@ -3230,6 +3232,7 @@ fn g5_connect_pane_with_mode_marks_remote_desktop_for_reconnect(cx: &mut gpui::T
             terminal: Default::default(),
             notices: Vec::new(),
             private: false,
+            external: Default::default(),
         };
         let settings = r.term_settings(&Default::default(), cx);
         let tid = r.theme_id_of(&Default::default(), None, true).to_string();
@@ -3450,4 +3453,65 @@ mod active_menu_stale_tests {
             || true,
         ));
     }
+}
+
+#[cfg(not(windows))]
+#[gpui::test]
+fn an_unapproved_reference_asks_on_connect_and_never_on_an_automatic_reconnect(
+    cx: &mut gpui::TestAppContext,
+) {
+    use crate::ext_connect::tests::{Fake, enable_pass};
+    let store = nekoterm_store::Store::open_in_memory().expect("store");
+    enable_pass(&store);
+    let mut b = nekoterm_store::Bookmark::ssh("box", "one.example", "tester");
+    b.external_refs
+        .insert("password".into(), "pass://box".into());
+    let b = store.create_bookmark(b).expect("bookmark");
+    let for_root = store.clone();
+    let (root, cx): (_, &mut gpui::VisualTestContext) =
+        cx.add_window_view(|w, cx| Root::new_in_memory_for_test(for_root, w, cx));
+    cx.run_until_parked();
+    let shown = crate::ext_connect::ExtRef {
+        owner: b.id.clone(),
+        slot: "password".into(),
+        reference: "pass://box".into(),
+        dest: "d".into(),
+        use_: crate::ext_connect::Use::Password(0),
+        receiver: "one.example".into(),
+    };
+    let fake = Fake::giving("x");
+    for auto in [true, false] {
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.ask_external(
+                    b.id.clone(),
+                    Dest::NewTab,
+                    None,
+                    auto,
+                    vec![shown.clone()],
+                    "box".into(),
+                    w,
+                    cx,
+                );
+            });
+        });
+        root.read_with(cx, |r, _| {
+            assert_eq!(r.modals.is_empty(), auto, "auto: {auto}");
+            assert!(
+                r.toast_log
+                    .iter()
+                    .any(|t| t.contains("was not reconnected")),
+                "{:?}",
+                r.toast_log
+            );
+        });
+    }
+    assert_eq!(fake.count(), 0);
+    assert!(
+        store
+            .ext_secret_approval(&b.id, "password")
+            .expect("read")
+            .is_none(),
+        "asking records nothing"
+    );
 }

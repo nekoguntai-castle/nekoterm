@@ -375,10 +375,20 @@ impl Resolved {
         let mut items = Vec::new();
         for e in &self.entries {
             let v = match &e.bookmark {
-                Some(b) => serde_json::json!({
-                    "id": e.id,
-                    "session": serde_json::to_value(&b.session).unwrap_or(serde_json::Value::Null),
-                }),
+                Some(b) => {
+                    let mut v = serde_json::json!({
+                        "id": e.id,
+                        "session": serde_json::to_value(&b.session)
+                            .unwrap_or(serde_json::Value::Null),
+                    });
+                    // Only when there are any: confirmations made without them stay valid.
+                    if !b.external_refs.is_empty()
+                        && let Some(m) = v.as_object_mut()
+                    {
+                        m.insert("external".into(), serde_json::json!(b.external_refs));
+                    }
+                    v
+                }
                 None => serde_json::json!({ "id": e.id, "missing": true }),
             };
             items.push(v);
@@ -415,7 +425,16 @@ impl Resolved {
                 format!("Jump bookmark {}: ", quote(t, 40))
             };
             match &e.bookmark {
-                Some(b) => entry_lines(b, &prefix, i > 0, cfg, &mut out),
+                Some(b) => {
+                    entry_lines(b, &prefix, i > 0, cfg, &mut out);
+                    for (slot, reference) in &b.external_refs {
+                        out.push(DetailLine::new(
+                            format!("{prefix}External password for {}", quote(slot, 60)),
+                            quote(reference, LINE_CAP),
+                            false,
+                        ));
+                    }
+                }
                 None => out.push(DetailLine::new(
                     format!("{prefix}Bookmark"),
                     format!("{} does not exist", quote(&e.id, 60)),

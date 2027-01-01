@@ -32,6 +32,8 @@ pub struct Services {
     sftp_resume_key: Option<[u8; 16]>,
     /// Shared pool of live SSH connections for multiplexing split panes and SFTP views.
     ssh_pool: Arc<nekoterm_core::ssh::SshConnectionPool>,
+    /// How connections reach external password managers.
+    ext_lookup: Arc<dyn crate::ext_connect::ExtLookup>,
 }
 
 impl Global for Services {}
@@ -64,7 +66,19 @@ impl Services {
             trust_key: Arc::new(crate::binding_trust::TrustKey::ephemeral()),
             sftp_resume_key: None,
             ssh_pool: Arc::new(nekoterm_core::ssh::SshConnectionPool::new()),
+            ext_lookup: Arc::new(crate::ext_connect::BridgeLookup),
         }
+    }
+
+    pub fn ext_lookup(&self) -> &dyn crate::ext_connect::ExtLookup {
+        self.ext_lookup.as_ref()
+    }
+
+    /// Put a fake password manager in place of the real ones.
+    #[cfg(test)]
+    pub fn with_ext_lookup(mut self, f: Arc<dyn crate::ext_connect::ExtLookup>) -> Services {
+        self.ext_lookup = f;
+        self
     }
 
     /// Use `key` for the shortcut fingerprints (the machine-local key of the data directory).
