@@ -18,11 +18,23 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 export LC_ALL=C.UTF-8
 export PYTHONUSERBASE="${PYTHONUSERBASE:-$HOME/.local}"
 export HOME="$OUT/home"; mkdir -p "$HOME"
-printf 'PS1="\\$ "\nunset HISTFILE\n. "%s"\n' "$ROOT/assets/shell-integration/nekoterm.bash" > "$HOME/.bashrc"
+# Every prompt adds a line to $OUT/prompts, so the script waits for the shell instead of guessing.
+printf 'PS1="\\$ "\nunset HISTFILE\ntty > "%s/tty"\nPROMPT_COMMAND='"'"'echo >> "%s/prompts"'"'"'\n. "%s"\n' \
+  "$OUT" "$OUT" "$ROOT/assets/shell-integration/nekoterm.bash" > "$HOME/.bashrc"
 E2E_WIN_RE=1000x640
 . "$ROOT/scripts/lib-e2e.sh"
 export OUT
 run() { $XI seq type "$1" key Return sleep "${2:-0.5}"; }
+prompts() { wc -l 2>/dev/null < "$OUT/prompts" || echo 0; }
+# wait_for WHAT CONDITION: up to 15 s; then time for the app to take in what the shell printed.
+wait_for() {
+  for _ in $(seq 150); do eval "$2" && { sleep 0.8; return 0; }; sleep 0.1; done
+  echo "FAIL: waited in vain for $1"; FAIL=1; return 1
+}
+# run_done COMMAND: run it and wait for the next prompt.
+run_done() { local n; n=$(prompts); run "$1" 0; wait_for "the prompt after: $1" "[ \$(prompts) -gt $n ]"; }
+# A program reads hidden input: no echo, but whole lines (the shell's own line editor has neither).
+reads_hidden() { local t; t=$(stty -a -F "$(cat "$OUT/tty")" 2>/dev/null); [[ $t == *" -echo "* && $t == *" icanon"* ]]; }
 palette() { $XI seq key ctrl+shift+p sleep 0.6 type "$1" sleep 0.5 key Return sleep "${2:-1}"; }
 click() { $XI click $((WX + $1)) $((WY + $2)); sleep "${3:-0.4}"; }
 # timeline NAME: with the drawer open, Copy Markdown, then paste it into $OUT/NAME through the terminal.
@@ -35,11 +47,13 @@ timeline() {
 has() { grep -qF -- "$2" "$OUT/$1"; }
 
 start_app
-run "echo hello-recorder"
-run "ls /nope-recorder"
-run "read -s X" 0.5
-run "s3cret-typed-word" 0.6
-run "echo token=abcdef1234567890"
+wait_for "the first prompt" '[ "$(prompts)" -gt 0 ]'
+run_done "echo hello-recorder"
+run_done "ls /nope-recorder"
+run "read -s X" 0
+wait_for "the hidden prompt" reads_hidden
+run_done "s3cret-typed-word"
+run_done "echo token=abcdef1234567890"
 palette "toggle flight recorder" 1.2
 shot f01-timeline
 timeline first.md
@@ -54,7 +68,7 @@ check "the token is redacted" 'has first.md "[REDACTED]" && ! has first.md abcde
 click 937 621 0.6
 shot f02-cleared
 click 600 200 0.3
-run "echo after-clear" 0.8
+run_done "echo after-clear"
 timeline second.md
 check "a command after Clear timeline is recorded" 'has second.md "echo after-clear"'
 check "Clear timeline removed the earlier commands" '! has second.md hello-recorder'

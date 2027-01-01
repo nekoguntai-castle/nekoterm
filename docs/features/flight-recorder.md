@@ -25,6 +25,8 @@ events do not need it.
   read an export before you share it.
 - In a Private tab, exports leave out the host's known names and address, and commands cannot be saved
   as a Quick Command.
+- Whether input is hidden is checked when NekoTerm reads the shell's output. If it falls behind on a
+  busy computer, a command that ran just before a hidden prompt can be stored as hidden too.
 
 ## Undo
 
