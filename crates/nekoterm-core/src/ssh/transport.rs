@@ -138,7 +138,7 @@ pub(crate) async fn open(
                     username.as_deref(),
                     password.is_none(),
                 ))
-                .await;
+                .await?;
             let creds = username.as_deref().map(|u| {
                 (
                     u,
@@ -172,7 +172,7 @@ pub(crate) async fn open(
                     username.as_deref(),
                     password.is_none(),
                 ))
-                .await;
+                .await?;
             let creds = username.as_deref().map(|u| {
                 (
                     u,
@@ -206,8 +206,10 @@ async fn ask_proxy_password(
     port: u16,
     username: Option<&str>,
     missing: bool,
-) -> Option<Secret> {
-    let user = username.filter(|_| missing)?;
+) -> Result<Option<Secret>, SshError> {
+    let Some(user) = username.filter(|_| missing) else {
+        return Ok(None);
+    };
     prompter
         .proxy_password(ProxyPasswordRequest {
             proxy_host: host.into(),
@@ -215,6 +217,7 @@ async fn ask_proxy_password(
             username: user.into(),
         })
         .await
+        .map_err(SshError::Proxy)
 }
 
 fn perr(msg: impl Into<String>) -> SshError {
@@ -569,7 +572,11 @@ impl AsyncWrite for CommandStream {
 
 #[cfg(test)]
 mod tests {
+    use super::super::prompter::{
+        ChangedHostKey, KbdIntRequest, PassphraseRequest, PasswordRequest, UnknownHost,
+    };
     use super::*;
+    use futures_util::future::BoxFuture;
 
     #[test]
     fn the_proxy_command_child_does_not_inherit_the_ai_api_key() {
@@ -580,6 +587,76 @@ mod tests {
                 .any(|(k, v)| k == crate::spec::AI_API_KEY_ENV && v.is_none()),
             "expected NEKOTERM_AI_API_KEY to be explicitly removed from the ProxyCommand env"
         );
+    }
+
+    /// Knows that there is a proxy password and cannot read it.
+    struct NoProxyPassword;
+
+    impl Prompter for NoProxyPassword {
+        fn password(&self, _: PasswordRequest) -> BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn key_passphrase(&self, _: PassphraseRequest) -> BoxFuture<'_, Option<Secret>> {
+            Box::pin(async { None })
+        }
+        fn proxy_password(
+            &self,
+            _: ProxyPasswordRequest,
+        ) -> BoxFuture<'_, Result<Option<Secret>, String>> {
+            Box::pin(async { Err("the lookup failed".into()) })
+        }
+        fn keyboard_interactive(&self, _: KbdIntRequest) -> BoxFuture<'_, Option<Vec<Secret>>> {
+            Box::pin(async { None })
+        }
+        fn confirm_unknown_host(&self, _: UnknownHost) -> BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+        fn confirm_changed_host_key(&self, _: ChangedHostKey) -> BoxFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proxy_password_that_cannot_be_read_ends_the_connection_and_sends_nothing() {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = proxy.local_addr().expect("addr").port();
+        for socks in [true, false] {
+            let (host, username) = ("127.0.0.1".to_string(), Some("pu".to_string()));
+            let via = if socks {
+                Proxy::Socks5 {
+                    host,
+                    port,
+                    username,
+                    password: None,
+                }
+            } else {
+                Proxy::HttpConnect {
+                    host,
+                    port,
+                    username,
+                    password: None,
+                }
+            };
+            let got = tokio::spawn(async move {
+                let prompter: Arc<dyn Prompter> = Arc::new(NoProxyPassword);
+                let deadline =
+                    crate::ssh::handler::Deadline::new(std::time::Duration::from_secs(20));
+                open(Some(&via), &prompter, &deadline, "target", 22, "u")
+                    .await
+                    .map(|_| ())
+            });
+            let (mut server, _) = proxy.accept().await.expect("accept");
+            let mut sent = [0u8; 64];
+            let n = server.read(&mut sent).await.expect("read");
+            assert_eq!(n, 0, "the proxy was sent something: {:?}", &sent[..n]);
+            drop(server);
+            match got.await.expect("task") {
+                Err(SshError::Proxy(why)) => assert_eq!(why, "the lookup failed"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

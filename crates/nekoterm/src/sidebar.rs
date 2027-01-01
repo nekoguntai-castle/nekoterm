@@ -2309,15 +2309,8 @@ impl Sidebar {
         self.store_op(
             cx,
             move |svc| {
-                let mut b = svc.store().get_bookmark(&id)?;
-                b.id = nekoterm_store::util::new_id();
-                b.title = duplicate_title(&b.title);
-                b.use_count = 0;
-                b.last_used_at = None;
-                let now = nekoterm_store::util::now_ms();
-                b.created_at = now;
-                b.updated_at = now;
-                svc.store().create_bookmark(b)
+                let title = duplicate_title(&svc.store().get_bookmark(&id)?.title);
+                svc.store().duplicate_bookmark(&id, &title)
             },
             |s, b, cx| {
                 s.auto_pick = None;

@@ -259,6 +259,16 @@ async fn run(
     host: PlannedHost,
     answer: Option<Answer>,
 ) -> HostExecOutcome {
+    run_within(f, defaults, host, answer, Duration::from_secs(20)).await
+}
+
+async fn run_within(
+    f: &Fixture,
+    defaults: Defaults,
+    host: PlannedHost,
+    answer: Option<Answer>,
+    timeout: Duration,
+) -> HostExecOutcome {
     let (asks, mut rx) = mpsc::unbounded_channel::<GateAsk>();
     match answer {
         Some(answer) => {
@@ -292,12 +302,12 @@ async fn run(
         vec![t],
         "uptime".into(),
         MultiExecOptions {
-            timeout: Duration::from_secs(20),
+            timeout,
             ..MultiExecOptions::default()
         },
         MultiExecCancel::new(1),
         None,
-        move |t, cancel| connect(ctx.clone(), t.host_id, cancel),
+        move |t, cancel, clock| connect(ctx.clone(), t.host_id, cancel, clock),
     )
     .await
     .expect("run")
@@ -914,8 +924,8 @@ fn a_run_uses_the_looked_up_password_once_and_a_reused_connection_looks_nothing_
             touches: mpsc::unbounded_channel().0,
         });
         let cancel = AtomicBool::new(false);
-        let first = open(&ctx, &b.id, &cancel).await.expect("signs in");
-        let second = open(&ctx, &b.id, &cancel).await.expect("reuses");
+        let first = open(&ctx, &b.id, &cancel, |_| {}).await.expect("signs in");
+        let second = open(&ctx, &b.id, &cancel, |_| {}).await.expect("reuses");
         assert_eq!(first.conn().id(), second.conn().id());
         assert_eq!(seen.connections.load(Ordering::SeqCst), 1);
         assert_eq!(seen.auths.load(Ordering::SeqCst), 1);
@@ -954,5 +964,43 @@ fn a_failed_or_refused_lookup_gives_the_reason_and_never_the_saved_password() {
             assert_eq!(seen.auths.load(Ordering::SeqCst), 0, "{out:?}");
             assert_eq!(fake.count(), 1);
         }
+    });
+}
+
+#[test]
+fn waiting_for_a_turn_at_the_manager_does_not_use_up_the_hosts_time() {
+    on_runtime(async {
+        let mut f = Fixture::new();
+        let fake = crate::ext_connect::tests::Fake::giving("from-the-manager");
+        f.services = f.services.clone().with_ext_lookup(fake.clone());
+        let (port, _seen) = serve(Behaviour {
+            password: Some("from-the-manager"),
+            ..Behaviour::default()
+        })
+        .await;
+        f.know(port);
+        let b = referenced(&f, port);
+        allow(&f, &b.id);
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let host = f.confirm(&b.id, &d);
+        // Other hosts have every turn for longer than this host's time limit.
+        let turns: Vec<_> = (0..4)
+            .filter_map(|_| {
+                f.services.ext_turns().take(
+                    nekoterm_core::ext_secrets::Manager::Pass,
+                    &nekoterm_core::ext_secrets::Cancel::new(),
+                    || {},
+                )
+            })
+            .collect();
+        assert_eq!(turns.len(), 4);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(turns);
+        });
+        let out = run_within(&f, d, host, Some(yes()), Duration::from_secs(3)).await;
+        assert!(out.command_sent, "{out:?}");
+        assert!(!out.timed_out, "{out:?}");
+        assert_eq!(fake.count(), 1);
     });
 }

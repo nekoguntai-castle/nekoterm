@@ -94,5 +94,8 @@ fn classify(said: &str, detail: &str) -> LookupError {
 pub(super) fn probe(rt: &Runtime, cancel: &Cancel) -> Result<String, LookupError> {
     let mut tool = Tool::new(rt, Manager::Bitwarden, PROGRAM, cancel);
     tool.keep_own_secrets = false;
-    tool.version()
+    let found = tool.version()?;
+    Ok(format!(
+        "{found}. The session key was not tried, and no entry was read."
+    ))
 }

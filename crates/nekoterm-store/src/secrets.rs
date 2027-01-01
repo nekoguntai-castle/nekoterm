@@ -2061,7 +2061,13 @@ mod tests {
             .vault()
             .with_params(crate::crypto::KdfParams::weak_for_tests());
         vault.init("pw").expect("init");
-        for t in ExternalToken::ALL {
+        let server = crate::ext_secrets::VaultServer::new("https://v.example", "").expect("server");
+        s.save_vault_token(&vault, &server, &SecretString::new("tok"))
+            .expect("save");
+        for t in [
+            ExternalToken::BitwardenSession,
+            ExternalToken::KeePassXcPassword,
+        ] {
             s.save_ext_secret_token(&vault, t, &SecretString::new(t.name()))
                 .expect("save");
         }

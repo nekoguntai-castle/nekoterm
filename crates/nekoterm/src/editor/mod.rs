@@ -343,7 +343,8 @@ struct SecretStatus {
     problem: Option<String>,
     /// The vault must be made or unlocked first (the button that says which).
     unlock: Option<VaultNeed>,
-    /// Saved jump host passwords and passphrases, by slot.
+    /// Saved jump host passwords and passphrases, by slot. Empty until they were asked for
+    /// (`BookmarkEditor::hops_wanted`).
     hops: HashMap<String, Saved>,
 }
 
@@ -851,7 +852,8 @@ fn close_question(ask: CloseAsk, then: crate::app::ConfirmThen) -> Option<Confir
     }
 }
 
-fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus {
+/// `hops`: also those of the typed-in jump hosts (two reads for each).
+fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark, hops: bool) -> SecretStatus {
     let st = svc.store();
     let mut status = SecretStatus {
         hops: HashMap::new(),
@@ -884,7 +886,9 @@ fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus
                 status.password = probe(SecretKey::password(&b.id))?;
                 status.passphrase = probe(SecretKey::passphrase(&b.id))?;
                 status.proxy = probe(SecretKey::proxy_password(&b.id))?;
-                if let Session::Ssh(s) = &b.session {
+                if let Session::Ssh(s) = &b.session
+                    && hops
+                {
                     for j in &s.jump_chain {
                         let nekoterm_store::model::JumpHost::Inline(h) = j else {
                             continue;
@@ -1010,6 +1014,9 @@ pub struct BookmarkEditor {
     status: SecretStatus,
     /// Invalidates stale secret-status probes across vault unlock / load transitions.
     status_checks: crate::bg_image::Latest,
+    /// The Jump hosts section has been open: the saved secrets of its hosts are read too. Each is
+    /// a decryption that most visits to the editor have no use for.
+    hops_wanted: bool,
     remove_password: bool,
     remove_passphrase: bool,
     remove_proxy_password: bool,
@@ -1209,6 +1216,7 @@ impl BookmarkEditor {
                 unlock: None,
             },
             status_checks: crate::bg_image::Latest::default(),
+            hops_wanted: false,
             remove_password: false,
             remove_passphrase: false,
             remove_proxy_password: false,
@@ -1274,7 +1282,7 @@ impl BookmarkEditor {
                     .map(|s| (s.id, format!("{} ({}@{})", s.title, s.username, s.host)))
                     .collect();
                 let status = match &b {
-                    Some(b) => probe_secret_status(&svc, b),
+                    Some(b) => probe_secret_status(&svc, b, false),
                     None => SecretStatus {
                         hops: HashMap::new(),
                         password: Saved::Unknown,
@@ -1475,6 +1483,18 @@ impl BookmarkEditor {
             || id.ends_with("dest_port")
     }
 
+    /// Read the jump hosts' statuses the first time their section is on screen, however it was
+    /// opened.
+    fn probe_shown_hops(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = matches!(self.m.kind, Kind::Ssh)
+            && self.folds.contains(&Fold::Advanced)
+            && self.folds.contains(&Fold::Jumps);
+        if shown && !self.hops_wanted && self.base.is_some() {
+            self.hops_wanted = true;
+            self.refresh_secret_status(window, cx);
+        }
+    }
+
     /// Re-probe saved-secret statuses for the loaded bookmark after the vault unlocks.
     fn refresh_secret_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bookmark) = self.base.clone() else {
@@ -1483,11 +1503,12 @@ impl BookmarkEditor {
         let Some(svc) = app::services(cx) else {
             return;
         };
+        let hops = self.hops_wanted;
         let tok = self.status_checks.next();
         bg_in(
             window,
             cx,
-            move || probe_secret_status(&svc, &bookmark),
+            move || probe_secret_status(&svc, &bookmark, hops),
             move |this, status, _window, cx| {
                 if !this.status_checks.is_current(tok) {
                     return;
@@ -4435,6 +4456,7 @@ impl Render for BookmarkEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
         self.push_palette(p, cx);
+        self.probe_shown_hops(window, cx);
         let title = match (&self.target, &self.m.kind) {
             (_, Kind::Other(_)) => "Bookmark (read only)".to_string(),
             (EditTarget::New { .. }, _) => "New bookmark".to_string(),
@@ -4736,7 +4758,7 @@ mod tests {
         store.save_secret(&vault, &key, &"pw".into(), None).unwrap();
         nekoterm_store::SecretStore::delete(&vault, &key).unwrap();
         let svc = crate::app::Services::new(store);
-        let status = probe_secret_status(&svc, &b);
+        let status = probe_secret_status(&svc, &b, true);
         assert_eq!(status.store, Some(BackendKind::Vault));
         assert_eq!(
             status.password,
@@ -4762,7 +4784,7 @@ mod tests {
                 "deploy",
             ))
             .unwrap();
-        assert_eq!(probe_secret_status(&svc, &b).password, Saved::No);
+        assert_eq!(probe_secret_status(&svc, &b, true).password, Saved::No);
         // When the other storage was read and holds one, the line says so as a fact.
         let found = saved_when_absent(SecretLocation::OtherStore(BackendKind::Keychain));
         let text = saved_status_text(found, Some(BackendKind::Vault), names);

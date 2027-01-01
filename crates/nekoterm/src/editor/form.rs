@@ -602,6 +602,8 @@ impl FormModel {
             }
         }
         m.st.load_log(b.log.as_ref());
+        // An entry in a slot this bookmark does not have gets no row; `apply_to` keeps it stored.
+        m.prune_refs();
         m
     }
 
@@ -634,6 +636,12 @@ impl FormModel {
             return;
         }
         let kind_before = b.kind_str().to_string();
+        // Read before the session is replaced: the slots `b` had a row for.
+        let had_rows = if b.external_refs.is_empty() {
+            Vec::new()
+        } else {
+            FormModel::from_bookmark(b).ref_slots()
+        };
         b.title = self.title.trim().to_string();
         b.group_id = self.group_id.clone();
         let c = self.color.trim();
@@ -774,12 +782,13 @@ impl FormModel {
             }
             Kind::Other(_) => {}
         }
-        // References: the form's, for the slots it has. A slot this build does not know stays
-        // (a newer one wrote it) unless the type changed.
+        // References: the form's, for the slots it has. An entry in a slot that had no row stays
+        // as stored (another build wrote it) unless the type changed.
         let same_kind = b.kind_str() == kind_before;
+        let rows = self.ref_slots();
         b.external_refs
-            .retain(|slot, _| same_kind && !is_ref_slot(slot));
-        for slot in self.ref_slots() {
+            .retain(|slot, _| same_kind && !had_rows.contains(slot) && !rows.contains(slot));
+        for slot in rows {
             if let Some(r) = self.refs.get(&slot) {
                 b.external_refs.insert(slot, r.text());
             }

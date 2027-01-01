@@ -8,7 +8,7 @@ use crate::ext_secrets_bridge::{self as bridge, SETTING_KEY};
 use crate::ext_secrets_dest::approval_targets;
 use gpui::{TestAppContext, VisualTestContext};
 use nekoterm_store::model::{InlineHost, JumpHost, Proxy};
-use nekoterm_store::{ExternalProvider, ExternalSecretsSettings, ExternalToken};
+use nekoterm_store::{ExternalProvider, ExternalSecretsSettings};
 use std::io::{Read, Write};
 
 const VALUE: &str = "sekrit-from-the-vault-9f2";
@@ -59,9 +59,9 @@ fn services(url: &str) -> Services {
     let svc = Services::new(store);
     let ss = svc.secret_store().expect("secrets");
     svc.store()
-        .save_ext_secret_token(
+        .save_vault_token(
             &*ss,
-            ExternalToken::VaultToken,
+            &nekoterm_store::VaultServer::new(url, "").expect("server"),
             &SecretString::new("test-token"),
         )
         .expect("token");
@@ -220,6 +220,48 @@ fn a_removed_jump_host_or_another_type_drops_its_references() {
     assert!(!out.external_refs.contains_key("proxy.password"));
     m.proxy = form::ProxyChoice::Socks5;
     assert!(m.refs.contains_key("proxy.password"));
+}
+
+/// An entry in a slot the bookmark's type does not have (an older build changed the type or
+/// removed the jump host) is not shown, does not make the form look edited, and stays as stored.
+#[gpui::test]
+fn a_title_change_keeps_entries_the_form_has_no_row_for(cx: &mut TestAppContext) {
+    let svc = services("http://127.0.0.1:1");
+    let store = svc.store();
+    let mut made = Vec::new();
+    for (mut b, extra) in [
+        (Bookmark::vnc("v", "host"), "passphrase"),
+        (Bookmark::ssh("s", "host", "u"), "proxy.password"),
+        (Bookmark::ssh("h", "host", "u"), "hop.gone.password"),
+    ] {
+        b.external_refs.insert("password".into(), "pass://a".into());
+        b.external_refs.insert(extra.into(), "pass://old".into());
+        made.push((
+            store.bulk_create(vec![b]).expect("bookmark").remove(0),
+            extra,
+        ));
+    }
+    for (b, extra) in made {
+        let mut m = FormModel::from_bookmark(&b);
+        if extra != "proxy.password" {
+            assert!(!m.refs.contains_key(extra), "{extra}");
+        }
+        let before = m.clone();
+        m.prune_refs();
+        assert!(!m.differs_from(&before), "{extra}");
+        let (host, cx) = open(cx, &svc, EditTarget::Existing(b.id.clone()));
+        let ed = editor(&host, cx);
+        edit(&ed, cx, |e, _, cx| {
+            if let Some(f) = e.fields.get("title") {
+                f.update(cx, |f, cx| f.set_text("renamed", cx));
+            }
+            e.on_changed(cx);
+        });
+        save(&ed, cx);
+        let now = store.get_bookmark(&b.id).expect("read");
+        assert_eq!(now.title, "renamed", "{extra}");
+        assert_eq!(now.external_refs, b.external_refs, "{extra}");
+    }
 }
 
 #[test]
@@ -487,6 +529,14 @@ fn a_saved_jump_host_password_can_be_removed(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, &svc, EditTarget::Existing(b.id.clone()));
     let ed = editor(&host, cx);
     ed.read_with(cx, |e, _| {
+        assert_eq!(e.status.password, Saved::No, "the others are read");
+        assert!(e.status.hops.is_empty(), "not read while nobody sees them");
+    });
+    edit(&ed, cx, |e, _, cx| {
+        show_all(e);
+        cx.notify();
+    });
+    ed.read_with(cx, |e, _| {
         assert_eq!(e.status.hops.get("hop.h1.password"), Some(&Saved::Yes));
     });
     edit(&ed, cx, |e, window, cx| {
@@ -593,4 +643,48 @@ fn a_saved_jump_hosts_entry_needs_its_own_approval() {
         &|t| { bridge::approve(&svc, &jump.id, &t.slot, &t.reference, &t.dest).is_ok() }
     ));
     assert!(ref_ui::external_for_test(&svc, &b, &all, &plan, &cancel).is_ok());
+}
+
+/// Telnet, RDP and VNC have no "Test connection"; "Test lookup" asks for the entry on screen.
+#[cfg(not(windows))]
+#[gpui::test]
+fn telnet_and_remote_desktop_bookmarks_can_test_their_lookup(cx: &mut TestAppContext) {
+    use nekoterm_store::model::{RdpSession, TelnetSession, VncSession};
+    let login = serde_json::from_value(serde_json::json!({"username": "u"})).expect("login");
+    let sessions = [
+        Session::Telnet(TelnetSession {
+            host: "one.example".into(),
+            login: Some(login),
+            ..Default::default()
+        }),
+        Session::Rdp(RdpSession {
+            host: "one.example".into(),
+            ..Default::default()
+        }),
+        Session::Vnc(VncSession {
+            host: "one.example".into(),
+            ..Default::default()
+        }),
+    ];
+    for session in sessions {
+        let fake = crate::ext_connect::tests::Fake::giving("value");
+        let svc = services("http://127.0.0.1:1").with_ext_lookup(fake.clone());
+        let mut b = Bookmark::new("box", session);
+        b.external_refs.insert("password".into(), "pass://a".into());
+        let b = svc.store().create_bookmark(b).expect("bookmark");
+        let (host, cx) = open(cx, &svc, EditTarget::Existing(b.id.clone()));
+        let ed = editor(&host, cx);
+        edit(&ed, cx, |e, window, cx| {
+            assert_eq!(e.shown_ref_slots(), ["password"]);
+            e.run_test(window, cx);
+            assert!(matches!(e.test, super::TestState::Idle));
+            e.test_lookup("password", window, cx);
+        });
+        ed.read_with(cx, |e, _| {
+            let l = e.lookups.get("password").expect("a result");
+            assert_eq!(l.state, LookupState::Found);
+        });
+        assert_eq!(*fake.asked.lock().expect("asked"), ["pass://a"]);
+        assert!(!approved(&svc, &b, "password"), "a test approves nothing");
+    }
 }

@@ -435,11 +435,11 @@ impl Prompter for ProxyPw {
     fn key_passphrase(&self, r: PassphraseRequest) -> Fut<'_, Option<Secret>> {
         self.inner.key_passphrase(r)
     }
-    fn proxy_password(&self, r: ProxyPasswordRequest) -> Fut<'_, Option<Secret>> {
+    fn proxy_password(&self, r: ProxyPasswordRequest) -> Fut<'_, Result<Option<Secret>, String>> {
         assert_eq!(r.username, "pu");
         self.asked.fetch_add(1, SeqCst);
         let a = self.answer;
-        Box::pin(async move { Some(Secret::new(a)) })
+        Box::pin(async move { Ok(Some(Secret::new(a))) })
     }
     fn keyboard_interactive(&self, r: KbdIntRequest) -> Fut<'_, Option<Vec<Secret>>> {
         self.inner.keyboard_interactive(r)

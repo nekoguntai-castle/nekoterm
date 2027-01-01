@@ -184,7 +184,7 @@ pub(super) fn external_for_test(
                 ));
             }
         }
-        match bridge::lookup(svc, reference, cancel) {
+        match bridge::lookup_in_turn(svc, reference, cancel) {
             Ok(v) => Ok(Some(Secret::new(v.as_str()))),
             Err(e) => {
                 let locked = e == BridgeError::VaultLocked;
@@ -392,7 +392,7 @@ impl BookmarkEditor {
             window,
             cx,
             // The value is dropped (and wiped) here: it never reaches the window.
-            move || match bridge::lookup(&svc, &reference, &cancel) {
+            move || match bridge::lookup_in_turn(&svc, &reference, &cancel) {
                 Ok(_) => LookupState::Found,
                 Err(BridgeError::VaultLocked) => LookupState::Locked,
                 Err(e) => LookupState::Failed(e.to_string()),

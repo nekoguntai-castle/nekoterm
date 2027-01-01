@@ -37,12 +37,12 @@ struct Clock {
 }
 
 /// Restarts the clock when the question it stands for closes (answered, cancelled or dropped).
-struct Asking<'a> {
-    deadline: &'a Deadline,
+pub(crate) struct Asking {
+    deadline: Deadline,
     since: Instant,
 }
 
-impl Drop for Asking<'_> {
+impl Drop for Asking {
     fn drop(&mut self) {
         let open = self.since.elapsed();
         self.deadline.0.send_modify(|c| {
@@ -65,12 +65,20 @@ impl Deadline {
     }
     /// Run `fut`, a question to the user: the clock stands still until it returns.
     pub async fn asking<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
-        self.0.send_modify(|c| c.asking += 1);
-        let _restart = Asking {
-            deadline: self,
-            since: Instant::now(),
-        };
+        let _restart = self.hold();
         fut.await
+    }
+    /// Stop the clock until the returned value is dropped.
+    pub fn hold(&self) -> Asking {
+        self.0.send_modify(|c| c.asking += 1);
+        Asking {
+            deadline: self.clone(),
+            since: Instant::now(),
+        }
+    }
+    /// What is left of the time.
+    pub fn remaining(&self) -> Duration {
+        self.clock().at.saturating_duration_since(Instant::now())
     }
     /// Run `fut`, failing with a timeout error when the deadline passes (never while a question
     /// is open).

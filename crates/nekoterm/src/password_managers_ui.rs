@@ -28,6 +28,7 @@ use nekoterm_store::ext_secrets::{
 };
 use nekoterm_store::{
     AppSettings, ExternalProvider, ExternalSecretsSettings, ExternalToken, SecretString,
+    VaultServer,
 };
 use zeroize::Zeroizing;
 
@@ -88,11 +89,19 @@ fn with_secrets<T>(
     }
 }
 
-fn presence(svc: &Services, token: ExternalToken) -> Presence {
+/// Whether a token is saved, and for the Vault token the server it was saved for.
+fn presence(svc: &Services, token: ExternalToken) -> (Presence, Option<VaultServer>) {
+    if token == ExternalToken::VaultToken {
+        let found = with_secrets(svc, |ss| svc.store().saved_vault_server(ss));
+        return match found {
+            Ok(found) => (presence_of(Ok(found.is_some())), found.flatten()),
+            Err(e) => (presence_of(Err(e)), None),
+        };
+    }
     let found = with_secrets(svc, |ss| {
         Ok(ss.get(&svc.store().ext_secret_token_key(token)?)?.is_some())
     });
-    presence_of(found)
+    (presence_of(found), None)
 }
 
 fn presence_of(found: nekoterm_store::Result<bool>) -> Presence {
@@ -181,6 +190,12 @@ struct Written {
     saved: Vec<ExternalToken>,
     failed: Vec<(ExternalToken, String)>,
     locked: bool,
+    /// The saved Vault token is not for the address these settings name.
+    other_server: bool,
+}
+
+fn vault_server(s: &ExternalSecretsSettings) -> Option<VaultServer> {
+    VaultServer::new(&s.hashicorp_vault.url, &s.hashicorp_vault.namespace)
 }
 
 enum SaveFail {
@@ -188,7 +203,8 @@ enum SaveFail {
     Store(String),
 }
 
-/// Write the settings, then each typed token. Blocks.
+/// Write the settings, then each typed token. The Vault token goes with the address that was on
+/// screen with it (`mine`). Blocks.
 fn save_all(
     svc: &Services,
     base: &ExternalSecretsSettings,
@@ -224,17 +240,38 @@ fn save_all(
         saved: Vec::new(),
         failed: Vec::new(),
         locked: false,
+        other_server: false,
     };
+    let typed_for = vault_server(mine);
     for (token, value) in tokens {
-        match with_secrets(svc, |ss| {
-            svc.store().save_ext_secret_token(ss, token, &value)
-        }) {
+        let written = match (token, &typed_for) {
+            (ExternalToken::VaultToken, None) => {
+                let why = "Enter the address of its server first.";
+                out.failed.push((token, why.into()));
+                continue;
+            }
+            (ExternalToken::VaultToken, Some(server)) => {
+                with_secrets(svc, |ss| svc.store().save_vault_token(ss, server, &value))
+            }
+            _ => with_secrets(svc, |ss| {
+                svc.store().save_ext_secret_token(ss, token, &value)
+            }),
+        };
+        match written {
             Ok(()) => out.saved.push(token),
             Err(e) => {
                 out.locked |= locked(&e);
                 out.failed.push((token, describe_store_error(&e)));
             }
         }
+    }
+    // Only what this save may have changed is looked at: a save of something else asks the
+    // secret store nothing.
+    let (was, is) = (vault_server(base), vault_server(&out.settings));
+    let on = |s: &ExternalSecretsSettings| s.hashicorp_vault.enabled;
+    if on(&out.settings) && is.is_some() && (was != is || !on(base)) {
+        out.other_server = with_secrets(svc, |ss| svc.store().saved_vault_server(ss))
+            .is_ok_and(|saved| saved.is_some_and(|s| s != is));
     }
     Ok(out)
 }
@@ -299,6 +336,10 @@ struct TokenRow {
     token: ExternalToken,
     input: Entity<TextField>,
     presence: Presence,
+    /// The server a saved Vault token is for (`None`: it does not say, or nothing is known).
+    server: Option<VaultServer>,
+    /// A lock of the vault cleared what was typed here, and nothing was typed or saved since.
+    cleared: bool,
 }
 
 pub struct PasswordManagersDialog {
@@ -412,6 +453,8 @@ impl PasswordManagersDialog {
                 token,
                 input: field(id, p, token_name(token), true, cx),
                 presence: Presence::Checking,
+                server: None,
+                cleared: false,
             })
         })
         .collect();
@@ -472,10 +515,26 @@ impl PasswordManagersDialog {
     /// Something of one manager changed: its test result no longer speaks for the screen.
     fn changed(&mut self, of: ExternalProvider, cx: &mut Context<Self>) {
         self.probes.retain(|p| p.provider != of);
+        if let Some(t) = token_of(of).filter(|t| self.typed_token(*t, cx).is_some()) {
+            self.forget_cleared(t);
+        }
         if !self.offer_reload {
             self.error = None;
         }
         cx.notify();
+    }
+
+    fn forget_cleared(&mut self, token: ExternalToken) {
+        if let Some(row) = self.tokens.iter_mut().find(|r| r.token == token) {
+            row.cleared = false;
+        }
+    }
+
+    /// The saved Vault token cannot be used with the address on screen.
+    fn token_for_other_server(&self, row: &TokenRow, cx: &App) -> bool {
+        row.token == ExternalToken::VaultToken
+            && row.presence == Presence::Saved
+            && vault_server(&self.screen(cx)).is_some_and(|s| row.server.as_ref() != Some(&s))
     }
 
     /// A typed token, as it would be saved (the database password keeps its outer spaces).
@@ -496,7 +555,8 @@ impl PasswordManagersDialog {
     }
 
     pub fn vault_locked(&mut self, cx: &mut Context<Self>) {
-        for row in &self.tokens {
+        for row in &mut self.tokens {
+            row.cleared |= !row.input.read(cx).text().trim().is_empty();
             row.input.update(cx, |f, cx| f.clear(cx));
         }
         self.probes.clear();
@@ -522,9 +582,9 @@ impl PasswordManagersDialog {
                 if !this.presence_checks.is_current(check) {
                     return;
                 }
-                for (token, p) in found.unwrap_or_default() {
+                for (token, (p, server)) in found.unwrap_or_default() {
                     if let Some(row) = this.tokens.iter_mut().find(|r| r.token == token) {
-                        row.presence = p;
+                        (row.presence, row.server) = (p, server);
                     }
                 }
                 cx.notify();
@@ -548,6 +608,7 @@ impl PasswordManagersDialog {
                 let name = token_name(token);
                 match r {
                     Some(Ok(_)) => {
+                        this.forget_cleared(token);
                         this.probes.retain(|p| token_of(p.provider) != Some(token));
                         cx.emit(AppRequest::SecretsMoved);
                         cx.emit(AppRequest::Toast(
@@ -663,16 +724,30 @@ impl PasswordManagersDialog {
         self.form = written.settings;
         self.unreadable = false;
         self.fill_fields(cx);
-        for row in &self.tokens {
+        for row in &mut self.tokens {
             if written.saved.contains(&row.token) {
                 row.input.update(cx, |f, cx| f.clear(cx));
+                row.cleared = false;
             }
         }
+        // Typed, then cleared by a lock: the save did not have them.
+        let cleared: Vec<ExternalToken> = self
+            .tokens
+            .iter()
+            .filter(|r| {
+                r.cleared
+                    && ExternalProvider::ALL
+                        .iter()
+                        .any(|p| token_of(*p) == Some(r.token) && self.form.is_enabled(*p))
+                    && !written.failed.iter().any(|(t, _)| *t == r.token)
+            })
+            .map(|r| r.token)
+            .collect();
         if !written.saved.is_empty() {
             cx.emit(AppRequest::SecretsMoved);
         }
         self.refresh_presence(cx);
-        if written.failed.is_empty() {
+        if written.failed.is_empty() && cleared.is_empty() && !written.other_server {
             cx.emit(AppRequest::Toast(
                 ToastLevel::Info,
                 "Password manager settings saved (this computer only).".into(),
@@ -689,6 +764,15 @@ impl PasswordManagersDialog {
             if !why.ends_with('.') {
                 text.push('.');
             }
+        }
+        for t in &cleared {
+            text.push_str(&format!(
+                " The {} was not: the vault was locked, which cleared the field. Enter it again.",
+                token_name(*t)
+            ));
+        }
+        if written.other_server {
+            text.push_str(&format!(" {}", bridge::OTHER_SERVER));
         }
         self.error = Some(text);
         if written.locked {
@@ -802,7 +886,13 @@ impl PasswordManagersDialog {
                     .on(cx.listener(move |this, _e, _w, cx| this.remove_token(token, cx))),
                 ),
         );
+        if row.cleared {
+            let note = "The vault was locked, so what was typed here was cleared. Enter it again.";
+            col = col.child(message(note, p.warn));
+        }
+        let other = self.token_for_other_server(row, cx);
         let state = match row.presence {
+            Presence::Saved if other => bridge::OTHER_SERVER,
             Presence::Checking => "Checking...",
             Presence::Saved => "Saved. Leave the field empty to keep it.",
             Presence::NotSaved => "Not saved.",
@@ -1080,7 +1170,8 @@ mod tests {
     fn saved_token(svc: &Services, t: ExternalToken) -> Option<String> {
         let ss = svc.secret_store().expect("secrets");
         let key = svc.store().ext_secret_token_key(t).expect("key");
-        ss.get(&key).expect("get").map(|s| s.expose().to_string())
+        let text = ss.get(&key).expect("get")?.expose().to_string();
+        text.lines().last().map(str::to_string)
     }
 
     fn type_vault(
@@ -1182,6 +1273,118 @@ mod tests {
                     .is_some_and(|e| e.starts_with("HashiCorp Vault changed"))
             );
         });
+    }
+
+    /// A server on this computer that counts the connections it gets.
+    fn listener() -> (String, std::net::TcpListener) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        l.set_nonblocking(true).expect("nonblocking");
+        (format!("http://{}", l.local_addr().expect("addr")), l)
+    }
+
+    #[gpui::test]
+    fn a_saved_vault_token_never_goes_to_another_address(cx: &mut TestAppContext) {
+        let svc = vault_services();
+        let (d, cx) = open(cx, &svc);
+        d.update(cx, |d, cx| {
+            type_vault(d, "tok-secret", cx);
+            d.save(cx);
+        });
+        cx.run_until_parked();
+        let (url, server) = listener();
+        // "Test" with an address that is not saved yet.
+        d.update(cx, |d, cx| {
+            d.vault_url.update(cx, |f, cx| f.set_text(&url, cx));
+            d.test(ExternalProvider::HashiCorpVault, cx);
+        });
+        cx.run_until_parked();
+        assert!(server.accept().is_err(), "nothing may reach this server");
+        d.read_with(cx, |d, cx| {
+            let ProbeState::Failed(e) = &d.probes[0].state else {
+                panic!("{:?}", d.probes[0].state);
+            };
+            assert_eq!(
+                e,
+                "The saved Vault token is for another server. Enter the token for this one."
+            );
+            assert!(d.token_for_other_server(&d.tokens[2], cx));
+        });
+        // Saved, it says so, and a lookup does not use the token either.
+        d.update(cx, |d, cx| d.save(cx));
+        cx.run_until_parked();
+        d.read_with(cx, |d, _| {
+            let e = d.error.as_deref().expect("message");
+            assert!(e.contains("for another server"), "{e}");
+        });
+        let lookup = || {
+            bridge::lookup(&svc, "vault://secret/a#b", &core::Cancel::new())
+                .map(|_| ())
+                .expect_err("refused")
+        };
+        assert_eq!(lookup(), BridgeError::OtherServer);
+        assert!(server.accept().is_err());
+        assert!(!format!("{:?}", lookup()).contains("tok-secret"));
+        // Another namespace of the same server is another place too.
+        d.update(cx, |d, cx| {
+            type_vault(d, "", cx);
+            d.vault_namespace.update(cx, |f, cx| f.set_text("team", cx));
+            d.save(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(lookup(), BridgeError::OtherServer);
+    }
+
+    #[gpui::test]
+    fn a_token_without_an_address_is_not_saved(cx: &mut TestAppContext) {
+        let svc = vault_services();
+        let (d, cx) = open(cx, &svc);
+        d.update(cx, |d, cx| {
+            type_vault(d, "tok", cx);
+            d.vault_url.update(cx, |f, cx| f.set_text("", cx));
+            d.save(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(saved_token(&svc, ExternalToken::VaultToken), None);
+        d.read_with(cx, |d, cx| {
+            assert!(d.error.as_deref().is_some_and(|e| e.contains("address")));
+            assert_eq!(d.tokens[2].input.read(cx).text(), "tok");
+        });
+    }
+
+    #[gpui::test]
+    fn a_save_after_a_lock_cleared_the_token_says_it_is_missing(cx: &mut TestAppContext) {
+        let svc = vault_services();
+        let (d, cx) = open(cx, &svc);
+        d.update(cx, |d, cx| type_vault(d, "tok", cx));
+        svc.store().vault().lock();
+        d.update(cx, |d, cx| d.vault_locked(cx));
+        svc.store()
+            .vault()
+            .unlock("correct horse battery")
+            .expect("unlock");
+        d.update(cx, |d, cx| {
+            d.vault_unlocked(cx);
+            assert!(d.tokens[2].cleared && !d.tokens[0].cleared);
+            d.save(cx);
+        });
+        cx.run_until_parked();
+        assert!(now(&svc).hashicorp_vault.enabled);
+        d.read_with(cx, |d, _| {
+            let e = d.error.as_deref().expect("message");
+            assert!(e.contains("The Vault token was not"), "{e}");
+        });
+        d.update(cx, |d, cx| {
+            type_vault(d, "tok-2", cx);
+            d.changed(ExternalProvider::HashiCorpVault, cx);
+            assert!(!d.tokens[2].cleared);
+            d.save(cx);
+        });
+        cx.run_until_parked();
+        d.read_with(cx, |d, _| assert_eq!(d.error, None));
+        assert_eq!(
+            saved_token(&svc, ExternalToken::VaultToken).as_deref(),
+            Some("tok-2")
+        );
     }
 
     #[test]

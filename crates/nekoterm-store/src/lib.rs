@@ -53,7 +53,10 @@ pub mod vault;
 pub use ai_threads::{AiThread, NewAiMessage, StoredAiMessage};
 pub use binding::{Destination, SecretRead};
 pub use error::{Error, Result};
-pub use ext_secrets::{ExternalProvider, ExternalRef, ExternalSecretsSettings, ExternalToken};
+pub use ext_secrets::{
+    ExternalProvider, ExternalRef, ExternalSecretsSettings, ExternalToken, SavedVaultToken,
+    VaultServer,
+};
 pub use layouts::{
     LayoutAxis, LayoutChild, LayoutError, LayoutNode, LayoutParam, PaneTemplate, PaneTemplateKind,
     SavedLayout,

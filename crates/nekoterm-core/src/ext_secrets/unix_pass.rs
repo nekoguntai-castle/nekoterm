@@ -101,5 +101,8 @@ pub(super) fn probe(
     supported()?;
     find_program(rt, PROGRAM)?;
     store(rt, config)?;
-    Tool::new(rt, Manager::Pass, PROGRAM, cancel).version()
+    let found = Tool::new(rt, Manager::Pass, PROGRAM, cancel).version()?;
+    Ok(format!(
+        "{found}. The store folder is there. No entry was decrypted."
+    ))
 }

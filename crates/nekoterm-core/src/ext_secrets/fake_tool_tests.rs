@@ -590,16 +590,56 @@ fn a_missing_program_is_named_and_relative_folders_are_not_searched() {
     assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
 }
 
+/// The line names what was not tried: a tool that is there proves no more.
 #[test]
-fn a_probe_reports_the_version() {
+fn a_probe_says_what_it_found_and_what_it_did_not_try() {
     let fake = Fake::new();
-    fake.prints("op", "2.30.0\n");
-    let got = probe_in(
-        &fake.runtime(),
-        Manager::OnePassword,
-        &all_enabled(),
-        &Cancel::new(),
-    );
-    assert_eq!(got.as_deref(), Ok("op found: 2.30.0"));
-    assert_eq!(fake.argv(), ["--version"]);
+    for (manager, program, want) in [
+        (
+            Manager::OnePassword,
+            "op",
+            "op found: 2.30.0. Signing in was not tried, and no entry was read.",
+        ),
+        (
+            Manager::Bitwarden,
+            "bw",
+            "bw found: 2.30.0. The session key was not tried, and no entry was read.",
+        ),
+        (
+            Manager::KeePassXc,
+            "keepassxc-cli",
+            "keepassxc-cli found: 2.30.0. The database file is there. The database was not opened.",
+        ),
+        (
+            Manager::Pass,
+            "pass",
+            "pass found: 2.30.0. The store folder is there. No entry was decrypted.",
+        ),
+    ] {
+        fake.prints(program, "2.30.0\n");
+        let mut config = all_enabled();
+        let db = fake.dir.path().join("db.kdbx");
+        std::fs::write(&db, "x").unwrap();
+        config.keepassxc.database = Some(db);
+        config.keepassxc.key_file = None;
+        config.pass.store_dir = Some(fake.dir.path().to_path_buf());
+        let got = probe_in(&fake.runtime(), manager, &config, &Cancel::new());
+        assert_eq!(got.as_deref(), Ok(want));
+        assert_eq!(fake.argv(), ["--version"]);
+    }
+}
+
+#[test]
+fn managers_that_ask_the_user_something_get_a_minute() {
+    let rt = Runtime {
+        timeout: None,
+        ..Fake::new().runtime()
+    };
+    for m in Manager::ALL {
+        let want = match m {
+            Manager::OnePassword | Manager::Pass => 60,
+            _ => 15,
+        };
+        assert_eq!(rt.timeout_for(m), Duration::from_secs(want), "{m:?}");
+    }
 }

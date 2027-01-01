@@ -323,9 +323,14 @@ pub trait Prompter: Send + Sync + 'static {
     /// The password of the SOCKS5 / HTTP proxy, asked for at the moment the proxy is dialled, so a
     /// caller that keeps secrets under a lease need not copy it into [`ConnectOptions`] for the
     /// whole life of the attempt. Only asked when the proxy has a username and
-    /// `Proxy::*::password` is `None`; the default answers `None` (no password).
-    fn proxy_password(&self, _req: ProxyPasswordRequest) -> BoxFuture<'_, Option<Secret>> {
-        Box::pin(async { None })
+    /// `Proxy::*::password` is `None`; the default answers `None` (no password is known: the
+    /// proxy gets an empty one). `Err`: there should be one and it could not be read. The
+    /// connection fails with that text and the proxy is sent no credentials.
+    fn proxy_password(
+        &self,
+        _req: ProxyPasswordRequest,
+    ) -> BoxFuture<'_, Result<Option<Secret>, String>> {
+        Box::pin(async { Ok(None) })
     }
     /// The user name, when none is known (`Endpoint::ask_user`). `None` cancels the connection. The
     /// default cancels, so a caller that cannot ask never connects as a guessed user.

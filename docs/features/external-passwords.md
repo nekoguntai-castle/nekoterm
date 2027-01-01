@@ -10,8 +10,16 @@ needed and is not saved by NekoTerm.
 Settings > Security > **Password managers...**. Every manager is off until you switch it on, and
 nothing is started or contacted for one that is off. The settings belong to this computer: they are
 never exported or synced. Tokens are kept where saved passwords are kept (system keychain or
-encrypted vault). An empty token field keeps what is saved; **Remove** deletes it. **Test** asks the
-manager with the values on screen.
+encrypted vault). An empty token field keeps what is saved; **Remove** deletes it.
+
+**Test** uses the values on screen. For HashiCorp Vault it asks the server. For 1Password, Bitwarden,
+KeePassXC and `pass` it only shows that the program (and the database, key file or store folder) was
+found: it does not sign in, open the database or read an entry. Use **Test lookup** in a bookmark for
+that.
+
+A saved Vault token belongs to the server it was saved for: scheme, host, port and namespace. After a
+change of any of them it is not sent: lookups fail and say so until you enter a token for the new server. If the
+vault locks while a token is being typed, the field is cleared and the window says so.
 
 | Manager | What it needs | Settings | Token |
 | --- | --- | --- | --- |
@@ -29,8 +37,13 @@ the fields. **Paste a reference** fills them from text such as `op://vault/item/
 **Test lookup** reports only "Found" or the error.
 
 A password already saved in NekoTerm stays saved; the editor says it is no longer used and offers
-to remove it. Changing a bookmark's type, or removing a jump host, drops the entries that have no
-place any more.
+to remove it. Changing a bookmark's type, or removing a jump host, in the editor drops the entries
+that have no place any more. An entry that this version cannot use (an unknown manager, or a place
+the bookmark's type does not have) is kept as it is by sync, import, duplicate and restore, and is
+never looked up.
+
+"Keep for this tab" is not offered for a password that comes from a manager: every connection asks
+the manager again.
 
 ## Reference formats
 
@@ -48,17 +61,30 @@ At most 512 characters, no control or invisible characters, no part starting wit
 ## When a lookup fails
 
 NekoTerm never uses a password saved in NekoTerm in its place. A connection you are watching says
-why and then asks you. The multi-host runner and automatic reconnects fail with the reason. In the
-editor, **Test connection** stops with the reason.
+why in the question that asks you for the password. What you type serves that one attempt. A failed
+lookup of a proxy password asks nothing: the connection ends with the reason, before anything is
+sent to the proxy. The multi-host runner and automatic reconnects fail with the reason. In the
+editor, **Test connection** stops with the reason. It is there for SSH only; for telnet, RDP and VNC
+use **Test lookup**.
+
+## Waiting
+
+A lookup may take 60 seconds with 1Password and `pass` (their apps may ask you something) and 15
+seconds with the others. 1Password is asked one lookup at a time, the other managers up to four.
+More wait for their turn, for example in a multi-host run; that wait can be cancelled and counts
+neither as lookup time nor against a host's time limit. A server may still close a login that
+takes too long.
 
 ## Approvals
 
 A looked-up password goes only to a destination you approved on this computer. Pressing **Save** in
 the editor approves the entries shown there for the destination shown. An entry under a closed
 **Advanced** or **Jump hosts** section is not on screen and is not approved. A bookmark that was
-imported, synced, duplicated or made over MCP, or whose destination or entry was changed anywhere
-other than the editor, asks
-before the first lookup. **Test connection** counts as approval for that one test and records
+imported, synced or duplicated, or whose destination or entry was changed anywhere other than the
+editor, asks before the first lookup. When several bookmarks need a yes (a layout, restored tabs),
+the questions come one after the other. An approval for a key passphrase covers the key path as the
+bookmark has it, not the file's content; an empty path means the key that your ssh_config names, or
+your default key files. **Test connection** counts as approval for that one test and records
 nothing. A saved jump bookmark's own entry must already be approved.
 
 ## Limits

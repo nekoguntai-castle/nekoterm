@@ -727,7 +727,7 @@ impl MultiRunnerDialog {
             options,
             cancel.clone(),
             Some(progress),
-            move |t, cancel| connect(context.clone(), t.host_id, cancel),
+            move |t, cancel, clock| connect(context.clone(), t.host_id, cancel, clock),
         );
         self.run = Some(Run {
             command: plan.command,

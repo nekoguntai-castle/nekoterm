@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
 use nekoterm_core::ssh::{
-    AuthMaterial, ChangedHostKey, ConnectOptions, DenyPrompter, KbdIntRequest, MultiExecLease,
-    PassphraseRequest, PasswordRequest, Progress, Prompter, Secret, SharedSshLease, SshConnection,
-    SshError, SshShareKey, StrictHostKeyChecking, UnknownHost,
+    AuthMaterial, ChangedHostKey, ConnectOptions, DenyPrompter, HostClock, KbdIntRequest,
+    MultiExecLease, PassphraseRequest, PasswordRequest, Progress, Prompter, Secret, SharedSshLease,
+    SshConnection, SshError, SshShareKey, StrictHostKeyChecking, UnknownHost,
 };
 use nekoterm_store::env_label;
 use nekoterm_store::model::Session;
@@ -28,7 +28,7 @@ use crate::connect::{
     ConnectPlan, PlanDefaults, SavedSecrets, SavedSecretsPrompter, SharedCapture,
     plan_from_bookmark,
 };
-use crate::ext_connect::{Attempt, ExtRef, ExtRefs, managers_of};
+use crate::ext_connect::{Attempt, ExtEvent, ExtRef, ExtRefs, managers_of};
 use crate::multi_runner::{PlannedHost, changed_since_confirmed, env_of};
 use crate::prod_shield;
 
@@ -348,6 +348,7 @@ async fn open(
     ctx: &Arc<RunContext>,
     id: &str,
     cancel: &AtomicBool,
+    on_lookup: impl Fn(ExtEvent) + Send + Sync + 'static,
 ) -> Result<SharedSshLease, String> {
     let confirmed = ctx
         .hosts
@@ -379,7 +380,7 @@ async fn open(
         })
         .flatten();
     // Looked up only if the connection asks; dropped (and so cancelled) with this host.
-    let lookups = Attempt::new(&ctx.services, &external, true, |_| {});
+    let lookups = Attempt::new(&ctx.services, &external, true, on_lookup);
     let _cancel = lookups.as_ref().map(|a| a.canceller());
     let capture: SharedCapture = Arc::default();
     let target_hop = options.jumps.len();
@@ -419,10 +420,8 @@ async fn open(
     }
     .map_err(|e| {
         // A lookup that gave nothing (or a refused password) is the reason to show.
-        if matches!(e, SshError::AuthFailed { .. })
-            && let Some(a) = &lookups
-        {
-            a.login_failed(target_hop);
+        if let Some(a) = &lookups {
+            a.login_failed(&e, target_hop);
         }
         let why = lookups
             .as_ref()
@@ -450,8 +449,16 @@ pub async fn connect(
     ctx: Arc<RunContext>,
     id: String,
     cancel: Arc<AtomicBool>,
+    clock: HostClock,
 ) -> Result<MultiExecLease, SshError> {
-    match open(&ctx, &id, &cancel).await {
+    // The host's time limit stands still while other hosts are at the password manager. Dropping
+    // the connection drops the hold with it.
+    let hold = Mutex::new(None);
+    let on_lookup = move |e: ExtEvent| {
+        let held = matches!(e, ExtEvent::Queued(_)).then(|| clock.hold());
+        *hold.lock().unwrap_or_else(PoisonError::into_inner) = held;
+    };
+    match open(&ctx, &id, &cancel, on_lookup).await {
         Ok(lease) => Ok(MultiExecLease::Shared(lease)),
         Err(why) => {
             ctx.notes

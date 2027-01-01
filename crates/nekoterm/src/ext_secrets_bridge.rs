@@ -5,7 +5,9 @@ use crate::app::Services;
 use crate::binding_trust::TrustKey;
 use nekoterm_core::ext_secrets::{self as core, Cancel, LookupError, Manager};
 use nekoterm_store::ext_secrets::BitwardenField;
-use nekoterm_store::{AppSettings, ExternalProvider, ExternalRef, ExternalToken};
+use nekoterm_store::{
+    AppSettings, ExternalProvider, ExternalRef, ExternalToken, SavedVaultToken, VaultServer,
+};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -14,11 +16,16 @@ pub const SETTING_KEY: &str = "ui.ext_secrets";
 
 const APPROVAL_DOMAIN: &[u8] = b"nekoterm/ext-secret-approval/v1\0";
 
+pub const OTHER_SERVER: &str =
+    "The saved Vault token is for another server. Enter the token for this one.";
+
 /// Why no secret came back. The text holds no secret.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BridgeError {
     /// The manager's token is in NekoTerm's own vault, which is locked.
     VaultLocked,
+    /// The saved HashiCorp Vault token was given for another address or namespace.
+    OtherServer,
     Token {
         manager: Manager,
         reason: String,
@@ -31,6 +38,7 @@ impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BridgeError::VaultLocked => f.write_str("the vault is locked"),
+            BridgeError::OtherServer => f.write_str(OTHER_SERVER),
             BridgeError::Token { manager, reason } => write!(
                 f,
                 "the saved token for {} could not be read: {reason}",
@@ -135,7 +143,10 @@ pub fn config_for(
                 core::KvVersion::V2
             };
             c.hashicorp.allow_env_token = v.allow_env_token;
-            c.hashicorp.token = token(v.enabled, ExternalToken::VaultToken)?;
+            // Without an address nothing is sent, and the lookup says what is missing.
+            if let Some(server) = VaultServer::new(&v.url, &v.namespace).filter(|_| v.enabled) {
+                c.hashicorp.token = read_vault_token(svc, &server)?;
+            }
         }
         Manager::Pass => {
             c.pass.enabled = s.pass.enabled;
@@ -150,25 +161,54 @@ fn read_token(
     manager: Manager,
     token: ExternalToken,
 ) -> Result<Option<Zeroizing<String>>, BridgeError> {
+    let leased = with_secret_store(svc, manager, |secrets| {
+        svc.store().lease_ext_secret_token(secrets, token)
+    })?;
+    leased.flatten().map(copy_out).transpose()
+}
+
+/// The saved Vault token, only if it was saved for exactly this server and namespace.
+fn read_vault_token(
+    svc: &Services,
+    server: &VaultServer,
+) -> Result<Option<Zeroizing<String>>, BridgeError> {
+    let found = with_secret_store(svc, Manager::HashiCorpVault, |secrets| {
+        svc.store().lease_vault_token(secrets, server)
+    })?;
+    match found {
+        None | Some(SavedVaultToken::Nothing) => Ok(None),
+        Some(SavedVaultToken::OtherServer) => Err(BridgeError::OtherServer),
+        Some(SavedVaultToken::Ready(l)) => copy_out(l).map(Some),
+    }
+}
+
+fn copy_out(
+    l: std::sync::Arc<nekoterm_store::lease::Leased<nekoterm_store::SecretString>>,
+) -> Result<Zeroizing<String>, BridgeError> {
+    // A lock between the read and here wiped the value.
+    l.with(|s| Zeroizing::new(s.expose().to_string()))
+        .ok_or(BridgeError::VaultLocked)
+}
+
+/// Run `work` with the secret store, once more if the storage changed under it. `None`: a vault
+/// that was never set up.
+fn with_secret_store<T>(
+    svc: &Services,
+    manager: Manager,
+    work: impl Fn(&dyn nekoterm_store::SecretStore) -> nekoterm_store::Result<T>,
+) -> Result<Option<T>, BridgeError> {
     use nekoterm_store::Error;
-    let once = || {
-        let secrets = svc.secret_store()?;
-        svc.store().lease_ext_secret_token(&*secrets, token)
-    };
-    let leased = match once() {
+    let once = || work(&*svc.secret_store()?);
+    let found = match once() {
         Err(Error::BackendChanged) => {
             svc.forget_secret_store();
             once()
         }
         other => other,
     };
-    match leased {
-        Ok(None) | Err(Error::VaultNotInitialised) => Ok(None),
-        // A lock between the read and here wiped the value.
-        Ok(Some(l)) => match l.with(|s| Zeroizing::new(s.expose().to_string())) {
-            Some(v) => Ok(Some(v)),
-            None => Err(BridgeError::VaultLocked),
-        },
+    match found {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::VaultNotInitialised) => Ok(None),
         Err(Error::VaultLocked) => Err(BridgeError::VaultLocked),
         Err(e) => Err(BridgeError::Token {
             manager,
@@ -193,6 +233,23 @@ pub fn lookup(
         .map_err(|e| BridgeError::Reference(format!("the settings could not be read: {e}")))?;
     let config = config_for(svc, &settings, manager)?;
     Ok(core::lookup(&to_lookup(parsed), &config, cancel)?)
+}
+
+/// [`lookup`], after waiting for a turn at the manager. BLOCKING.
+pub fn lookup_in_turn(
+    svc: &Services,
+    reference: &str,
+    cancel: &Cancel,
+) -> Result<Zeroizing<String>, BridgeError> {
+    let parsed =
+        ExternalRef::parse(reference).map_err(|e| BridgeError::Reference(e.to_string()))?;
+    let Some(_turn) = svc
+        .ext_turns()
+        .take(manager(parsed.provider()), cancel, || {})
+    else {
+        return Err(LookupError::Cancelled.into());
+    };
+    svc.ext_lookup().lookup(svc, reference, cancel)
 }
 
 /// The approval of one lookup: this reference, in this slot of this bookmark, for this

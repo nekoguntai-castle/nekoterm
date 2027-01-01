@@ -34,6 +34,8 @@ pub struct Services {
     ssh_pool: Arc<nekoterm_core::ssh::SshConnectionPool>,
     /// How connections reach external password managers.
     ext_lookup: Arc<dyn crate::ext_connect::ExtLookup>,
+    /// Who may ask which password manager now.
+    ext_turns: crate::ext_turns::Turns,
 }
 
 impl Global for Services {}
@@ -67,11 +69,16 @@ impl Services {
             sftp_resume_key: None,
             ssh_pool: Arc::new(nekoterm_core::ssh::SshConnectionPool::new()),
             ext_lookup: Arc::new(crate::ext_connect::BridgeLookup),
+            ext_turns: Default::default(),
         }
     }
 
     pub fn ext_lookup(&self) -> &dyn crate::ext_connect::ExtLookup {
         self.ext_lookup.as_ref()
+    }
+
+    pub fn ext_turns(&self) -> &crate::ext_turns::Turns {
+        &self.ext_turns
     }
 
     /// Put a fake password manager in place of the real ones.

@@ -6,7 +6,7 @@ use super::*;
 use crate::crypto::KdfParams;
 use crate::exchange::{ExportOptions, ImportOptions, MergeStrategy};
 use crate::model::{InlineHost, JumpHost, Risk};
-use crate::secrets::SecretString;
+use crate::secrets::{SecretStore, SecretString};
 
 const GOOD: &[&str] = &[
     "op://Private/server/password",
@@ -241,11 +241,58 @@ fn removed_hops_lose_their_entries_on_every_write() {
     let updated = s.update_bookmark(&b).unwrap();
     assert_eq!(slot_names(&updated), ["password"]);
     assert_eq!(slot_names(&s.get_bookmark(&made.id).unwrap()), ["password"]);
+}
 
-    let bulk = s
-        .bulk_create(vec![ssh_with_refs(&["hop.gone.passphrase"])])
+/// Writes that are not an edit of the references keep what this build cannot use.
+#[test]
+fn copies_and_other_writes_keep_references_this_build_cannot_use() {
+    let s = Store::open_in_memory().unwrap();
+    let mut b = ssh_with_refs(&["hop.gone.passphrase", "notes"]);
+    b.external_refs
+        .insert("password".into(), "newer://x".into());
+    let want = b.external_refs.clone();
+    let made = s.bulk_create(vec![b]).unwrap().remove(0);
+    let refs = |id: &str| s.get_bookmark(id).unwrap().external_refs;
+    assert_eq!(refs(&made.id), want);
+
+    s.touch_bookmark(&made.id).unwrap();
+    s.reorder_bookmarks(None, std::slice::from_ref(&made.id))
         .unwrap();
-    assert!(bulk[0].external_refs.is_empty());
+    s.bulk_move(std::slice::from_ref(&made.id), None).unwrap();
+    s.bulk_update(std::slice::from_ref(&made.id), |b| b.tags.push("t".into()))
+        .unwrap();
+    assert_eq!(refs(&made.id), want);
+
+    let copy = s.duplicate_bookmark(&made.id, "copy").unwrap();
+    assert_ne!(copy.id, made.id);
+    assert_eq!(copy.title, "copy");
+    assert_eq!((refs(&copy.id), refs(&made.id)), (want.clone(), want));
+    // A changed or added one is checked.
+    for slot in ["notes", "hop.gone.passphrase"] {
+        let r = s.bulk_update(std::slice::from_ref(&made.id), |b| {
+            b.external_refs.insert(slot.into(), "pass://new".into());
+        });
+        assert!(r.is_err(), "{slot}");
+    }
+}
+
+/// The host was retyped, the references were not touched.
+#[test]
+fn a_change_of_the_session_type_keeps_what_was_stored() {
+    let s = Store::open_in_memory().unwrap();
+    let b = s
+        .create_bookmark(ssh_with_refs(&["password", "passphrase"]))
+        .unwrap();
+    let mut t = Bookmark::vnc("v", "host");
+    t.id = b.id.clone();
+    t.external_refs = b.external_refs.clone();
+    assert_eq!(
+        slot_names(&s.update_bookmark(&t).unwrap()),
+        ["passphrase", "password"]
+    );
+    t.external_refs
+        .insert("passphrase".into(), "pass://other".into());
+    assert!(s.update_bookmark(&t).is_err());
 }
 
 #[test]
@@ -485,14 +532,25 @@ fn tokens_are_hidden_leased_and_wiped_by_a_lock() {
         let key = s.ext_secret_token_key(t).unwrap();
         assert_eq!(key.owner, "meta:ext_secrets");
         assert!(names.insert(key.slot.clone(), t).is_none());
+        if t == ExternalToken::VaultToken {
+            // Only together with its server.
+            assert!(s.lease_ext_secret_token(&v, t).is_err());
+            assert!(s
+                .save_ext_secret_token(&v, t, &SecretString::new("x"))
+                .is_err());
+            continue;
+        }
         assert!(s.lease_ext_secret_token(&v, t).unwrap().is_none());
         s.save_ext_secret_token(&v, t, &SecretString::new(t.name()))
             .unwrap();
     }
     assert!(v.list_keys().unwrap().is_empty());
-    let t = ExternalToken::VaultToken;
+    let t = ExternalToken::BitwardenSession;
     let lease = s.lease_ext_secret_token(&v, t).unwrap().unwrap();
-    assert_eq!(lease.with(|x| x.expose() == "vault_token"), Some(true));
+    assert_eq!(
+        lease.with(|x| x.expose() == "bitwarden_session"),
+        Some(true)
+    );
     v.lock();
     assert!(lease.was_wiped_by_lock());
     // Presence is by name: a locked vault answers.
@@ -506,6 +564,63 @@ fn tokens_are_hidden_leased_and_wiped_by_a_lock() {
         s.ext_secret_token_location(t, &v, None).unwrap(),
         crate::secrets::SecretLocation::Nowhere
     );
+}
+
+#[test]
+fn a_vault_token_is_read_only_for_the_server_and_namespace_it_was_saved_for() {
+    let s = Store::open_in_memory().unwrap();
+    let v = s
+        .vault()
+        .with_params(crate::crypto::KdfParams::weak_for_tests());
+    v.init("pw").unwrap();
+    let server = |url: &str, ns: &str| VaultServer::new(url, ns).unwrap();
+    let read = |x: &VaultServer| match s.lease_vault_token(&v, x).unwrap() {
+        SavedVaultToken::Nothing => "nothing".to_string(),
+        SavedVaultToken::OtherServer => "other".to_string(),
+        SavedVaultToken::Ready(l) => l.with(|t| t.expose().to_string()).unwrap(),
+    };
+    let mine = server("https://vault.example.com", "team");
+    assert_eq!(read(&mine), "nothing");
+    assert_eq!(s.saved_vault_server(&v).unwrap(), None);
+    s.save_vault_token(&v, &mine, &SecretString::new("hvs.tok"))
+        .unwrap();
+    assert_eq!(s.saved_vault_server(&v).unwrap(), Some(Some(mine.clone())));
+    // Other spellings of the same server.
+    for same in [
+        "https://Vault.Example.com/",
+        "https://vault.example.com:443/v1",
+        " https://vault.example.com:0443 ",
+    ] {
+        assert_eq!(read(&server(same, "team")), "hvs.tok", "{same}");
+    }
+    for (url, ns) in [
+        ("https://vault.example.com:8200", "team"),
+        ("https://vault.example.com.evil.example", "team"),
+        ("http://127.0.0.1:443", "team"),
+        ("https://vault.example.com", ""),
+        ("https://vault.example.com", "other"),
+    ] {
+        assert_eq!(read(&server(url, ns)), "other", "{url} {ns}");
+    }
+    // A value that does not say which server it is for.
+    let key = s.ext_secret_token_key(ExternalToken::VaultToken).unwrap();
+    for raw in [
+        "hvs.tok",
+        "nekoterm-vault-token/1\nhttps://vault.example.com:443\nteam",
+    ] {
+        v.set(&key, &SecretString::new(raw)).unwrap();
+        assert_eq!(read(&mine), "other");
+        assert_eq!(s.saved_vault_server(&v).unwrap(), Some(None));
+    }
+    for bad in ["", "a\nb"] {
+        let e = s
+            .save_vault_token(&v, &mine, &SecretString::new(bad))
+            .unwrap_err();
+        assert!(!e.to_string().contains("a\nb"));
+    }
+    for none in ["", "ftp://x", "https://u:p@x", "http://vault.example.com"] {
+        assert_eq!(VaultServer::new(none, ""), None, "{none}");
+    }
 }
 
 #[test]
