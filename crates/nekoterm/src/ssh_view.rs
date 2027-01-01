@@ -16,7 +16,7 @@ use crate::files::{FilesEvent, FilesView};
 use crate::host_question::{self, Verdict, YesNoKeys, host_key_question};
 use crate::pane_question::{Kind, PROMPT_FRAME, Question, QuestionId, Row, Shape};
 use crate::session::SessionEnd;
-use crate::session_down::StartKind;
+use crate::session_down::{BannerWindowKey, EditAction, StartKind};
 use crate::ssh_session;
 use crate::theme::Theme;
 use crate::ui::palette::{self, Palette, hsla};
@@ -2276,7 +2276,8 @@ impl SshView {
         let dialog = self.dialog_focus.clone();
         self._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, move |this, window, cx| {
             restart_quiet(this, window, cx);
-            this.banner_shown_again();
+            this.down_state
+                .banner_shown_again(this.down(), std::time::Instant::now());
         }));
     }
 
@@ -2737,111 +2738,16 @@ impl SshView {
             self._auto_reconnect_task = None;
             return;
         };
-        let until = now + delay;
-        self._auto_reconnect_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let now = std::time::Instant::now();
-                if now >= until {
-                    break;
-                }
-                let left = until.saturating_duration_since(now);
-                cx.background_executor()
-                    .timer(
-                        left.min(std::time::Duration::from_secs(1))
-                            + std::time::Duration::from_millis(20),
-                    )
-                    .await;
-                let keep_going = this
-                    .update(cx, |v, cx| {
-                        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
-                            v.cancel_auto_reconnect(cx);
-                            return false;
-                        }
-                        let still =
-                            v.down() && !v.edit_open() && v.auto_reconnect.is_counting_down();
-                        cx.notify();
-                        still
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
-                }
-            }
-            let win_id = this.read_with(cx, |v, _| v.bound_window).ok().flatten();
-            let handle = cx.update(|app| {
-                win_id
-                    .and_then(|id| app.windows().into_iter().find(|w| w.window_id() == id))
-                    .or_else(|| crate::window_hub::target_terminal_window(app))
-            });
-            if let Ok(Some(w)) = handle {
-                let _ = w.update(cx, |_, window, cx| {
-                    let _ = this.update(cx, |v, cx| {
-                        v.fire_auto_reconnect(generation, window, cx);
-                    });
-                });
-            } else {
-                let _ = this.update(cx, |v, cx| {
-                    if !crate::reconnect::enabled(&crate::app::settings(cx)) {
-                        v.cancel_auto_reconnect(cx);
-                        return;
-                    }
-                    if !v.down()
-                        || v.edit_open()
-                        || v.reconnecting()
-                        || v.auto_reconnect.is_attempting()
-                    {
-                        return;
-                    }
-                    if v.auto_reconnect
-                        .take_due(generation, std::time::Instant::now())
-                    {
-                        v._auto_reconnect_task = None;
-                        v.down_state.asked = Some(std::time::Instant::now());
-                        cx.emit(SshEvent::ReconnectRequested { auto: true });
-                        v.repaint_after(disconnect::RECONNECT_WAIT, cx);
-                        cx.notify();
-                    }
-                });
-            }
-        }));
-    }
-
-    fn fire_auto_reconnect(
-        &mut self,
-        generation: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
-            self.cancel_auto_reconnect(cx);
-            return;
-        }
-        if !self.down()
-            || self.edit_open()
-            || self.reconnecting()
-            || self.auto_reconnect.is_attempting()
-        {
-            return;
-        }
-        if !self
-            .auto_reconnect
-            .take_due(generation, std::time::Instant::now())
-        {
-            return;
-        }
-        self._auto_reconnect_task = None;
-        self.trigger_reconnect(true, window, cx);
+        self._auto_reconnect_task = Some(crate::reconnect::spawn_countdown(
+            generation,
+            now + delay,
+            cx,
+        ));
     }
 
     /// Repaint once after `d` (a note or a wait that runs out).
     fn repaint_after(&self, d: std::time::Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(d + std::time::Duration::from_millis(20))
-                .await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        crate::session_down::repaint_after(d, cx);
     }
 
     /// The root put a question to the user before it would reconnect (the bookmark changed since the tab
@@ -5921,39 +5827,13 @@ impl SshView {
     /// The compact mark a pane shows in place of a question it is too small for: what it waits
     /// for, and that a click brings the question up (in the window's dialog).
     fn question_mark(&self, kind: Kind, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let chip = div()
-            .id("question-mark")
-            .max_w_full()
-            .px_2()
-            .py_1()
-            .rounded(px(R_CONTROL))
-            .bg(hsla(pal.raised))
-            .border_2()
-            .border_color(hsla(pal.warn))
-            .text_color(hsla(pal.text))
-            .text_size(px(T_SMALL))
-            .cursor_pointer()
-            .child(format!("Needs you: {}. Click to answer.", kind.short()))
-            .on_click(cx.listener(|this, _e, _w, cx| {
-                if this.down_state.banner_aside {
-                    this.bring_banner_back(cx);
-                } else {
-                    cx.emit(SshEvent::ClaimKeyboard);
-                }
-            }));
-        let place = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .p_1();
-        let place = if matches!(kind, Kind::Disconnected | Kind::EditRetry) {
-            place.bottom_0()
-        } else {
-            place.top_0().bottom_0().items_center()
-        };
-        place.child(chip).into_any_element()
+        crate::banner::question_mark(kind, pal, cx, |this, _w, cx| {
+            if this.down_state.banner_aside {
+                this.bring_banner_back(cx);
+            } else {
+                cx.emit(SshEvent::ClaimKeyboard);
+            }
+        })
     }
 
     /// The session is down (ended, or never came up): the disconnect banner is showing and its
@@ -5964,7 +5844,7 @@ impl SshView {
 
     /// The edit form is open: only while down, so a new attempt can never leave a form behind.
     fn edit_open(&self) -> bool {
-        self.down() && self.down_state.edit.is_some()
+        self.down_state.edit_open(self.down())
     }
 
     /// Why the session is down, if it is.
@@ -5979,17 +5859,7 @@ impl SshView {
     /// Feed a key to the quiet rule (every key while down, held ones too). True when it counts as a
     /// deliberate press; a too-soon one raises the note.
     fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
-        let ok = self
-            .down_state
-            .press(self.down(), std::time::Instant::now());
-        if !self.down() {
-            return false;
-        }
-        if !ok {
-            self.repaint_after(std::time::Duration::from_millis(1500), cx);
-            cx.notify();
-        }
-        ok
+        self.down_state.press_gate(self.down(), cx)
     }
 
     /// `key`: the letter that asked for it (the form takes its echo back out), `None` for a click.
@@ -6038,40 +5908,25 @@ impl SshView {
     }
 
     fn on_edit_event(&mut self, ev: &FieldEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match ev {
-            FieldEvent::Submit => self.submit_edit(window, cx),
-            FieldEvent::Cancel => self.close_edit(cx),
-            FieldEvent::Changed => {
-                if let Some(e) = self.down_state.edit.as_mut() {
-                    e.undo_opening_echo(cx);
-                    e.mark_error(None, cx);
-                }
-            }
+        match self.down_state.handle_edit_event(self.down(), ev, cx) {
+            EditAction::Submit => self.submit_edit(window, cx),
+            EditAction::Cancel => self.close_edit(cx),
+            EditAction::None => {}
         }
     }
 
     fn close_edit(&mut self, cx: &mut Context<Self>) {
-        if self.down_state.edit.take().is_some() {
+        if self.down_state.close_edit(self.down()) {
             cx.emit(SshEvent::WantsFocus);
             cx.notify();
         }
     }
 
     fn submit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.edit_open() {
-            return;
-        }
-        let Some(values) = self.down_state.edit.as_ref().map(|e| e.values(cx)) else {
-            return;
-        };
-        match disconnect::validate(FormKind::Ssh, &values) {
-            Ok(t) => self.retry_edited(t, window, cx),
-            Err(e) => {
-                if let Some(f) = self.down_state.edit.as_mut() {
-                    f.mark_error(Some(e), cx);
-                }
-                cx.notify();
-            }
+        match self.down_state.validate_edit(self.down(), cx) {
+            Some(Ok(t)) => self.retry_edited(t, window, cx),
+            Some(Err(_)) => cx.notify(),
+            None => {}
         }
     }
 
@@ -6116,18 +5971,11 @@ impl SshView {
         }
     }
 
-    /// The banner is shown to the user again (it moved into the window's dialog, or came back from
-    /// "not now"): its quiet rule counts from now (review F3).
-    fn banner_shown_again(&mut self) {
-        self.down_state
-            .banner_shown_again(self.down(), std::time::Instant::now());
-    }
-
     /// Bring a banner set aside with "not now" back (to the window's dialog when the pane is too
     /// small and focused).
     fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
-        self.down_state.banner_aside = false;
-        self.banner_shown_again();
+        self.down_state
+            .bring_banner_back(self.down(), std::time::Instant::now());
         cx.emit(SshEvent::ClaimKeyboard);
         cx.notify();
     }
@@ -6267,31 +6115,20 @@ impl SshView {
         if let Some(f) = self.prompt.as_ref().and_then(|p| p.fields.get(p.cur)) {
             return f.read(cx).focus_handle(cx);
         }
-        if self.edit_open()
-            && let Some(h) = self
-                .down_state
-                .edit
-                .as_ref()
-                .and_then(|e| e.handles(cx).into_iter().next())
-        {
-            return h;
-        }
-        self.dialog_focus.clone()
+        self.down_state
+            .banner_question_focus(self.down(), &self.dialog_focus, cx)
     }
 
     /// Every handle that belongs to the question in the window (its fields and the dialog).
     pub fn question_handles(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut v = vec![self.dialog_focus.clone()];
+        let mut v = self
+            .down_state
+            .banner_question_handles(self.down(), &self.dialog_focus, cx);
         if let Some(p) = &self.prompt {
             v.extend(p.fields.iter().map(|f| f.read(cx).focus_handle(cx)));
             if keep_offered(p.req.as_ref()) {
                 v.push(p.keep_focus.clone());
             }
-        }
-        if self.edit_open()
-            && let Some(e) = &self.down_state.edit
-        {
-            v.extend(e.handles(cx));
         }
         v
     }
@@ -6340,19 +6177,16 @@ impl SshView {
         let theme = self.theme.clone();
         let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
         self.with_banner(|m| {
-            crate::banner::down_banner_body(
+            crate::banner::window_banner_body(
+                id,
                 &theme,
                 family,
                 size,
                 m,
                 cx,
-                move |this: &mut SshView, c, window, cx| {
-                    if this.banner_id() == Some(id) {
-                        this.on_banner_click(c, window, cx)
-                    }
-                },
+                SshView::banner_id,
+                SshView::on_banner_click,
             )
-            .into_any_element()
         })
     }
 
@@ -6399,51 +6233,28 @@ impl SshView {
             }
             return;
         }
-        if !crate::pane_question::routes(id, self.banner_id()) {
-            cx.stop_propagation();
-            return;
-        }
-        if self.edit_open() {
-            if esc {
-                cx.stop_propagation();
-                self.close_edit(cx);
+        match self.down_state.handle_banner_window_key(
+            id,
+            self.down(),
+            false,
+            self.auto_reconnect.is_counting_down(),
+            ev,
+            cx,
+        ) {
+            BannerWindowKey::CloseEdit => self.close_edit(cx),
+            BannerWindowKey::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
+            BannerWindowKey::SetAside => {
+                cx.emit(SshEvent::WantsFocus);
+                cx.notify();
             }
-            return;
-        }
-        cx.stop_propagation();
-        if esc && self.auto_reconnect.is_counting_down() {
-            self.cancel_auto_reconnect(cx);
-            return;
-        }
-        if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
-            // Not now: the pane keeps its mark; a click on it brings the banner back.
-            self.down_state.banner_aside = true;
-            cx.emit(SshEvent::WantsFocus);
-            cx.notify();
-            return;
-        }
-        let counts = self.press_gate(cx);
-        let mods = Mods {
-            control: m.control,
-            alt: m.alt,
-            platform: m.platform,
-        };
-        match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
-            KeyOutcome::Run(a) => {
-                if counts {
-                    self.run_action(a, ks.key.chars().next(), window, cx);
-                }
+            BannerWindowKey::RunAction(a, key) => self.run_action(a, key, window, cx),
+            BannerWindowKey::EnterReconnect => {
+                self.down_state.answer_banner(self.down());
+                self.request_reconnect(window, cx);
             }
-            KeyOutcome::Swallow => {}
-            KeyOutcome::Pass => {
-                if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held)
-                    && counts
-                    && !self.reconnecting()
-                {
-                    self.down_state.answer_banner(self.down());
-                    self.request_reconnect(window, cx);
-                }
-            }
+            BannerWindowKey::CloseReview
+            | BannerWindowKey::PassToField
+            | BannerWindowKey::Swallow => {}
         }
     }
 
@@ -6544,53 +6355,62 @@ impl SshView {
 
     /// Notices (failed forwards, refused saved password) drawn over the top of the tab.
     fn notice_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.notices.is_empty() {
-            return None;
-        }
-        let mut col = div()
-            .absolute()
-            .top_0()
-            .right_0()
-            .max_w(px(520.0))
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2();
-        for (i, n) in self.notices.iter().enumerate() {
-            col = col.child(
-                div()
-                    .id(("notice", i))
-                    .flex()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(R_CONTROL))
-                    .bg(hsla(pal.raised))
-                    .border_1()
-                    .border_color(hsla(pal.warn))
-                    .text_color(hsla(pal.text))
-                    .text_size(px(T_SMALL))
-                    .child(div().flex_1().min_w_0().child(n.clone()))
-                    .child(
-                        div()
-                            .id(("notice-x", i))
-                            .cursor_pointer()
-                            .px_1()
-                            .text_color(hsla(pal.text_dim))
-                            .child("\u{00d7}")
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                if i < this.notices.len() {
-                                    this.notices.remove(i);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        Some(col.into_any_element())
+        crate::banner::notice_stack(
+            self.notices.iter().map(String::as_str).enumerate(),
+            crate::banner::NoticeAnchor::TopRight,
+            None,
+            "notice",
+            "notice-x",
+            pal,
+            cx,
+            |this: &mut SshView, i, cx| {
+                if i < this.notices.len() {
+                    this.notices.remove(i);
+                }
+                cx.notify();
+            },
+        )
+    }
+}
+
+impl crate::reconnect::AutoReconnectHost for SshView {
+    fn auto_reconnect(&self) -> &crate::reconnect::AutoReconnect {
+        &self.auto_reconnect
+    }
+
+    fn take_auto_reconnect_due(&mut self, generation: u64, now: std::time::Instant) -> bool {
+        self.auto_reconnect.take_due(generation, now)
+    }
+
+    fn clear_auto_reconnect_task(&mut self) {
+        self._auto_reconnect_task = None;
+    }
+
+    fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        SshView::cancel_auto_reconnect(self, cx);
+    }
+
+    fn bound_window(&self) -> Option<gpui::WindowId> {
+        self.bound_window
+    }
+
+    fn auto_reconnect_can_tick(&self) -> bool {
+        self.down() && !self.edit_open()
+    }
+
+    fn auto_reconnect_can_fire(&self) -> bool {
+        self.down() && !self.edit_open() && !self.reconnecting()
+    }
+
+    fn trigger_auto_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_reconnect(true, window, cx);
+    }
+
+    fn trigger_auto_reconnect_headless(&mut self, cx: &mut Context<Self>) {
+        self.down_state.asked = Some(std::time::Instant::now());
+        cx.emit(SshEvent::ReconnectRequested { auto: true });
+        self.repaint_after(disconnect::RECONNECT_WAIT, cx);
+        cx.notify();
     }
 }
 
@@ -8026,7 +7846,9 @@ mod tests {
         // Disable setting and invoke fire_auto_reconnect: must cancel instead of firing.
         set_auto_reconnect_global(cx, false);
         cx.update(|w, app| {
-            view.update(app, |v, cx| v.fire_auto_reconnect(gen_id, w, cx));
+            view.update(app, |v, cx| {
+                crate::reconnect::fire_auto_reconnect(v, gen_id, w, cx)
+            });
         });
         assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
         assert!(!view.read_with(cx, |v, _| v.is_auto_reconnect_attempting()));

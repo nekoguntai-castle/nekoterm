@@ -19,7 +19,7 @@ use crate::banner::{Click, DownBanner, EditForm};
 use crate::disconnect::{self, Action, FormKind, KeyOutcome, Mods, Reason, Transport};
 use crate::pane_question::{Kind, Question, QuestionId};
 use crate::session::SessionEnd;
-use crate::session_down::StartKind;
+use crate::session_down::{BannerWindowKey, EditAction, StartKind};
 use crate::theme::Theme;
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{self, Palette, hsla};
@@ -297,7 +297,8 @@ impl StreamView {
         // The banner's letters wait out the quiet rule again when it moves into the window's dialog.
         let dialog = self.dialog_focus.clone();
         self._dialog_focus_in = Some(cx.on_focus_in(&dialog, window, |this, _w, _cx| {
-            this.banner_shown_again();
+            this.down_state
+                .banner_shown_again(this.down(), Instant::now());
         }));
     }
 
@@ -882,95 +883,11 @@ impl StreamView {
             self._auto_reconnect_task = None;
             return;
         };
-        let until = now + delay;
-        self._auto_reconnect_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let now = Instant::now();
-                if now >= until {
-                    break;
-                }
-                let left = until.saturating_duration_since(now);
-                cx.background_executor()
-                    .timer(left.min(Duration::from_secs(1)) + Duration::from_millis(20))
-                    .await;
-                let keep_going = this
-                    .update(cx, |v, cx| {
-                        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
-                            v.cancel_auto_reconnect(cx);
-                            return false;
-                        }
-                        let still =
-                            v.down() && !v.edit_open() && v.auto_reconnect.is_counting_down();
-                        cx.notify();
-                        still
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    return;
-                }
-            }
-            let win_id = this.read_with(cx, |v, _| v.bound_window).ok().flatten();
-            let handle = cx.update(|app| {
-                win_id
-                    .and_then(|id| app.windows().into_iter().find(|w| w.window_id() == id))
-                    .or_else(|| crate::window_hub::target_terminal_window(app))
-            });
-            if let Ok(Some(w)) = handle {
-                let _ = w.update(cx, |_, window, cx| {
-                    let _ = this.update(cx, |v, cx| {
-                        v.fire_auto_reconnect(generation, window, cx);
-                    });
-                });
-            } else {
-                let _ = this.update(cx, |v, cx| {
-                    if !crate::reconnect::enabled(&crate::app::settings(cx)) {
-                        v.cancel_auto_reconnect(cx);
-                        return;
-                    }
-                    if !v.down()
-                        || v.edit_open()
-                        || v.reconnecting()
-                        || !v.may_retry()
-                        || v.auto_reconnect.is_attempting()
-                    {
-                        return;
-                    }
-                    if v.auto_reconnect.take_due(generation, Instant::now()) {
-                        v._auto_reconnect_task = None;
-                        v.down_state.answer_banner(v.down());
-                        v.down_state.ask(Instant::now());
-                        cx.emit(StreamEvent::ReconnectRequested { auto: true });
-                        v.repaint_after(disconnect::RECONNECT_WAIT, cx);
-                        cx.notify();
-                    }
-                });
-            }
-        }));
-    }
-
-    fn fire_auto_reconnect(
-        &mut self,
-        generation: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !crate::reconnect::enabled(&crate::app::settings(cx)) {
-            self.cancel_auto_reconnect(cx);
-            return;
-        }
-        if !self.down()
-            || self.edit_open()
-            || self.reconnecting()
-            || !self.may_retry()
-            || self.auto_reconnect.is_attempting()
-        {
-            return;
-        }
-        if !self.auto_reconnect.take_due(generation, Instant::now()) {
-            return;
-        }
-        self._auto_reconnect_task = None;
-        self.trigger_reconnect(true, window, cx);
+        self._auto_reconnect_task = Some(crate::reconnect::spawn_countdown(
+            generation,
+            now + delay,
+            cx,
+        ));
     }
 
     fn on_end(&mut self, end: SessionEnd, cx: &mut Context<Self>) {
@@ -1236,7 +1153,7 @@ impl StreamView {
 
     /// The edit form is open: only while down, so a new attempt can never leave a form behind.
     fn edit_open(&self) -> bool {
-        self.down() && self.down_state.edit.is_some()
+        self.down_state.edit_open(self.down())
     }
 
     /// An open form holds the keyboard like a prompt does.
@@ -1272,26 +1189,12 @@ impl StreamView {
     /// Feed a key to the quiet rule (every key while down, held ones too). True when it counts as a
     /// deliberate press; a too-soon one raises the note.
     fn press_gate(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.down() {
-            return false;
-        }
-        let ok = self.down_state.press(true, Instant::now());
-        if !ok {
-            self.repaint_after(Duration::from_millis(1500), cx);
-            cx.notify();
-        }
-        ok
+        self.down_state.press_gate(self.down(), cx)
     }
 
     /// Repaint once after `d` (a note or a wait that runs out).
     fn repaint_after(&self, d: Duration, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(d + Duration::from_millis(20))
-                .await;
-            let _ = this.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+        crate::session_down::repaint_after(d, cx);
     }
 
     /// The root put a question to the user before it would reconnect (the bookmark changed since the tab
@@ -1385,45 +1288,25 @@ impl StreamView {
     }
 
     fn on_edit_event(&mut self, ev: &FieldEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match ev {
-            FieldEvent::Submit => self.submit_edit(window, cx),
-            FieldEvent::Cancel => self.close_edit(cx),
-            FieldEvent::Changed => {
-                if let Some(e) = self.down_state.edit.as_mut() {
-                    e.undo_opening_echo(cx);
-                    e.mark_error(None, cx);
-                }
-            }
+        match self.down_state.handle_edit_event(self.down(), ev, cx) {
+            EditAction::Submit => self.submit_edit(window, cx),
+            EditAction::Cancel => self.close_edit(cx),
+            EditAction::None => {}
         }
     }
 
     fn close_edit(&mut self, cx: &mut Context<Self>) {
-        if self.down_state.edit.take().is_some() {
+        if self.down_state.close_edit(self.down()) {
             cx.emit(StreamEvent::WantsFocus);
             cx.notify();
         }
     }
 
     fn submit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.edit_open() {
-            return;
-        }
-        let Some((kind, values)) = self
-            .down_state
-            .edit
-            .as_ref()
-            .map(|e| (e.kind(), e.values(cx)))
-        else {
-            return;
-        };
-        match disconnect::validate(kind, &values) {
-            Ok(t) => self.retry_edited(t, window, cx),
-            Err(e) => {
-                if let Some(f) = self.down_state.edit.as_mut() {
-                    f.mark_error(Some(e), cx);
-                }
-                cx.notify();
-            }
+        match self.down_state.validate_edit(self.down(), cx) {
+            Some(Ok(t)) => self.retry_edited(t, window, cx),
+            Some(Err(_)) => cx.notify(),
+            None => {}
         }
     }
 
@@ -1522,17 +1405,10 @@ impl StreamView {
         }))
     }
 
-    /// The banner is shown to the user again (moved into the window's dialog, or back from "not
-    /// now"): its quiet rule counts from now (review F3).
-    fn banner_shown_again(&mut self) {
-        self.down_state
-            .banner_shown_again(self.down(), Instant::now());
-    }
-
     /// Bring a banner set aside with "not now" back.
     fn bring_banner_back(&mut self, cx: &mut Context<Self>) {
-        self.down_state.banner_aside = false;
-        self.banner_shown_again();
+        self.down_state
+            .bring_banner_back(self.down(), Instant::now());
         cx.emit(StreamEvent::ClaimKeyboard);
         cx.notify();
     }
@@ -1583,27 +1459,14 @@ impl StreamView {
 
     /// Where the keyboard goes while the banner is in the window: the edit form, else the dialog.
     pub fn question_focus(&self, cx: &App) -> FocusHandle {
-        if self.edit_open()
-            && let Some(h) = self
-                .down_state
-                .edit
-                .as_ref()
-                .and_then(|e| e.handles(cx).into_iter().next())
-        {
-            return h;
-        }
-        self.dialog_focus.clone()
+        self.down_state
+            .banner_question_focus(self.down(), &self.dialog_focus, cx)
     }
 
     /// Every handle of the banner in the window.
     pub fn question_handles(&self, cx: &App) -> Vec<FocusHandle> {
-        let mut v = vec![self.dialog_focus.clone()];
-        if self.edit_open()
-            && let Some(e) = &self.down_state.edit
-        {
-            v.extend(e.handles(cx));
-        }
-        v
+        self.down_state
+            .banner_question_handles(self.down(), &self.dialog_focus, cx)
     }
 
     /// The last banner the user acted on.
@@ -1621,19 +1484,16 @@ impl StreamView {
         let theme = self.theme.clone();
         let (family, size) = (self.settings.font.family.clone(), self.settings.font_size);
         Some(self.with_banner(reason, |m| {
-            crate::banner::down_banner_body(
+            crate::banner::window_banner_body(
+                id,
                 &theme,
                 family,
                 size,
                 m,
                 cx,
-                move |this: &mut StreamView, c, window, cx| {
-                    if this.banner_id() == Some(id) {
-                        this.on_banner_click(c, window, cx)
-                    }
-                },
+                StreamView::banner_id,
+                StreamView::on_banner_click,
             )
-            .into_any_element()
         }))
     }
 
@@ -1646,52 +1506,25 @@ impl StreamView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ks = &ev.keystroke;
-        let m = ks.modifiers;
-        let esc = ks.key == "escape" && !m.control && !m.alt && !m.platform && !m.shift;
-        if !crate::pane_question::routes(id, self.banner_id()) {
-            cx.stop_propagation();
-            return;
-        }
-        if self.edit_open() {
-            if esc {
-                cx.stop_propagation();
-                self.close_edit(cx);
+        match self.down_state.handle_banner_window_key(
+            id,
+            self.down(),
+            false,
+            self.auto_reconnect.is_counting_down(),
+            ev,
+            cx,
+        ) {
+            BannerWindowKey::CloseEdit => self.close_edit(cx),
+            BannerWindowKey::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
+            BannerWindowKey::SetAside => {
+                cx.emit(StreamEvent::WantsFocus);
+                cx.notify();
             }
-            return;
-        }
-        cx.stop_propagation();
-        if esc && self.auto_reconnect.is_counting_down() {
-            self.cancel_auto_reconnect(cx);
-            return;
-        }
-        if esc && Kind::Disconnected.esc() == crate::pane_question::Esc::NotNow {
-            self.down_state.banner_aside = true;
-            cx.emit(StreamEvent::WantsFocus);
-            cx.notify();
-            return;
-        }
-        let mods = Mods {
-            control: m.control,
-            alt: m.alt,
-            platform: m.platform,
-        };
-        let counts = self.press_gate(cx);
-        if !disconnect::letters_active(self.down(), self.edit_open(), self.reconnecting()) {
-            return;
-        }
-        match disconnect::key_outcome(&ks.key, mods, ev.is_held) {
-            KeyOutcome::Run(a) => {
-                if counts {
-                    self.run_action(a, ks.key.chars().next(), window, cx);
-                }
-            }
-            KeyOutcome::Swallow => {}
-            KeyOutcome::Pass => {
-                if disconnect::enter_reconnects(&ks.key, m.shift, mods, ev.is_held) && counts {
-                    self.ask_reconnect(window, cx);
-                }
-            }
+            BannerWindowKey::RunAction(a, key) => self.run_action(a, key, window, cx),
+            BannerWindowKey::EnterReconnect => self.ask_reconnect(window, cx),
+            BannerWindowKey::CloseReview
+            | BannerWindowKey::PassToField
+            | BannerWindowKey::Swallow => {}
         }
     }
 
@@ -1751,45 +1584,18 @@ impl StreamView {
 
     /// The compact mark in place of a banner the pane is too small for.
     fn question_mark(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .flex()
-            .justify_center()
-            .p_1()
-            .child(
-                div()
-                    .id("question-mark")
-                    .max_w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(R_CONTROL))
-                    .bg(hsla(pal.raised))
-                    .border_2()
-                    .border_color(hsla(pal.warn))
-                    .text_color(hsla(pal.text))
-                    .text_size(px(T_SMALL))
-                    .cursor_pointer()
-                    .child(format!(
-                        "Needs you: {}. Click to answer.",
-                        if self.edit_open() {
-                            Kind::EditRetry
-                        } else {
-                            Kind::Disconnected
-                        }
-                        .short()
-                    ))
-                    .on_click(cx.listener(|this, _e, _w, cx| {
-                        if this.down_state.banner_aside {
-                            this.bring_banner_back(cx);
-                        } else {
-                            cx.emit(StreamEvent::ClaimKeyboard);
-                        }
-                    })),
-            )
-            .into_any_element()
+        let kind = if self.edit_open() {
+            Kind::EditRetry
+        } else {
+            Kind::Disconnected
+        };
+        crate::banner::question_mark(kind, pal, cx, |this, _w, cx| {
+            if this.down_state.banner_aside {
+                this.bring_banner_back(cx);
+            } else {
+                cx.emit(StreamEvent::ClaimKeyboard);
+            }
+        })
     }
 
     fn bar_button(
@@ -2072,58 +1878,68 @@ impl StreamView {
     }
 
     fn notice_bar(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.notices.is_empty() {
-            return None;
-        }
-        let mut col = div()
-            .absolute()
-            .top(px(BAR_HEIGHT))
-            .left_0()
-            .max_w(px(520.0))
-            .min_w_0()
-            .vbox()
-            .gap_1()
-            .p_2();
-        for (i, n) in self.notices.iter().enumerate().rev().take(4) {
-            col = col.child(
-                div()
-                    .id(("notice", i))
-                    .flex()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(R_CONTROL))
-                    .bg(hsla(pal.raised))
-                    .border_1()
-                    .border_color(hsla(pal.warn))
-                    .text_color(hsla(pal.text))
-                    .text_size(px(T_SMALL))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(hsla(pal.accent_fg))
-                            .child("NekoTerm"),
-                    )
-                    .child(div().flex_1().min_w_0().child(n.clone()))
-                    .child(
-                        div()
-                            .id(("notice-x", i))
-                            .cursor_pointer()
-                            .px_1()
-                            .text_color(hsla(pal.text_dim))
-                            .child("\u{00d7}")
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                if i < this.notices.len() {
-                                    this.notices.remove(i);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        Some(col.into_any_element())
+        crate::banner::notice_stack(
+            self.notices
+                .iter()
+                .map(String::as_str)
+                .enumerate()
+                .rev()
+                .take(4),
+            crate::banner::NoticeAnchor::TopLeft(BAR_HEIGHT),
+            Some("NekoTerm"),
+            "notice",
+            "notice-x",
+            pal,
+            cx,
+            |this: &mut StreamView, i, cx| {
+                if i < this.notices.len() {
+                    this.notices.remove(i);
+                }
+                cx.notify();
+            },
+        )
+    }
+}
+
+impl crate::reconnect::AutoReconnectHost for StreamView {
+    fn auto_reconnect(&self) -> &crate::reconnect::AutoReconnect {
+        &self.auto_reconnect
+    }
+
+    fn take_auto_reconnect_due(&mut self, generation: u64, now: Instant) -> bool {
+        self.auto_reconnect.take_due(generation, now)
+    }
+
+    fn clear_auto_reconnect_task(&mut self) {
+        self._auto_reconnect_task = None;
+    }
+
+    fn cancel_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        StreamView::cancel_auto_reconnect(self, cx);
+    }
+
+    fn bound_window(&self) -> Option<gpui::WindowId> {
+        self.bound_window
+    }
+
+    fn auto_reconnect_can_tick(&self) -> bool {
+        self.down() && !self.edit_open()
+    }
+
+    fn auto_reconnect_can_fire(&self) -> bool {
+        self.down() && !self.edit_open() && !self.reconnecting() && self.may_retry()
+    }
+
+    fn trigger_auto_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_reconnect(true, window, cx);
+    }
+
+    fn trigger_auto_reconnect_headless(&mut self, cx: &mut Context<Self>) {
+        self.down_state.answer_banner(self.down());
+        self.down_state.ask(Instant::now());
+        cx.emit(StreamEvent::ReconnectRequested { auto: true });
+        self.repaint_after(disconnect::RECONNECT_WAIT, cx);
+        cx.notify();
     }
 }
 
@@ -2380,7 +2196,9 @@ mod tests {
             g
         });
         cx.update(|w, app| {
-            view.update(app, |v, cx| v.fire_auto_reconnect(gen_id, w, cx));
+            view.update(app, |v, cx| {
+                crate::reconnect::fire_auto_reconnect(v, gen_id, w, cx)
+            });
         });
         assert_eq!(requested.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
@@ -2388,7 +2206,9 @@ mod tests {
         // 2. Disabling ui.auto_reconnect cancels the active countdown cleanly.
         set_auto_reconnect_global(cx, false);
         cx.update(|w, app| {
-            view.update(app, |v, cx| v.fire_auto_reconnect(gen_id, w, cx));
+            view.update(app, |v, cx| {
+                crate::reconnect::fire_auto_reconnect(v, gen_id, w, cx)
+            });
         });
         assert!(!view.read_with(cx, |v, _| v.auto_reconnect.is_counting_down()));
         assert_eq!(requested.load(std::sync::atomic::Ordering::SeqCst), 0);
