@@ -9,6 +9,8 @@
 #[cfg(feature = "ai")]
 pub mod ai;
 pub mod containers;
+#[cfg(feature = "ext-secrets")]
+pub mod ext_secrets;
 #[cfg(feature = "discovery")]
 pub mod host_discovery;
 #[cfg(feature = "inband")]
@@ -35,6 +37,8 @@ pub mod stream;
 pub mod telnet;
 pub mod terminal;
 pub mod tmux_cc;
+#[cfg(any(feature = "discovery", feature = "ext-secrets"))]
+mod tool_io;
 #[cfg(feature = "update")]
 pub mod update;
 pub mod utf8;
@@ -59,6 +63,7 @@ pub const IO_THREAD_STACK: usize = 256 * 1024;
 #[cfg(any(
     feature = "ai",
     feature = "discovery",
+    feature = "ext-secrets",
     feature = "mcp-http",
     feature = "remote-desktop",
     feature = "update"

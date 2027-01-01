@@ -889,6 +889,20 @@ skips on purpose; run `tests/fixture/telnet-fixture.sh stop` afterwards; CI runs
 Throughput numbers:
 `cargo test --release --test stream_bench -- --ignored --nocapture --test-threads 1`.
 
+## External secret managers (`ext-secrets` feature, `src/ext_secrets/`)
+
+`ext_secrets::lookup(&Lookup, &Config, &Cancel)` fetches one password or passphrase from 1Password (`op`), Bitwarden (`bw`), KeePassXC (`keepassxc-cli`), HashiCorp Vault (HTTP, KV 1 and 2) or `pass` (Unix only); `ext_secrets::probe(manager, &Config)` checks that a manager can be used. Both block, so call them off the UI thread.
+
+* Every manager is off by default; while off, nothing is looked for, started or contacted.
+* `Lookup` holds entry names only. Paths, addresses, accounts and tokens are in `Config`, which is this computer's own.
+* No shell, and no secret in any argument. Programs are found in absolute `PATH` folders and the usual install folders; on Windows only `.exe` files are run. A child gets the secret variables of its own tool only (`BW_SESSION` only with `allow_env_session`).
+* Output is capped at 64 KiB. A time-out (60 s for 1Password, 15 s for the others) or a cancel kills the program, on Unix with its process group.
+* A value loses one trailing line ending and nothing else; an empty or multi-line value is refused.
+* Errors are typed (`LookupError`); text from a tool or server is cleaned, short and has the known secrets removed.
+* Not wiped: the HTTP client's and the JSON parser's own copies.
+
+The process runner and the endpoint and agent code are shared with host discovery (`src/tool_io/`). Tests use fake programs and a loopback server; `cargo test -p nekoterm-core --features ext-secrets --lib real_ -- --ignored` runs against an installed `keepassxc-cli` and `pass` with throwaway data.
+
 ## In-band file transfer (`inband` feature)
 
 `nekoterm_core::inband` moves files over a terminal session: the protocols a user starts by running `rz`/`sz`

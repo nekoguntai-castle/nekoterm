@@ -21,13 +21,13 @@ pub mod tailscale;
 pub mod yaml_subset;
 
 use crate::SpawnSpec;
+use crate::tool_io::run::{self, RunError};
+pub use crate::tool_io::text::sanitize_text;
 use std::fmt;
-use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Wall-clock timeout for local discovery commands (Tailscale, WSL, Multipass, Lima).
@@ -279,70 +279,6 @@ impl std::fmt::Display for DiscoveryError {
 
 impl std::error::Error for DiscoveryError {}
 
-/// Strip ANSI escape sequences (CSI/OSC/two-byte ESC), control characters, and
-/// Unicode bidi/zero-width overrides from untrusted CLI output, and cap length.
-pub fn sanitize_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_chars));
-    let mut chars = raw.chars().peekable();
-    let mut count = 0usize;
-
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    // CSI: ESC [ params intermediate final (0x40..=0x7E)
-                    let _ = chars.next();
-                    for ch in chars.by_ref() {
-                        if ('\x40'..='\x7e').contains(&ch) {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                Some(']') => {
-                    // OSC: ESC ] ... BEL or ST (ESC \)
-                    let _ = chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && chars.peek().copied() == Some('\\') {
-                            let _ = chars.next();
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                Some(next) if ('\x40'..='\x5f').contains(&next) => {
-                    let _ = chars.next();
-                    continue;
-                }
-                _ => continue,
-            }
-        }
-        if c.is_control()
-            || matches!(
-                c,
-                '\u{00ad}'
-                    | '\u{061c}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{feff}'
-            )
-        {
-            continue;
-        }
-        if count >= max_chars {
-            break;
-        }
-        out.push(c);
-        count += 1;
-    }
-
-    out.trim().to_string()
-}
-
 /// Validate a hostname or IP address for SSH connections.
 ///
 /// Rejects empty strings, leading `-` (option injection), whitespace, quotes,
@@ -580,120 +516,27 @@ fn discovery_command(program: &str, args: &[&str]) -> Command {
 /// Run a discovery subprocess directly without a shell, enforcing `timeout`,
 /// a 2 MiB stdout cap, a 4 KiB stderr cap, and no blocking `.join()` on timeout.
 pub(crate) fn run_bounded_cmd(program: &str, args: &[&str], timeout: Duration) -> RunOutcome {
-    let mut cmd = discovery_command(program, args);
-
-    let mut child = {
-        let _guard = crate::platform::spawn_lock();
-        match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RunOutcome::NotFound,
-            Err(e) => return RunOutcome::Failed(sanitize_text(&e.to_string(), 200)),
-        }
+    let limits = run::Limits {
+        stdout: MAX_STDOUT_BYTES,
+        stderr: MAX_STDERR_BYTES,
+        timeout,
+        cancel: None,
+        kill_tree: false,
+        thread_name: "host-disc",
     };
-
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return RunOutcome::Failed("missing stdout pipe".into());
+    let out = match run::run(discovery_command(program, args), None, &limits) {
+        Ok(out) => out,
+        Err(RunError::NotFound) => return RunOutcome::NotFound,
+        Err(e) => return RunOutcome::Failed(sanitize_text(&e.to_string(), 200)),
     };
-    let stderr = child.stderr.take();
-
-    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
-    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
-
-    if std::thread::Builder::new()
-        .name("host-disc-stdout".into())
-        .stack_size(crate::IO_THREAD_STACK)
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let mut limited = stdout.take(MAX_STDOUT_BYTES as u64 + 1);
-            let _ = limited.read_to_end(&mut buf);
-            let _ = out_tx.send(buf);
-        })
-        .is_err()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return RunOutcome::Failed("failed to start stdout reader".into());
-    }
-
-    if std::thread::Builder::new()
-        .name("host-disc-stderr".into())
-        .stack_size(crate::IO_THREAD_STACK)
-        .spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut s) = stderr {
-                let mut chunk = [0u8; 1024];
-                loop {
-                    match s.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let rem = MAX_STDERR_BYTES.saturating_sub(buf.len());
-                            if rem > 0 {
-                                buf.extend_from_slice(&chunk[..n.min(rem)]);
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = err_tx.send(buf);
-        })
-        .is_err()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return RunOutcome::Failed("failed to start stderr reader".into());
-    }
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err("command timed out".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(sanitize_text(&e.to_string(), 200));
-            }
-        }
-    };
-
-    let st = match status {
-        Err(why) => {
-            // Do not join pipe reader threads on timeout/error: a grandchild may still hold
-            // stdio open and joining would block indefinitely.
-            return RunOutcome::Failed(why);
-        }
-        Ok(st) => st,
-    };
-
-    let rem = deadline.saturating_duration_since(Instant::now());
-    let Ok(out_bytes) = out_rx.recv_timeout(rem) else {
-        // Grandchild kept stdout open past deadline: abandon reader thread safely.
-        return RunOutcome::Failed("command timed out".into());
-    };
-
-    if out_bytes.len() > MAX_STDOUT_BYTES {
-        return RunOutcome::Failed("output exceeded 2 MiB limit".into());
-    }
-
-    let err_bytes = if !st.success() {
-        let err_rem = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(250));
-        err_rx.recv_timeout(err_rem).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    classify_cmd_result(st.success(), &st.to_string(), out_bytes, &err_bytes)
+    // Copied out so that the result does not keep the whole capped buffer.
+    let out_bytes = out.stdout.to_vec();
+    classify_cmd_result(
+        out.status.success(),
+        &out.status.to_string(),
+        out_bytes,
+        &out.stderr,
+    )
 }
 
 /// Sort discovered hosts deterministically (online first, then case-insensitive name, then id).
@@ -787,6 +630,7 @@ pub fn discover_all(config: &DiscoveryConfig) -> DiscoverySnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn a_cut_list_is_reported_and_an_exact_fit_is_not() {

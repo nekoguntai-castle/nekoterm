@@ -63,6 +63,9 @@ mcp = ["dep:serde", "dep:serde_json"]
 mcp-http = ["mcp", "dep:ureq", "dep:rustls", "dep:zeroize"]
 # Dynamic host discovery (src/host_discovery/): Tailscale, opt-in cloud/inventory providers, local VMs.
 discovery = ["dep:serde", "dep:serde_json", "dep:ureq", "dep:rustls", "dep:zeroize"]
+# Passwords from external secret managers (src/ext_secrets/): 1Password, Bitwarden, KeePassXC and pass through their
+# own command-line tools, HashiCorp Vault over HTTPS. No extra crates.
+ext-secrets = ["dep:serde_json", "dep:ureq", "dep:rustls", "dep:zeroize"]
 
 [dependencies]
 socket2 = { version = "0.6", optional = true, features = ["all"] }
