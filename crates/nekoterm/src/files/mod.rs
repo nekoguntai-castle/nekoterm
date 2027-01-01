@@ -7357,10 +7357,11 @@ impl FilesView {
                 // for the first run does not decide for it.
                 self.answers.end_batch(old.batch);
                 // The retry still belongs to the terminal the first run was started from.
-                let owner = self.flight_batches.get(&old.batch).and_then(|b| b.owner);
+                // None too: a first run with no terminal does not gain one by being retried.
+                let first = self.flight_batches.get(&old.batch).map(|b| b.owner);
                 let batch = self.new_batch(old.route);
-                if let Some(b) = self.flight_batches.get_mut(&batch) {
-                    b.owner = owner.or(b.owner);
+                if let (Some(owner), Some(b)) = (first, self.flight_batches.get_mut(&batch)) {
+                    b.owner = owner;
                 }
                 let row = old.retried(new, batch);
                 self.board.replace(id, row);

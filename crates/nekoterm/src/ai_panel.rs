@@ -5880,18 +5880,68 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     format!("{CONTEXT_CUT_MARKER}{}", &s[start..])
 }
 
+/// Whether the value under `key` is a secret whatever it looks like: a credential's name, or a
+/// `key: value` that the text scrubber redacts.
+fn is_secret_key(key: &str, value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let probe = format!("\"{key}\": \"x\"");
+    match value {
+        Value::Null | Value::Bool(_) => false,
+        _ if scrub_secrets(&probe, None) != probe => true,
+        // A number under a name like `max_tokens` is a count.
+        Value::Number(_) => false,
+        _ => crate::mcp_bridge::policy::is_sensitive_json_key(key),
+    }
+}
+
+/// `value` with its secrets redacted, string by string: scrubbing the serialised text would see
+/// escapes in place of quotes and line ends, and could leave it unreadable. Nothing is cut.
+fn scrub_json(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => Value::String(scrub_secrets(s, None)),
+        Value::Array(items) => Value::Array(items.iter().map(scrub_json).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let v = if is_secret_key(k, v) {
+                        Value::String("[REDACTED]".into())
+                    } else {
+                        scrub_json(v)
+                    };
+                    (scrub_secrets(k, None), v)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// Convert a committed UI message into a secret-scrubbed SQLite record.
 /// Raw attached terminal context is NEVER persisted.
 fn ui_message_to_new_stored(msg: &UiChatMessage) -> NewAiMessage {
+    // Ids and tool names are ours to find the call by: only what was said is scrubbed.
     let tool_calls_json = (!msg.tool_calls.is_empty())
-        .then(|| serde_json::to_string(&msg.tool_calls).ok())
-        .flatten()
-        .map(|s| scrub_secrets(&s, None));
-    let tool_result_json = msg
-        .tool_result
-        .as_ref()
-        .and_then(|tr| serde_json::to_string(&tr.result).ok())
-        .map(|s| scrub_secrets(&s, None));
+        .then(|| {
+            let calls: Vec<AiToolCall> = msg
+                .tool_calls
+                .iter()
+                .map(|c| AiToolCall {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    arguments: scrub_json(&c.arguments),
+                })
+                .collect();
+            serde_json::to_string(&calls).ok()
+        })
+        .flatten();
+    let tool_result_json = msg.tool_result.as_ref().and_then(|tr| {
+        serde_json::to_string(&AiToolResult {
+            content: scrub_secrets(&tr.result.content, None),
+            ..tr.result.clone()
+        })
+        .ok()
+    });
     NewAiMessage {
         role: msg.role.to_string(),
         content: scrub_secrets(&msg.text, None),
@@ -10036,6 +10086,82 @@ mod ui_tests {
 mod pr14_unit_tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    /// What is stored is read back: the calls and results must still be there, without secrets.
+    #[test]
+    fn stored_tool_calls_and_results_reload_scrubbed_and_whole() {
+        let fp = ProviderFingerprint::new(
+            AiProvider::OpenAiCompat,
+            "http://localhost:11434/v1",
+            "llama3.2",
+        );
+        let long = "y".repeat(5000);
+        let call = AiToolCall {
+            id: "call_password_1".into(),
+            name: "ssh_exec".into(),
+            arguments: serde_json::json!({
+                "command": "curl -u \"bob:hunter2\" https://h",
+                "script": "mysql -u root db < f\nmkdir -pv x\nmysql -phunter3",
+                "auth": {"password": "hunter4", "api_key": "hunter5", "session_id": "hunter6"},
+                "pin": {"password": 12345},
+                "max_tokens": 100,
+                "long": long,
+            }),
+        };
+        let result = AiToolResult {
+            tool_call_id: "call_password_1".into(),
+            name: "ssh_exec".into(),
+            content: "$ curl -u \"bob:hunter7\" h\n{\"password\": \"hunter8\"}\ndone".into(),
+            is_error: false,
+        };
+        let store = nekoterm_store::Store::open_in_memory().expect("store");
+        let thread = store
+            .create_ai_thread(
+                "t",
+                "openai_compat",
+                "http://localhost:11434/v1",
+                "llama3.2",
+            )
+            .expect("thread");
+        for msg in [
+            UiChatMessage::assistant_tool_calls("".into(), vec![call.clone()], fp.clone()),
+            UiChatMessage::tool_result(result, "here".into(), "ssh_exec".into(), false, fp),
+        ] {
+            let stored = store
+                .append_ai_message(&thread.id, &ui_message_to_new_stored(&msg))
+                .expect("append");
+            let raw = format!("{:?}{:?}", stored.tool_calls_json, stored.tool_result_json);
+            assert!(!raw.contains("hunter"), "{raw}");
+        }
+        let loaded = store.load_ai_messages(&thread.id, 10).expect("load");
+        let back: Vec<UiChatMessage> = loaded.into_iter().map(stored_message_to_ui).collect();
+
+        let calls = &back[0].tool_calls;
+        assert_eq!(calls.len(), 1, "the call is not lost");
+        assert_eq!(
+            (calls[0].id.as_str(), calls[0].name.as_str()),
+            ("call_password_1", "ssh_exec")
+        );
+        let args = &calls[0].arguments;
+        assert_eq!(args["command"], "curl -u \"bob:[REDACTED]\" https://h");
+        assert_eq!(
+            args["script"],
+            "mysql -u root db < f\nmkdir -pv x\nmysql -p[REDACTED]"
+        );
+        for key in ["password", "api_key", "session_id"] {
+            assert_eq!(args["auth"][key], "[REDACTED]", "{key}");
+        }
+        assert_eq!(args["pin"]["password"], "[REDACTED]");
+        assert_eq!(args["max_tokens"], 100);
+        assert_eq!(args["long"], long.as_str());
+
+        let res = &back[1].tool_result.as_ref().expect("result").result;
+        assert_eq!(res.tool_call_id, "call_password_1");
+        assert_eq!(
+            res.content,
+            "$ curl -u \"bob:[REDACTED]\" h\n{\"password\": \"[REDACTED]\"}\ndone"
+        );
+    }
 
     #[test]
     fn persisted_message_conversion_scrubs_secrets_and_never_keeps_raw_context() {

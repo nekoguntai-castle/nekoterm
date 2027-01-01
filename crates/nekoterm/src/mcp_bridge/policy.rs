@@ -838,7 +838,7 @@ const MAX_AUDIT_LEAF_STRING_BYTES: usize = 1024;
 /// Maximum recursion depth when walking a JSON value for audit sanitization.
 const MAX_AUDIT_JSON_DEPTH: usize = 16;
 
-fn is_sensitive_json_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_json_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     [
         "password",

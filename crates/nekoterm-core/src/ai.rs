@@ -550,6 +550,27 @@ const WRAPPERS: &[&str] = &[
     "else", "elif", "if", "while", "until", "!", "{", "$",
 ];
 
+/// Commands that run another one named among their arguments.
+const RUNNERS: &[&str] = &[
+    "docker",
+    "podman",
+    "docker-compose",
+    "kubectl",
+    "ssh",
+    "xargs",
+];
+
+/// The commands found among a runner's arguments.
+const RUN_BY_RUNNERS: &[&str] = &[
+    "mysql",
+    "mysqldump",
+    "mysqladmin",
+    "mariadb",
+    "mariadb-dump",
+    "curl",
+    "sshpass",
+];
+
 /// Commands after which `--password value` is read as a password (elsewhere it is prose).
 const PASSWORD_COMMANDS: &[&str] = &[
     "mysql",
@@ -644,7 +665,9 @@ fn find_passwords(input: &str, from: usize, to: usize, depth: u8, cuts: &mut Vec
                 } else {
                     Reading::Arguments {
                         name,
-                        path: bare.contains('/'),
+                        // A path to a program, not `docs/usage.md:12:` in a listing.
+                        path: ["/", "./", "../", "~/"].iter().any(|p| bare.starts_with(p))
+                            && !bare.ends_with(':'),
                     }
                 };
             }
@@ -666,6 +689,24 @@ fn find_passwords(input: &str, from: usize, to: usize, depth: u8, cuts: &mut Vec
                     reading = Reading::Command;
                     i -= 1;
                     continue;
+                }
+            }
+            Reading::Arguments { name: runner, .. }
+                if RUNNERS.contains(&runner)
+                    && RUN_BY_RUNNERS.contains(&word.rsplit('/').next().unwrap_or(word)) =>
+            {
+                // `--name mysql` is a name, and `ssh mysql` a host.
+                let previous = i
+                    .checked_sub(2)
+                    .map(|p| &input[tokens[p].start..tokens[p].end])
+                    .unwrap_or("");
+                let value = previous.starts_with('-') && previous != "--";
+                let host = runner == "ssh" && previous.rsplit('/').next() == Some("ssh");
+                if !value && !host {
+                    reading = Reading::Arguments {
+                        name: word.rsplit('/').next().unwrap_or(word),
+                        path: false,
+                    };
                 }
             }
             Reading::Arguments { name, path } => {
@@ -770,11 +811,21 @@ fn find_passwords(input: &str, from: usize, to: usize, depth: u8, cuts: &mut Vec
                 }
             }
         }
+        // `bob@host:~$ ` or `root@db:/# `: a shell prompt, the command follows.
+        if word.ends_with(['$', '#']) && !word.contains(['"', '\'']) {
+            reading = Reading::Command;
+        }
         // A quoted stretch may be a command of its own: `ssh h '...'`, `sh -c "..."`.
         if depth < 3 {
             let bytes = &input.as_bytes()[..end];
             let mut at = start;
             while at < end {
+                // An escaped quote opens nothing; looking for its partner each time would
+                // take quadratic time.
+                if bytes[at] == b'\\' {
+                    at += 2;
+                    continue;
+                }
                 if matches!(bytes[at], b'"' | b'\'')
                     && let Some(close) = closing_quote(bytes, at)
                 {
@@ -4015,6 +4066,41 @@ dir /b
                 "./deploy --password [REDACTED] run",
             ),
             (
+                "bob@host:~$ mysql -phunter2",
+                "bob@host:~$ mysql -p[REDACTED]",
+            ),
+            (
+                "root@db:/# mysql -phunter2",
+                "root@db:/# mysql -p[REDACTED]",
+            ),
+            (
+                "[bob@h ~]$ curl -u bob:hunter2 https://h",
+                "[bob@h ~]$ curl -u bob:[REDACTED] https://h",
+            ),
+            (
+                "docker exec db mysql -phunter2",
+                "docker exec db mysql -p[REDACTED]",
+            ),
+            (
+                "docker exec -it mysql mysql -uroot -phunter2",
+                "docker exec -it mysql mysql -uroot -p[REDACTED]",
+            ),
+            ("ssh host mysql -phunter2", "ssh host mysql -p[REDACTED]"),
+            (
+                "ssh h \"docker exec db mysql -phunter2\"",
+                "ssh h \"docker exec db mysql -p[REDACTED]\"",
+            ),
+            (
+                "kubectl exec p -- mysql -phunter2",
+                "kubectl exec p -- mysql -p[REDACTED]",
+            ),
+            ("xargs mysql -phunter2", "xargs mysql -p[REDACTED]"),
+            (
+                "./bin/tool --password hunter2",
+                "./bin/tool --password [REDACTED]",
+            ),
+            ("~/tool --password hunter2", "~/tool --password [REDACTED]"),
+            (
                 "git clone https://bob:hunter2@h/r.git",
                 "git clone https://bob:[REDACTED]@h/r.git",
             ),
@@ -4082,6 +4168,11 @@ dir /b
             "mysql --password 2>/dev/null",
             "mysql --password $(cat f)",
             "the --password option is required",
+            "docs/usage.md:12: the --password option is required",
+            "/etc/app.conf:3: the --password option is required",
+            "docker stop mysql",
+            "docker run -u 1000:1000 curlimages/curl",
+            "ssh -t mysql",
             "Use --password <value> to set it.",
             "docker run --name mysql -p3306:3306 mysql:8",
             "ssh mysql -p2222",
@@ -4106,8 +4197,14 @@ dir /b
             "'".repeat(100_001),
             "\"a ".repeat(50_000),
             "$(".repeat(50_000),
+            "\\\"".repeat(50_000),
+            "{\\\"a\\\":1,".repeat(50_000),
         ] {
+            let started = std::time::Instant::now();
             assert_eq!(scrub_secrets(&text, None), text);
+            // Linear work takes milliseconds even unoptimised; quadratic takes minutes.
+            let took = started.elapsed();
+            assert!(took.as_secs() < 10, "{took:?} for {} bytes", text.len());
         }
     }
 }
