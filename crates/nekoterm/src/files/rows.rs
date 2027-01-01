@@ -4,16 +4,18 @@
 use super::FilesView;
 use super::drag::Item;
 use super::drag::Place;
-use super::model::{Layout, Listing, Mods, Selection, format_size};
+use super::model::{Layout, Listing, Mods, Selection, SortKey, SortSpec, format_size};
 use crate::ui::flex::LayoutExt;
 use crate::ui::palette::{Palette, hsla};
 use crate::ui::scale::{R_CONTROL, T_BODY, T_CAPTION, T_SMALL};
+use crate::ui::text_field::TextField;
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, WeakEntity, Window,
-    div, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
 use nekoterm_core::ssh::sftp::FileType;
+use std::cell::Cell;
 use std::rc::Rc;
 
 pub const ROW_H: f32 = 24.0;
@@ -530,9 +532,252 @@ pub fn crumb_line(
     }
 }
 
+/// Shared keyboard actions for file list views (`FilesView` and `LocalView`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKeyAction {
+    Move {
+        to: usize,
+        extend: bool,
+    },
+    /// Navigation key pressed on an empty list: stop propagation without moving.
+    Consume,
+    Open,
+    GoUp,
+    Refresh,
+    Rename,
+    NewFolder,
+    Delete,
+    SelectAll,
+    FocusFilter,
+    EditPath,
+    Escape,
+    TypeFind(char),
+    Unhandled,
+}
+
+/// Classify a keydown event for a file list, using the current OS accelerator rules.
+pub fn classify_list_key(
+    ev: &KeyDownEvent,
+    cur: Option<usize>,
+    len: usize,
+    page: usize,
+) -> ListKeyAction {
+    classify_list_key_for_os(ev, cur, len, page, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn classify_list_key_for_os(
+    ev: &KeyDownEvent,
+    cur: Option<usize>,
+    len: usize,
+    page: usize,
+    macos: bool,
+) -> ListKeyAction {
+    let ks = &ev.keystroke;
+    let m = ks.modifiers;
+    let accel = if macos {
+        (m.control ^ m.platform) && !m.alt && !m.shift
+    } else {
+        m.control && !m.platform && !m.alt && !m.shift
+    };
+    let key = ks.key.as_str();
+    if m.platform {
+        return if accel {
+            match key {
+                "a" => ListKeyAction::SelectAll,
+                "f" => ListKeyAction::FocusFilter,
+                "l" => ListKeyAction::EditPath,
+                _ => ListKeyAction::Unhandled,
+            }
+        } else {
+            ListKeyAction::Unhandled
+        };
+    }
+    match key {
+        "down" | "up" | "home" | "end" | "pagedown" | "pageup" if !m.control && !m.alt => {
+            if len > 0 {
+                let to = match key {
+                    "down" => cur.map_or(0, |i| (i + 1).min(len - 1)),
+                    "up" => cur.map_or(len - 1, |i| i.saturating_sub(1)),
+                    "home" => 0,
+                    "end" => len - 1,
+                    "pagedown" => cur.map_or(0, |i| (i + page).min(len - 1)),
+                    _ => cur.map_or(0, |i| i.saturating_sub(page)),
+                };
+                ListKeyAction::Move {
+                    to,
+                    extend: m.shift,
+                }
+            } else {
+                ListKeyAction::Consume
+            }
+        }
+        "enter" if !m.control && !m.alt => ListKeyAction::Open,
+        "backspace" if !m.control && !m.alt => ListKeyAction::GoUp,
+        "f5" => ListKeyAction::Refresh,
+        "f2" if !m.control && !m.alt && !m.shift => ListKeyAction::Rename,
+        "f7" if !m.control && !m.alt && !m.shift => ListKeyAction::NewFolder,
+        "delete" if !m.control && !m.alt && !m.shift => ListKeyAction::Delete,
+        "a" if accel => ListKeyAction::SelectAll,
+        "f" if accel => ListKeyAction::FocusFilter,
+        "l" if accel => ListKeyAction::EditPath,
+        "escape" => ListKeyAction::Escape,
+        _ => {
+            let ch = ks
+                .key_char
+                .as_deref()
+                .and_then(|s| s.chars().next())
+                .filter(|c| !c.is_control() && !m.control && !m.alt && !m.platform);
+            match ch {
+                Some(c) => ListKeyAction::TypeFind(c),
+                None => ListKeyAction::Unhandled,
+            }
+        }
+    }
+}
+
+/// Sortable column header shared by `FilesView` and `LocalView`.
+pub fn header_cell(
+    id: &'static str,
+    label: &str,
+    key: SortKey,
+    sort: SortSpec,
+    width: Option<f32>,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let arrow = match (sort.key == key, sort.descending) {
+        (true, true) => " \u{25BE}",
+        (true, false) => " \u{25B4}",
+        _ => "",
+    };
+    let mut c = div()
+        .id(id)
+        .flex_none()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .cursor_pointer()
+        .text_size(px(T_CAPTION))
+        .text_color(hsla(p.text_dim))
+        .child(format!("{label}{arrow}"))
+        .on_click(on_click);
+    c = match width {
+        Some(w) => c.w(px(w)),
+        None => c.flex_1().min_w(px(0.0)),
+    };
+    // Sizes line up on their right edge.
+    if key == SortKey::Size {
+        c = c.flex().justify_end();
+    }
+    c.into_any_element()
+}
+
+/// Format the item-count summary shown in the status bar of both `FilesView` and `LocalView`.
+pub fn format_listing_counts(listing: &Listing, picked: usize) -> String {
+    let mut s = format!(
+        "{} item{}",
+        listing.len(),
+        super::plural(listing.len() as u64)
+    );
+    if !listing.filter().is_empty() {
+        s.push_str(" matching the filter");
+    }
+    if listing.hidden_count() > 0 {
+        s.push_str(&format!(" ({} hidden)", listing.hidden_count()));
+    }
+    if picked > 0 {
+        s.push_str(&format!(", {picked} selected"));
+    }
+    s
+}
+
+/// Measure a view's painted width into `cell` and schedule a deferred `cx.notify()` only when it
+/// moves by more than 1 px (avoiding redundant redraws).
+pub fn width_measure_canvas<V: 'static>(
+    cell: Rc<Cell<f32>>,
+    entity: WeakEntity<V>,
+) -> impl IntoElement {
+    gpui::canvas(
+        move |b, window, cx| {
+            let w = f32::from(b.size.width);
+            if (cell.get() - w).abs() > 1.0 {
+                cell.set(w);
+                let entity = entity.clone();
+                window.defer(cx, move |_w, cx| {
+                    let _ = entity.update(cx, |_, cx| cx.notify());
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+}
+
+/// One-line docked browser head: switches between clickable breadcrumbs, the path field while
+/// `editing_path` is set, and the filter box while it is focused or non-empty.
+#[allow(clippy::too_many_arguments)]
+pub fn docked_head<T: Clone + 'static>(
+    id: &'static str,
+    base_label: String,
+    colour: nekoterm_store::Color,
+    active: bool,
+    editing_path: bool,
+    path_field: &Entity<TextField>,
+    filter_field: &Entity<TextField>,
+    parts: Vec<Crumb<T>>,
+    on_crumb: impl Fn(T, &mut Window, &mut App) + 'static,
+    on_edit: impl Fn(&mut Window, &mut App) + 'static,
+    close: Option<CrumbFn>,
+    p: &Palette,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    let filter_focused = filter_field.read(cx).focus_handle(cx).is_focused(window);
+    let filtering = filter_focused || !filter_field.read(cx).text().is_empty();
+    let field: Option<AnyElement> = if editing_path {
+        Some(path_field.clone().into_any_element())
+    } else if filtering {
+        Some(filter_field.clone().into_any_element())
+    } else {
+        None
+    };
+    let on_crumb = Rc::new(on_crumb);
+    let crumbs = elide(parts, 2)
+        .into_iter()
+        .map(|c| {
+            let (to, go) = (c.to, on_crumb.clone());
+            Crumb {
+                text: c.text,
+                to: Rc::new(move |w: &mut Window, cx: &mut App| go(to.clone(), w, cx)) as CrumbFn,
+            }
+        })
+        .collect();
+    let label = if filtering && !editing_path {
+        format!("{base_label} \u{b7} filter")
+    } else {
+        base_label
+    };
+    crumb_line(
+        id, label, colour, active, crumbs, field, on_edit, close, p, window,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::model::FileEntry;
+    use gpui::{Keystroke, Modifiers};
+
+    fn key_event(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.into(),
+                key_char: key_char.map(Into::into),
+            },
+            is_held: false,
+        }
+    }
 
     fn parts(n: usize) -> Vec<Crumb<usize>> {
         (0..n)
@@ -569,5 +814,260 @@ mod tests {
         // The dots lead to the last folder they hide.
         assert_eq!(e[1].to, 4);
         assert_eq!(e[2].to, 5);
+    }
+
+    #[test]
+    fn classify_list_key_accel_matches_macos_and_non_macos_rules() {
+        let ctrl = Modifiers::control();
+        let cmd = Modifiers::command();
+        let ctrl_cmd = Modifiers {
+            control: true,
+            platform: true,
+            ..Modifiers::none()
+        };
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+        let cmd_shift = Modifiers {
+            platform: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+
+        // Non-macOS: Ctrl is accel; Platform (Cmd/Super) never triggers list shortcuts.
+        assert_eq!(
+            classify_list_key_for_os(&key_event("a", Some("a"), ctrl), Some(0), 5, 10, false),
+            ListKeyAction::SelectAll
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("f", Some("f"), ctrl), Some(0), 5, 10, false),
+            ListKeyAction::FocusFilter
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("l", Some("l"), ctrl), Some(0), 5, 10, false),
+            ListKeyAction::EditPath
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("a", Some("a"), cmd), Some(0), 5, 10, false),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("f", Some("f"), cmd), Some(0), 5, 10, false),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("l", Some("l"), cmd), Some(0), 5, 10, false),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key_for_os(
+                &key_event("a", Some("a"), ctrl_shift),
+                Some(0),
+                5,
+                10,
+                false
+            ),
+            ListKeyAction::Unhandled
+        );
+
+        // macOS: either Cmd or Ctrl (XOR) is accel for a/f/l, but Cmd+other stays unhandled.
+        assert_eq!(
+            classify_list_key_for_os(&key_event("a", Some("a"), cmd), Some(0), 5, 10, true),
+            ListKeyAction::SelectAll
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("f", Some("f"), cmd), Some(0), 5, 10, true),
+            ListKeyAction::FocusFilter
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("l", Some("l"), cmd), Some(0), 5, 10, true),
+            ListKeyAction::EditPath
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("a", Some("a"), ctrl), Some(0), 5, 10, true),
+            ListKeyAction::SelectAll
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("a", Some("a"), ctrl_cmd), Some(0), 5, 10, true),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("a", Some("a"), cmd_shift), Some(0), 5, 10, true),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("k", Some("k"), cmd), Some(0), 5, 10, true),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key_for_os(&key_event("down", None, cmd), Some(0), 5, 10, true),
+            ListKeyAction::Unhandled
+        );
+    }
+
+    #[test]
+    fn classify_list_key_moves_extends_and_handles_empty_lists() {
+        let none = Modifiers::none();
+        let shift = Modifiers::shift();
+        let ctrl = Modifiers::control();
+
+        assert_eq!(
+            classify_list_key(&key_event("down", None, none), None, 5, 3),
+            ListKeyAction::Move {
+                to: 0,
+                extend: false
+            }
+        );
+        assert_eq!(
+            classify_list_key(&key_event("up", None, none), None, 5, 3),
+            ListKeyAction::Move {
+                to: 4,
+                extend: false
+            }
+        );
+        assert_eq!(
+            classify_list_key(&key_event("down", None, shift), Some(1), 5, 3),
+            ListKeyAction::Move {
+                to: 2,
+                extend: true
+            }
+        );
+        assert_eq!(
+            classify_list_key(&key_event("pagedown", None, shift), Some(2), 5, 3),
+            ListKeyAction::Move {
+                to: 4,
+                extend: true
+            }
+        );
+        assert_eq!(
+            classify_list_key(&key_event("pageup", None, none), Some(1), 5, 3),
+            ListKeyAction::Move {
+                to: 0,
+                extend: false
+            }
+        );
+        assert_eq!(
+            classify_list_key(&key_event("home", None, shift), Some(3), 5, 3),
+            ListKeyAction::Move {
+                to: 0,
+                extend: true
+            }
+        );
+        assert_eq!(
+            classify_list_key(&key_event("end", None, none), Some(1), 5, 3),
+            ListKeyAction::Move {
+                to: 4,
+                extend: false
+            }
+        );
+        assert_eq!(
+            classify_list_key(&key_event("down", None, none), None, 0, 10),
+            ListKeyAction::Consume
+        );
+        assert_eq!(
+            classify_list_key(&key_event("down", None, ctrl), Some(0), 5, 10),
+            ListKeyAction::Unhandled
+        );
+    }
+
+    #[test]
+    fn classify_list_key_covers_commands_and_type_to_find() {
+        let none = Modifiers::none();
+        let shift = Modifiers::shift();
+        let ctrl = Modifiers::control();
+
+        assert_eq!(
+            classify_list_key(&key_event("enter", None, none), Some(0), 3, 10),
+            ListKeyAction::Open
+        );
+        assert_eq!(
+            classify_list_key(&key_event("backspace", None, none), Some(0), 3, 10),
+            ListKeyAction::GoUp
+        );
+        assert_eq!(
+            classify_list_key(&key_event("f5", None, none), Some(0), 3, 10),
+            ListKeyAction::Refresh
+        );
+        assert_eq!(
+            classify_list_key(&key_event("f2", None, none), Some(0), 3, 10),
+            ListKeyAction::Rename
+        );
+        assert_eq!(
+            classify_list_key(&key_event("f2", None, ctrl), Some(0), 3, 10),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key(&key_event("f7", None, none), Some(0), 3, 10),
+            ListKeyAction::NewFolder
+        );
+        assert_eq!(
+            classify_list_key(&key_event("delete", None, none), Some(0), 3, 10),
+            ListKeyAction::Delete
+        );
+        assert_eq!(
+            classify_list_key(&key_event("delete", None, shift), Some(0), 3, 10),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key(&key_event("escape", None, none), Some(0), 3, 10),
+            ListKeyAction::Escape
+        );
+        assert_eq!(
+            classify_list_key(&key_event("r", Some("r"), none), Some(0), 3, 10),
+            ListKeyAction::TypeFind('r')
+        );
+        assert_eq!(
+            classify_list_key(&key_event("r", Some("R"), shift), Some(0), 3, 10),
+            ListKeyAction::TypeFind('R')
+        );
+        assert_eq!(
+            classify_list_key(&key_event("r", Some("\u{0012}"), none), Some(0), 3, 10),
+            ListKeyAction::Unhandled
+        );
+        assert_eq!(
+            classify_list_key(&key_event("r", Some("r"), ctrl), Some(0), 3, 10),
+            ListKeyAction::Unhandled
+        );
+    }
+
+    #[test]
+    fn format_listing_counts_formats_singular_plural_filter_hidden_and_selected() {
+        let mut listing = Listing::default();
+        assert_eq!(format_listing_counts(&listing, 0), "0 items");
+
+        let gn = listing.begin(false);
+        listing.batch(
+            gn,
+            vec![
+                FileEntry::new(b"alpha.txt".to_vec(), FileType::File, None, None, None),
+                FileEntry::new(b"beta.txt".to_vec(), FileType::File, None, None, None),
+                FileEntry::new(b".alpha_secret".to_vec(), FileType::File, None, None, None),
+            ],
+        );
+        listing.finish(gn, 0);
+
+        assert_eq!(format_listing_counts(&listing, 0), "2 items (1 hidden)");
+        assert_eq!(
+            format_listing_counts(&listing, 2),
+            "2 items (1 hidden), 2 selected"
+        );
+
+        listing.set_filter("alpha");
+        assert_eq!(
+            format_listing_counts(&listing, 1),
+            "1 item matching the filter (1 hidden), 1 selected"
+        );
+
+        listing.set_filter("beta");
+        assert_eq!(
+            format_listing_counts(&listing, 0),
+            "1 item matching the filter"
+        );
+
+        listing.set_show_hidden(true);
+        listing.set_filter("");
+        assert_eq!(format_listing_counts(&listing, 0), "3 items");
     }
 }

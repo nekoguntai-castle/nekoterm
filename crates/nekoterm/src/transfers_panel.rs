@@ -21,14 +21,13 @@ use nekoterm_store::TransferStatus;
 use crate::root::Root;
 use crate::transfers_data::TransfersData;
 use crate::transfers_view::{
-    HistoryView, RowAction, TransferFilter, UnifiedTransferRow, action_key, detail_line,
-    history_counts, history_list, is_orphan, more_text, panel_detail_line, progress_fraction,
-    small_btn, status_color,
+    HistoryView, RowAction, SmallBtnStyle, TransferFilter, UnifiedRowView, UnifiedTransferRow,
+    history_counts, history_list, is_orphan, ledger_error_banner, more_text, progress_fraction,
+    render_unified_transfer_row, small_btn, status_color, unified_row_tooltip,
 };
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{SCROLLBAR_GUTTER, list_thumb_overlay, sync_list_state_keys};
 use crate::ui::palette::{self, Palette, hsla, text_on};
-use crate::ui::tooltip::chrome_tooltip;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransfersEvent {
@@ -277,9 +276,9 @@ impl TransfersPanel {
         );
         if can_clear {
             second = second.child(small_btn(
-                ("tp-clear", 0),
+                ("tp-clear", 0u64),
                 crate::files::CLEAR_FINISHED_LABEL,
-                false,
+                SmallBtnStyle::Secondary,
                 p,
                 cx.listener(|this, _e, _w, cx| {
                     this.data.update(cx, |d, cx| d.clear_finished(cx));
@@ -350,104 +349,41 @@ impl TransfersPanel {
         } else {
             status_color(row.status, p)
         };
-        let mut actions = div().hbox_center().gap(px(3.0)).flex_none();
         let offered = data.read(cx).actions_of(row);
-        for action in offered {
-            let row = row.clone();
-            let data_act = data.clone();
-            actions = actions.child(small_btn(
-                ("tp-action", action_key(&row.id, action)),
-                action.label(),
-                action.is_primary(),
-                p,
-                move |_e, window, cx| {
-                    data_act.update(cx, |d, cx| d.perform(action, &row, window, cx));
-                },
-            ));
-        }
-        let first = div()
-            .hbox_center()
-            .gap(px(4.0))
-            .w_full()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(hsla(color))
-                    .text_size(px(12.0))
-                    .child(row.direction.arrow()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text))
-                    .child(row.name.clone()),
-            )
-            .child(actions);
-        let mut col = div().vbox().gap(px(2.0)).w_full().child(first);
-        if matches!(
-            row.status,
-            TransferStatus::Active | TransferStatus::Paused | TransferStatus::Interrupted
-        ) && let Some(frac) = progress_fraction(row)
-        {
-            col = col.child(
-                div()
-                    .w_full()
-                    .h(px(3.0))
-                    .rounded(px(2.0))
-                    .bg(hsla(p.border))
-                    .overflow_hidden()
-                    .child(div().h_full().w(gpui::relative(frac)).bg(hsla(color))),
-            );
-        }
-        col = col.child(
-            div()
-                .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(T_CAPTION))
-                .text_color(if row.status == TransferStatus::Failed {
-                    hsla(p.danger)
-                } else {
-                    hsla(p.text_dim)
-                })
-                .child(panel_detail_line(row)),
-        );
-        // The whole of it, for what the ellipsis cuts off.
-        let mut tip = row.name.clone();
-        if !row.host_label.is_empty() {
-            tip.push('\n');
-            tip.push_str(&row.host_label);
-        }
-        tip.push('\n');
-        tip.push_str(&detail_line(row));
+        let r_act = row.clone();
+        let data = data.clone();
         let me_click = me.clone();
-        let mut el = div()
-            .id(("tp-row", idx))
-            .w_full()
-            .pl(px(8.0))
-            .pr(px(SCROLLBAR_GUTTER))
-            .py(px(5.0))
-            .border_b_1()
-            .border_color(hsla(p.border))
-            .tooltip(chrome_tooltip(tip, *p))
-            .on_click(move |_e, window, cx| {
+        render_unified_transfer_row(
+            row,
+            UnifiedRowView {
+                row_id: ("tp-row", idx).into(),
+                debug_selector: None,
+                action_prefix: "tp-action",
+                color,
+                show_progress: matches!(
+                    row.status,
+                    TransferStatus::Active | TransferStatus::Paused | TransferStatus::Interrupted
+                ),
+                tooltip: unified_row_tooltip(row, false),
+                selected,
+                border_top: false,
+                py: 5.0,
+                right_pad: SCROLLBAR_GUTTER,
+            },
+            offered,
+            move |action, window, cx| {
+                data.update(cx, |d, cx| d.perform(action, &r_act, window, cx))
+            },
+            None,
+            Some(Box::new(move |_e, window, cx| {
                 me_click.update(cx, |this, cx| {
                     window.focus(&this.focus);
                     this.selected = Some(pos);
                     cx.notify();
                 });
-            })
-            .child(col);
-        if selected {
-            el = el.bg(hsla(p.selected));
-        }
-        el.into_any_element()
+            })),
+            p,
+        )
     }
 }
 
@@ -541,15 +477,10 @@ impl Render for TransfersPanel {
             // chrome is see-through, so the two do not add up (a window of its own fills it solid).
             .bg(p.chrome_inner(p.panel))
             .child(self.header(&p, cx))
-            .children(crate::lasting_status::ledger_line(cx).map(|line| {
-                div()
-                    .id("history-ledger-write-failed")
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.danger))
-                    .child(line)
-            }))
+            .children(
+                crate::lasting_status::ledger_line(cx)
+                    .map(|line| ledger_error_banner("history-ledger-write-failed", line, &p)),
+            )
             .child(list_area);
         if focused {
             root = root.border_1().border_color(hsla(p.accent));

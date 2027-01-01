@@ -35,6 +35,7 @@ pub mod rows;
 
 use crate::app::{AppRequest, ConfirmSpec, DialogKind, PromptSpec};
 use crate::transfer_strip::StripRoute;
+use crate::transfers_view::{SmallBtnStyle, ledger_error_banner, small_btn, transfer_progress_bar};
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{scroll_to, virtual_list};
 use crate::ui::palette::{self, Palette, hsla};
@@ -3003,105 +3004,59 @@ impl FilesView {
         }
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        let accel = if cfg!(target_os = "macos") {
-            (m.control ^ m.platform) && !m.alt && !m.shift
-        } else {
-            m.control && !m.platform && !m.alt && !m.shift
-        };
-        let key = ks.key.as_str();
-        if m.platform {
-            let handled = if accel {
-                match key {
-                    "a" => {
-                        self.sel.select_all(&self.listing);
-                        cx.notify();
-                        true
-                    }
-                    "f" => {
-                        self.bar(BarAction::Filter, window, cx);
-                        true
-                    }
-                    "l" => {
-                        self.bar(BarAction::EditPath, window, cx);
-                        true
-                    }
-                    _ => false,
+        if !m.platform {
+            match ks.key.as_str() {
+                "d" if m.control && !m.alt && !m.shift => {
+                    self.download_selected(cx);
+                    cx.stop_propagation();
+                    return;
                 }
-            } else {
-                false
-            };
-            if handled {
-                cx.stop_propagation();
+                "u" if m.control && !m.alt && !m.shift => {
+                    self.upload_files_picker(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                k if preview::space_toggles_preview(
+                    k,
+                    self.find.is_active(Instant::now()),
+                    m.control,
+                    m.alt,
+                    m.platform,
+                    m.shift,
+                ) =>
+                {
+                    self.toggle_preview(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
             }
-            return;
         }
         let len = self.listing.len();
         let cur = self.sel.cursor_row(&self.listing);
-        let page = 10usize;
-        let handled = match key {
-            "down" | "up" | "home" | "end" | "pagedown" | "pageup" if !m.control && !m.alt => {
-                if len > 0 {
-                    let to = match key {
-                        "down" => cur.map_or(0, |i| (i + 1).min(len - 1)),
-                        "up" => cur.map_or(len - 1, |i| i.saturating_sub(1)),
-                        "home" => 0,
-                        "end" => len - 1,
-                        "pagedown" => cur.map_or(0, |i| (i + page).min(len - 1)),
-                        _ => cur.map_or(0, |i| i.saturating_sub(page)),
-                    };
-                    self.find.reset();
-                    self.move_cursor(to, m.shift, cx);
-                }
-                true
+        match rows::classify_list_key(ev, cur, len, 10) {
+            rows::ListKeyAction::Move { to, extend } => {
+                self.find.reset();
+                self.move_cursor(to, extend, cx);
             }
-            "enter" if !m.control && !m.alt => {
+            rows::ListKeyAction::Consume => {}
+            rows::ListKeyAction::Open => {
                 if let Some(c) = self.sel.target_row(&self.listing, None) {
                     self.open_row(c, cx);
                 }
-                true
             }
-            "backspace" if !m.control && !m.alt => {
-                self.go_up(cx);
-                true
-            }
-            "f5" => {
-                self.refresh(cx);
-                true
-            }
-            "f2" => {
-                self.rename_prompt(cx);
-                true
-            }
-            "f7" => {
-                self.new_folder_prompt(cx);
-                true
-            }
-            "d" if m.control && !m.alt && !m.shift => {
-                self.download_selected(cx);
-                true
-            }
-            "u" if m.control && !m.alt && !m.shift => {
-                self.upload_files_picker(cx);
-                true
-            }
-            "delete" => {
-                self.delete_prompt(cx);
-                true
-            }
-            "a" if accel => {
+            rows::ListKeyAction::GoUp => self.go_up(cx),
+            rows::ListKeyAction::Refresh => self.refresh(cx),
+            rows::ListKeyAction::Rename => self.rename_prompt(cx),
+            rows::ListKeyAction::NewFolder => self.new_folder_prompt(cx),
+            rows::ListKeyAction::Delete => self.delete_prompt(cx),
+            rows::ListKeyAction::SelectAll => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
-                true
             }
-            "f" if accel => {
-                self.bar(BarAction::Filter, window, cx);
-                true
-            }
-            "l" if accel => {
-                self.bar(BarAction::EditPath, window, cx);
-                true
-            }
-            "escape" => {
+            rows::ListKeyAction::FocusFilter => self.bar(BarAction::Filter, window, cx),
+            rows::ListKeyAction::EditPath => self.bar(BarAction::EditPath, window, cx),
+            rows::ListKeyAction::Escape => {
                 match preview::resolve_escape_action(
                     self.listing.state == LoadState::Loading,
                     self.delete.is_some(),
@@ -3119,45 +3074,17 @@ impl FilesView {
                     }
                     preview::EscapeAction::Leave => cx.emit(FilesEvent::Leave),
                 }
-                true
             }
-            k if preview::space_toggles_preview(
-                k,
-                self.find.is_active(Instant::now()),
-                m.control,
-                m.alt,
-                m.platform,
-                m.shift,
-            ) =>
-            {
-                self.toggle_preview(cx);
-                true
-            }
-            _ => {
-                // Type to find: a printable character with no chord modifier.
-                let ch = ks
-                    .key_char
-                    .as_deref()
-                    .and_then(|s| s.chars().next())
-                    .filter(|c| !c.is_control() && !m.control && !m.alt && !m.platform);
-                match ch {
-                    Some(c) => {
-                        self.find.push(c, Instant::now());
-                        let from = cur;
-                        let l = &self.listing;
-                        let hit = self.find.find(from, len, |r| l.at(r).map(FileEntry::fold));
-                        if let Some(r) = hit {
-                            self.move_cursor(r, false, cx);
-                        }
-                        true
-                    }
-                    None => false,
+            rows::ListKeyAction::TypeFind(c) => {
+                self.find.push(c, Instant::now());
+                let l = &self.listing;
+                if let Some(r) = self.find.find(cur, len, |r| l.at(r).map(FileEntry::fold)) {
+                    self.move_cursor(r, false, cx);
                 }
             }
-        };
-        if handled {
-            cx.stop_propagation();
+            rows::ListKeyAction::Unhandled => return,
         }
+        cx.stop_propagation();
     }
 
     // ------------------------------------------------------------ operations
@@ -5476,10 +5403,10 @@ impl FilesView {
                                 == edit::EditState::NotUploaded(edit::UnsentReason::ProdLocked)
                         })
                         .then(|| {
-                            self.small_button(
+                            small_btn(
                                 "files-upload-prod",
                                 "Upload to Production...",
-                                true,
+                                SmallBtnStyle::Toolbar(true),
                                 p,
                                 cx.listener(|this, _e: &ClickEvent, _w, cx| {
                                     this.ask_first_held_edit(cx);
@@ -5487,10 +5414,10 @@ impl FilesView {
                             )
                         }),
                 )
-                .child(self.small_button(
+                .child(small_btn(
                     "files-stop-editing",
                     "Stop editing",
-                    true,
+                    SmallBtnStyle::Toolbar(true),
                     p,
                     cx.listener(|this, _e: &ClickEvent, _w, cx| {
                         this.stop_editing_clicked(cx);
@@ -6829,40 +6756,6 @@ impl FilesView {
 
     // ------------------------------------------------------------ drawing
 
-    fn small_button(
-        &self,
-        id: impl Into<gpui::ElementId>,
-        label: impl Into<gpui::SharedString>,
-        enabled: bool,
-        p: &Palette,
-        on: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
-        let mut b = div()
-            .id(id)
-            .px(px(7.0))
-            .h(px(22.0))
-            .flex_none()
-            .whitespace_nowrap()
-            .flex_items_center()
-            .rounded(px(R_CONTROL))
-            .border_1()
-            .border_color(hsla(p.border))
-            .bg(hsla(p.raised))
-            .text_size(px(T_SMALL))
-            .text_color(hsla(if enabled { p.text } else { p.text_dim }))
-            .child(label.into());
-        if enabled {
-            let hover = p.hover;
-            b = b
-                .cursor_pointer()
-                .hover(move |s| s.bg(hsla(hover)))
-                .on_click(on);
-        } else {
-            b = b.opacity(0.55);
-        }
-        b
-    }
-
     pub(super) fn resolve_drag(
         &self,
         anchor_raw: &[u8],
@@ -6965,37 +6858,19 @@ impl FilesView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let s = self.listing.sort();
-        let arrow = if s.key == key {
-            if s.descending {
-                " \u{25BE}"
-            } else {
-                " \u{25B4}"
-            }
-        } else {
-            ""
-        };
-        let mut c = div()
-            .id(id)
-            .flex_none()
-            .cursor_pointer()
-            .text_size(px(T_CAPTION))
-            .text_color(hsla(p.text_dim))
-            .child(format!("{label}{arrow}"))
-            .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+        rows::header_cell(
+            id,
+            label,
+            key,
+            self.listing.sort(),
+            width,
+            p,
+            cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                 let next = this.listing.sort().toggled(key);
                 this.listing.set_sort(next);
                 cx.notify();
-            }));
-        c = match width {
-            Some(w) => c.w(px(w)),
-            None => c.flex_1().min_w(px(0.0)),
-        };
-        // Sizes line up on their right edge.
-        if key == SortKey::Size {
-            c = c.flex().justify_end();
-        }
-        c.into_any_element()
+            }),
+        )
     }
 
     /// The docked view's one path line: the server's name in the remote colour, then the path
@@ -7008,19 +6883,6 @@ impl FilesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let filter_focused = self
-            .filter_field
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let filtering = filter_focused || !self.filter_field.read(cx).text().is_empty();
-        let field: Option<AnyElement> = if self.editing_path {
-            Some(self.path_field.clone().into_any_element())
-        } else if filtering {
-            Some(self.filter_field.clone().into_any_element())
-        } else {
-            None
-        };
         let parts: Vec<rows::Crumb<Vec<u8>>> = if self.cwd.is_empty() {
             Vec::new()
         } else {
@@ -7029,37 +6891,22 @@ impl FilesView {
                 .map(|(text, raw)| rows::Crumb { text, to: raw })
                 .collect()
         };
-        let crumbs = rows::elide(parts, 2)
-            .into_iter()
-            .map(|c| {
-                let (raw, m) = (c.to, me.clone());
-                rows::Crumb {
-                    text: c.text,
-                    to: Rc::new(move |_w: &mut Window, cx: &mut App| {
-                        let to = RemotePath::new(raw.clone());
-                        m.update(cx, |v, cx| v.go(to, cx))
-                    }) as Rc<dyn Fn(&mut Window, &mut App)>,
-                }
-            })
-            .collect();
-        let name = self.docked.clone().unwrap_or_default();
-        let label = if filtering && !self.editing_path {
-            format!("{name} \u{b7} filter")
-        } else {
-            name
-        };
-        let me_edit = me.clone();
-        rows::crumb_line(
+        let (me_go, me_edit) = (me.clone(), me.clone());
+        rows::docked_head(
             "files-path-line",
-            label,
+            self.docked.clone().unwrap_or_default(),
             p.side_remote,
             self.marked,
-            crumbs,
-            field,
+            self.editing_path,
+            &self.path_field,
+            &self.filter_field,
+            parts,
+            move |raw, _w, cx| me_go.update(cx, |v, cx| v.go(RemotePath::new(raw), cx)),
             move |w, cx| me_edit.update(cx, |v, cx| v.bar(BarAction::EditPath, w, cx)),
             self.dock_close.clone(),
             p,
             window,
+            cx,
         )
     }
 
@@ -7081,26 +6928,14 @@ impl FilesView {
         let l = &self.listing;
         let base = match &l.state {
             LoadState::Loading => format!("Reading the folder... {} entries so far", l.received),
-            _ => {
-                let mut s = format!("{} item{}", l.len(), plural(l.len() as u64));
-                if !l.filter().is_empty() {
-                    s.push_str(" matching the filter");
-                }
-                if l.hidden_count() > 0 {
-                    s.push_str(&format!(" ({} hidden)", l.hidden_count()));
-                }
-                if picked > 0 {
-                    s.push_str(&format!(", {picked} selected"));
-                }
-                s
-            }
+            _ => rows::format_listing_counts(l, picked),
         };
         line = line.child(base);
         if l.state == LoadState::Loading {
-            line = line.child(self.small_button(
+            line = line.child(small_btn(
                 "files-stop-listing",
                 "Cancel",
-                true,
+                SmallBtnStyle::Toolbar(true),
                 p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.stop_listing(cx)),
             ));
@@ -7113,10 +6948,10 @@ impl FilesView {
                     d.label,
                     ops::entries(n)
                 )))
-                .child(self.small_button(
+                .child(small_btn(
                     "files-stop-delete",
                     "Cancel delete",
-                    true,
+                    SmallBtnStyle::Toolbar(true),
                     p,
                     cx.listener(|this, _e: &ClickEvent, _w, cx| this.cancel_delete(cx)),
                 ));
@@ -7204,19 +7039,19 @@ impl FilesView {
                     cx.notify();
                 })),
             )
-            .child(self.small_button(
+            .child(small_btn(
                 "files-cancel-all",
                 "Cancel all",
-                any_unfinished,
+                SmallBtnStyle::Toolbar(any_unfinished),
                 p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.cancel_all(cx)),
             ))
             .child(
-                self.small_button(
+                small_btn(
                     "files-clear-finished",
                     // One name for the one job, docked or not (the summary gives way, not the button).
                     CLEAR_FINISHED_LABEL,
-                    any_finished,
+                    SmallBtnStyle::Toolbar(any_finished),
                     p,
                     cx.listener(|this, _e: &ClickEvent, _w, cx| this.clear_finished(cx)),
                 )
@@ -7227,15 +7062,7 @@ impl FilesView {
             );
         let mut panel = div().vbox().flex_none().child(header);
         if let Some(line) = crate::lasting_status::ledger_line(cx) {
-            panel = panel.child(
-                div()
-                    .id("files-ledger-write-failed")
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(px(T_CAPTION))
-                    .text_color(hsla(p.danger))
-                    .child(line),
-            );
+            panel = panel.child(ledger_error_banner("files-ledger-write-failed", line, p));
         }
         if !open || rows.is_empty() {
             if open && rows.is_empty() {
@@ -7282,46 +7109,46 @@ impl FilesView {
         };
         let mut buttons = div().hbox().gap(px(4.0)).flex_none();
         if r.state.can_pause() {
-            buttons = buttons.child(self.small_button(
+            buttons = buttons.child(small_btn(
                 ("files-pause", id.0 as usize),
                 "Pause",
-                true,
+                SmallBtnStyle::Toolbar(true),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.pause(id, cx)),
             ));
         }
         if r.state.can_resume() {
-            buttons = buttons.child(self.small_button(
+            buttons = buttons.child(small_btn(
                 ("files-resume", id.0 as usize),
                 "Resume",
-                true,
+                SmallBtnStyle::Toolbar(true),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.resume(id, cx)),
             ));
         }
         if r.state.can_cancel() {
-            buttons = buttons.child(self.small_button(
+            buttons = buttons.child(small_btn(
                 ("files-cancel", id.0 as usize),
                 "Cancel",
-                true,
+                SmallBtnStyle::Toolbar(true),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.cancel(id, cx)),
             ));
         }
         if r.state.can_retry() {
-            buttons = buttons.child(self.small_button(
+            buttons = buttons.child(small_btn(
                 ("files-retry", id.0 as usize),
                 "Retry",
-                r.can_retry(),
+                SmallBtnStyle::Toolbar(r.can_retry()),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.retry(id, cx)),
             ));
         }
         if r.state.is_finished() {
-            buttons = buttons.child(self.small_button(
+            buttons = buttons.child(small_btn(
                 ("files-dismiss", id.0 as usize),
                 r.remove_label(),
-                !r.cleaning(),
+                SmallBtnStyle::Toolbar(!r.cleaning()),
                 p,
                 cx.listener(move |this, _e: &ClickEvent, _w, cx| this.dismiss(id, cx)),
             ));
@@ -7358,24 +7185,13 @@ impl FilesView {
             .text_color(hsla(p.text))
             .child(top);
         if !r.state.is_finished() || r.state == RowState::Completed || r.bytes_done > 0 {
-            let frac = r.fraction();
-            let bar = div()
-                .h(px(4.0))
-                .w_full()
-                .rounded(px(2.0))
-                .bg(hsla(p.input_bg))
-                .child(
-                    div()
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(hsla(if r.state == RowState::Failed {
-                            p.danger
-                        } else {
-                            p.accent
-                        }))
-                        .w(gpui::relative(frac.unwrap_or(0.0) as f32)),
-                );
-            col = col.child(bar);
+            let frac = r.fraction().unwrap_or(0.0) as f32;
+            let fill = if r.state == RowState::Failed {
+                p.danger
+            } else {
+                p.accent
+            };
+            col = col.child(transfer_progress_bar(frac, fill, p));
             let mut detail = match r.bytes_total {
                 Some(t) => format!("{} of {}", format_size(r.bytes_done), format_size(t)),
                 None => format_size(r.bytes_done),
@@ -7638,24 +7454,24 @@ impl Render for FilesView {
             );
         }
         let nav = nav
-            .child(self.small_button(
+            .child(small_btn(
                 "files-up",
                 "Up",
-                self.cwd.parent().is_some(),
+                SmallBtnStyle::Toolbar(self.cwd.parent().is_some()),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_up(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-refresh",
                 "Refresh",
-                connected,
+                SmallBtnStyle::Toolbar(connected),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.refresh(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-home",
                 "Home",
-                connected && self.home.is_some(),
+                SmallBtnStyle::Toolbar(connected && self.home.is_some()),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.go_home(cx)),
             ))
@@ -7721,70 +7537,70 @@ impl Render for FilesView {
             .px(px(6.0))
             .pb(px(4.0))
             .flex_none()
-            .child(self.small_button(
+            .child(small_btn(
                 "files-preview",
                 if preview_will_close {
                     "Hide preview"
                 } else {
                     "Preview"
                 },
-                can_preview,
+                SmallBtnStyle::Toolbar(can_preview),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.toggle_preview(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-download",
                 "Download",
-                connected && has_sel,
+                SmallBtnStyle::Toolbar(connected && has_sel),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.download_selected(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-upload",
                 "Upload files",
-                connected,
+                SmallBtnStyle::Toolbar(connected),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.upload_files_picker(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-upload-folder",
                 "Upload folder",
-                connected,
+                SmallBtnStyle::Toolbar(connected),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.upload_folder_picker(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-mkdir",
                 "New folder",
-                connected,
+                SmallBtnStyle::Toolbar(connected),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.new_folder_prompt(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-rename",
                 "Rename",
-                connected && one_sel,
+                SmallBtnStyle::Toolbar(connected && one_sel),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.rename_prompt(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-delete",
                 "Delete",
-                connected && has_sel,
+                SmallBtnStyle::Toolbar(connected && has_sel),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.delete_prompt(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-copy-path",
                 "Copy path",
-                true,
+                SmallBtnStyle::Toolbar(true),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.copy_path(cx)),
             ))
-            .child(self.small_button(
+            .child(small_btn(
                 "files-compare",
                 "Compare",
-                self.can_compare(),
+                SmallBtnStyle::Toolbar(self.can_compare()),
                 &p,
                 cx.listener(|this, _e: &ClickEvent, _w, cx| this.open_compare_picker(cx)),
             ))
@@ -7913,20 +7729,7 @@ impl Render for FilesView {
             body
         };
         // The pane's own width, measured when painted; a change draws the rows again.
-        let (cell, me_w) = (self.width.clone(), me.clone());
-        let measure = gpui::canvas(
-            move |b, window, cx| {
-                let w = f32::from(b.size.width);
-                if (cell.get() - w).abs() > 1.0 {
-                    cell.set(w);
-                    let me = me_w.clone();
-                    window.defer(cx, move |_w, cx| me.update(cx, |_, cx| cx.notify()));
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
+        let measure = rows::width_measure_canvas(self.width.clone(), me.downgrade());
         let drop_me = me.clone();
         let view = div()
             .id("files-view")

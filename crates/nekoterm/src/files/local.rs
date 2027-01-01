@@ -25,8 +25,8 @@ use crate::ui::text_field::{FieldEvent, TextField};
 use crate::ui::toast::ToastLevel;
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle, Window, div, px,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled,
+    Subscription, UniformListScrollHandle, Window, div, px,
 };
 use nekoterm_core::ssh::sftp::FileType;
 use std::ffi::OsStr;
@@ -1020,99 +1020,31 @@ impl LocalView {
         if !self.focus.is_focused(window) {
             return;
         }
-        let ks = &ev.keystroke;
-        let m = ks.modifiers;
-        let accel = if cfg!(target_os = "macos") {
-            (m.control ^ m.platform) && !m.alt && !m.shift
-        } else {
-            m.control && !m.platform && !m.alt && !m.shift
-        };
-        let key = ks.key.as_str();
-        if m.platform {
-            let handled = if accel {
-                match key {
-                    "a" => {
-                        self.sel.select_all(&self.listing);
-                        cx.notify();
-                        true
-                    }
-                    "f" => {
-                        self.bar(super::BarAction::Filter, window, cx);
-                        true
-                    }
-                    "l" => {
-                        self.bar(super::BarAction::EditPath, window, cx);
-                        true
-                    }
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            if handled {
-                cx.stop_propagation();
-            }
-            return;
-        }
         let len = self.listing.len();
         let cur = self.sel.cursor_row(&self.listing);
-        let page = 10usize;
-        let handled = match key {
-            "down" | "up" | "home" | "end" | "pagedown" | "pageup" if !m.control && !m.alt => {
-                if len > 0 {
-                    let to = match key {
-                        "down" => cur.map_or(0, |i| (i + 1).min(len - 1)),
-                        "up" => cur.map_or(len - 1, |i| i.saturating_sub(1)),
-                        "home" => 0,
-                        "end" => len - 1,
-                        "pagedown" => cur.map_or(0, |i| (i + page).min(len - 1)),
-                        _ => cur.map_or(0, |i| i.saturating_sub(page)),
-                    };
-                    self.find.reset();
-                    self.move_cursor(to, m.shift, cx);
-                }
-                true
+        match rows::classify_list_key(ev, cur, len, 10) {
+            rows::ListKeyAction::Move { to, extend } => {
+                self.find.reset();
+                self.move_cursor(to, extend, cx);
             }
-            "enter" if !m.control && !m.alt => {
+            rows::ListKeyAction::Consume => {}
+            rows::ListKeyAction::Open => {
                 if let Some(c) = self.sel.target_row(&self.listing, None) {
                     self.open_row(c, cx);
                 }
-                true
             }
-            "backspace" if !m.control && !m.alt => {
-                self.go_up(cx);
-                true
-            }
-            "f5" => {
-                self.refresh(cx);
-                true
-            }
-            "f2" if !m.control && !m.alt && !m.shift && !m.platform => {
-                self.rename_prompt(cx);
-                true
-            }
-            "f7" if !m.control && !m.alt && !m.shift && !m.platform => {
-                self.new_folder_prompt(cx);
-                true
-            }
-            "delete" if !m.control && !m.alt && !m.shift && !m.platform => {
-                self.delete_prompt(cx);
-                true
-            }
-            "a" if accel => {
+            rows::ListKeyAction::GoUp => self.go_up(cx),
+            rows::ListKeyAction::Refresh => self.refresh(cx),
+            rows::ListKeyAction::Rename => self.rename_prompt(cx),
+            rows::ListKeyAction::NewFolder => self.new_folder_prompt(cx),
+            rows::ListKeyAction::Delete => self.delete_prompt(cx),
+            rows::ListKeyAction::SelectAll => {
                 self.sel.select_all(&self.listing);
                 cx.notify();
-                true
             }
-            "f" if accel => {
-                self.bar(super::BarAction::Filter, window, cx);
-                true
-            }
-            "l" if accel => {
-                self.bar(super::BarAction::EditPath, window, cx);
-                true
-            }
-            "escape" => {
+            rows::ListKeyAction::FocusFilter => self.bar(super::BarAction::Filter, window, cx),
+            rows::ListKeyAction::EditPath => self.bar(super::BarAction::EditPath, window, cx),
+            rows::ListKeyAction::Escape => {
                 if self.sel.visible_count(&self.listing) > 0 || self.find.is_active(Instant::now())
                 {
                     self.sel.clear();
@@ -1121,31 +1053,17 @@ impl LocalView {
                 } else {
                     cx.emit(LocalEvent::Leave);
                 }
-                true
             }
-            _ => {
-                let ch = ks
-                    .key_char
-                    .as_deref()
-                    .and_then(|s| s.chars().next())
-                    .filter(|c| !c.is_control() && !m.control && !m.alt && !m.platform);
-                match ch {
-                    Some(c) => {
-                        self.find.push(c, Instant::now());
-                        let l = &self.listing;
-                        if let Some(r) = self.find.find(cur, len, |r| l.at(r).map(FileEntry::fold))
-                        {
-                            self.move_cursor(r, false, cx);
-                        }
-                        true
-                    }
-                    None => false,
+            rows::ListKeyAction::TypeFind(c) => {
+                self.find.push(c, Instant::now());
+                let l = &self.listing;
+                if let Some(r) = self.find.find(cur, len, |r| l.at(r).map(FileEntry::fold)) {
+                    self.move_cursor(r, false, cx);
                 }
             }
-        };
-        if handled {
-            cx.stop_propagation();
+            rows::ListKeyAction::Unhandled => return,
         }
+        cx.stop_propagation();
     }
 
     fn row_menu(&mut self, name: &[u8], at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
@@ -1510,34 +1428,19 @@ impl LocalView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let s = self.listing.sort();
-        let arrow = match (s.key == key, s.descending) {
-            (true, true) => " \u{25BE}",
-            (true, false) => " \u{25B4}",
-            _ => "",
-        };
-        let mut c = div()
-            .id(id)
-            .flex_none()
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .cursor_pointer()
-            .text_size(px(T_CAPTION))
-            .text_color(hsla(p.text_dim))
-            .child(format!("{label}{arrow}"))
-            .on_click(cx.listener(move |this, _e: &ClickEvent, _w, cx| {
+        rows::header_cell(
+            id,
+            label,
+            key,
+            self.listing.sort(),
+            width,
+            p,
+            cx.listener(move |this, _e: &ClickEvent, _w, cx| {
                 let next = this.listing.sort().toggled(key);
                 this.listing.set_sort(next);
                 cx.notify();
-            }));
-        c = match width {
-            Some(w) => c.w(px(w)),
-            None => c.flex_1().min_w(px(0.0)),
-        };
-        if key == SortKey::Size {
-            c = c.flex().justify_end();
-        }
-        c.into_any_element()
+            }),
+        )
     }
 
     fn hooks(&self, me: &Entity<LocalView>) -> Hooks {
@@ -1590,54 +1493,26 @@ impl Render for LocalView {
         let layout = super::model::Layout::Compact;
         let rows_n = self.listing.len();
 
-        let filter_focused = self
-            .filter_field
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        let filtering = filter_focused || !self.filter_field.read(cx).text().is_empty();
         if self.editing_path && !self.path_field.read(cx).focus_handle(cx).is_focused(window) {
             self.editing_path = false;
             self.reset_path_text(cx);
         }
-        // The path line: the crumbs, or the path field while it is edited, or the filter box
-        // while there is a filter (the line keeps its one-line height in every case).
-        let field: Option<AnyElement> = if self.editing_path {
-            Some(self.path_field.clone().into_any_element())
-        } else if filtering {
-            Some(self.filter_field.clone().into_any_element())
-        } else {
-            None
-        };
-        let crumbs = rows::elide(crumbs_of(self.cwd()), 2)
-            .into_iter()
-            .map(|c| {
-                let (to, m) = (c.to, me.clone());
-                rows::Crumb {
-                    text: c.text,
-                    to: Rc::new(move |_w: &mut Window, cx: &mut App| {
-                        let to = to.clone();
-                        m.update(cx, |v, cx| v.go(to, cx))
-                    }) as Rc<dyn Fn(&mut Window, &mut App)>,
-                }
-            })
-            .collect();
-        let me_edit = me.clone();
-        let crumb = rows::crumb_line(
+        let (me_go, me_edit) = (me.clone(), me.clone());
+        let crumb = rows::docked_head(
             "local-path-line",
-            if filtering && !self.editing_path {
-                "Local \u{b7} filter".into()
-            } else {
-                "Local".into()
-            },
+            "Local".into(),
             p.side_local,
             self.marked,
-            crumbs,
-            field,
+            self.editing_path,
+            &self.path_field,
+            &self.filter_field,
+            crumbs_of(self.cwd()),
+            move |to, _w, cx| me_go.update(cx, |v, cx| v.go(to, cx)),
             move |w, cx| me_edit.update(cx, |v, cx| v.bar(super::BarAction::EditPath, w, cx)),
             None,
             &p,
             window,
+            cx,
         );
 
         let header = div()
@@ -1708,18 +1583,8 @@ impl Render for LocalView {
                 .into_any_element()
         };
 
-        let l = &self.listing;
-        let mut count = format!("{} item{}", l.len(), plural(l.len() as u64));
-        if !l.filter().is_empty() {
-            count.push_str(" matching the filter");
-        }
-        if l.hidden_count() > 0 {
-            count.push_str(&format!(" ({} hidden)", l.hidden_count()));
-        }
-        let picked = self.sel.visible_count(l);
-        if picked > 0 {
-            count.push_str(&format!(", {picked} selected"));
-        }
+        let picked = self.sel.visible_count(&self.listing);
+        let count = rows::format_listing_counts(&self.listing, picked);
         let mut status = div()
             .debug_selector(|| "local-status".to_string())
             .hbox_center()
@@ -1743,20 +1608,7 @@ impl Render for LocalView {
             );
         }
 
-        let (cell, me_w) = (self.width.clone(), me.clone());
-        let measure = gpui::canvas(
-            move |b, window, cx| {
-                let w = f32::from(b.size.width);
-                if (cell.get() - w).abs() > 1.0 {
-                    cell.set(w);
-                    let me = me_w.clone();
-                    window.defer(cx, move |_w, cx| me.update(cx, |_, cx| cx.notify()));
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
+        let measure = rows::width_measure_canvas(self.width.clone(), me.downgrade());
         let drop_me = me.clone();
         div()
             .id("local-view")

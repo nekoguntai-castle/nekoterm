@@ -6,8 +6,10 @@
 //! `transfer_ledger` rows from SQLite into one deduplicated list, and says which buttons a row
 //! offers. History lists only what does not run any more; what runs is in the strips.
 
-use crate::ui::scale::{R_CONTROL, T_CAPTION};
+use crate::ui::flex::LayoutExt;
+use crate::ui::scale::{R_CONTROL, T_CAPTION, T_SMALL};
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -921,35 +923,244 @@ pub fn status_color(status: TransferStatus, p: &Palette) -> nekoterm_store::Colo
     }
 }
 
-pub(crate) fn small_btn(
-    id: (&'static str, u64),
-    label: &'static str,
-    primary: bool,
-    p: &Palette,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let (bg, fg) = if primary {
-        (p.accent, text_on(p.accent))
+/// Clamp a transfer progress fraction into `[0.0, 1.0]`, mapping `NaN` to `0.0`.
+pub(crate) fn clamp_progress(frac: f32) -> f32 {
+    if frac.is_nan() {
+        0.0
     } else {
-        (p.hover, p.text)
-    };
-    let hover_bg = if primary { p.accent } else { p.border };
-    // The cross says nothing by itself.
-    let tip = (label == REMOVE_LABEL).then_some("Remove from the list");
+        frac.clamp(0.0, 1.0)
+    }
+}
+
+/// Shared progress bar for transfer rows across `TransferStrip`, `TransfersPanel`, and `FilesView`.
+pub(crate) fn transfer_progress_bar(
+    frac: f32,
+    fill: nekoterm_store::Color,
+    p: &Palette,
+) -> impl IntoElement {
+    let clamped = clamp_progress(frac);
+    div()
+        .w_full()
+        .h(px(3.0))
+        .rounded(px(2.0))
+        .bg(hsla(p.border))
+        .overflow_hidden()
+        .child(div().h_full().w(gpui::relative(clamped)).bg(hsla(fill)))
+}
+
+/// Shared ledger write-failure banner for `TransfersPanel` and `FilesView`.
+pub(crate) fn ledger_error_banner(id: &'static str, err: &str, p: &Palette) -> impl IntoElement {
     div()
         .id(id)
-        .when_some(tip, |d, t| d.tooltip(chrome_tooltip(t, *p)))
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(R_CONTROL))
-        .bg(hsla(bg))
-        .hover(move |s| s.bg(hsla(hover_bg)))
-        .text_color(hsla(fg))
+        .px(px(8.0))
+        .py(px(4.0))
         .text_size(px(T_CAPTION))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(label)
-        .into_any_element()
+        .text_color(hsla(p.danger))
+        .child(err.to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SmallBtnStyle {
+    /// Accent-filled primary transfer action (e.g. Resume / Retry).
+    Primary,
+    /// Subtle hover-filled secondary transfer action (e.g. Pause / Cancel / Remove).
+    Secondary,
+    /// Bordered toolbar / panel button (`FilesView`) with enabled/disabled state.
+    Toolbar(bool),
+}
+
+pub(crate) fn small_btn(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    style: SmallBtnStyle,
+    p: &Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let label: gpui::SharedString = label.into();
+    let base = div().id(id).px(px(7.0)).rounded(px(R_CONTROL));
+    match style {
+        SmallBtnStyle::Primary | SmallBtnStyle::Secondary => {
+            let primary = style == SmallBtnStyle::Primary;
+            let (bg, fg) = if primary {
+                (p.accent, text_on(p.accent))
+            } else {
+                (p.hover, p.text)
+            };
+            let hover_bg = if primary { p.accent } else { p.border };
+            // The cross says nothing by itself.
+            let tip = (label.as_ref() == REMOVE_LABEL).then_some("Remove from the list");
+            base.when_some(tip, |d, t| d.tooltip(chrome_tooltip(t, *p)))
+                .py(px(2.0))
+                .bg(hsla(bg))
+                .hover(move |s| s.bg(hsla(hover_bg)))
+                .text_color(hsla(fg))
+                .text_size(px(T_CAPTION))
+                .cursor_pointer()
+                .on_click(on_click)
+                .child(label)
+        }
+        SmallBtnStyle::Toolbar(enabled) => {
+            let mut b = base
+                .h(px(22.0))
+                .flex_none()
+                .whitespace_nowrap()
+                .flex_items_center()
+                .border_1()
+                .border_color(hsla(p.border))
+                .bg(hsla(p.raised))
+                .text_size(px(T_SMALL))
+                .text_color(hsla(if enabled { p.text } else { p.text_dim }))
+                .child(label);
+            if enabled {
+                let hover = p.hover;
+                b = b
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(hover)))
+                    .on_click(on_click);
+            } else {
+                b = b.opacity(0.55);
+            }
+            b
+        }
+    }
+}
+
+/// Build the hover tooltip for a unified transfer row.
+pub(crate) fn unified_row_tooltip(row: &UnifiedTransferRow, include_direction: bool) -> String {
+    let mut tip = if include_direction {
+        format!("{} ({})", row.name, row.direction.as_str())
+    } else {
+        row.name.clone()
+    };
+    if !row.host_label.is_empty() {
+        tip.push('\n');
+        tip.push_str(&row.host_label);
+    }
+    tip.push('\n');
+    tip.push_str(&detail_line(row));
+    tip
+}
+
+/// Surface-specific configuration for [`render_unified_transfer_row`].
+pub(crate) struct UnifiedRowView {
+    pub row_id: gpui::ElementId,
+    pub debug_selector: Option<String>,
+    pub action_prefix: &'static str,
+    pub color: nekoterm_store::Color,
+    pub show_progress: bool,
+    pub tooltip: String,
+    pub selected: bool,
+    pub border_top: bool,
+    pub py: f32,
+    pub right_pad: f32,
+}
+
+type RowClickFn = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App)>;
+
+/// Shared row layout for `TransferStrip` and `TransfersPanel`.
+pub(crate) fn render_unified_transfer_row(
+    row: &UnifiedTransferRow,
+    view: UnifiedRowView,
+    offered: Vec<RowAction>,
+    on_action: impl Fn(RowAction, &mut Window, &mut gpui::App) + 'static,
+    extra_action: Option<AnyElement>,
+    on_click: Option<RowClickFn>,
+    p: &Palette,
+) -> AnyElement {
+    let on_action = Rc::new(on_action);
+    let mut actions = div().hbox_center().gap(px(3.0)).flex_none();
+    for action in offered {
+        let cb = on_action.clone();
+        let style = if action.is_primary() {
+            SmallBtnStyle::Primary
+        } else {
+            SmallBtnStyle::Secondary
+        };
+        let sel = format!("{}-{}-{}", view.action_prefix, row.id, action.label());
+        actions = actions.child(
+            small_btn(
+                (view.action_prefix, action_key(&row.id, action)),
+                action.label(),
+                style,
+                p,
+                move |_e, window, cx| {
+                    cx.stop_propagation();
+                    cb(action, window, cx);
+                },
+            )
+            .debug_selector(move || sel.clone()),
+        );
+    }
+    if let Some(extra) = extra_action {
+        actions = actions.child(extra);
+    }
+    let first = div()
+        .hbox_center()
+        .gap(px(4.0))
+        .w_full()
+        .child(
+            div()
+                .flex_none()
+                .text_color(hsla(view.color))
+                .text_size(px(12.0))
+                .child(row.direction.arrow()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text))
+                .child(row.name.clone()),
+        )
+        .child(actions);
+    let mut col = div().vbox().gap(px(2.0)).w_full().child(first);
+    if view.show_progress
+        && let Some(frac) = progress_fraction(row)
+    {
+        col = col.child(transfer_progress_bar(frac, view.color, p));
+    }
+    col = col.child(
+        div()
+            .w_full()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(px(T_CAPTION))
+            .text_color(if row.status == TransferStatus::Failed {
+                hsla(p.danger)
+            } else {
+                hsla(p.text_dim)
+            })
+            .child(panel_detail_line(row)),
+    );
+    let mut el = div()
+        .id(view.row_id)
+        .w_full()
+        .pl(px(8.0))
+        .pr(px(view.right_pad))
+        .py(px(view.py))
+        .border_color(hsla(p.border))
+        .tooltip(chrome_tooltip(view.tooltip, *p))
+        .child(col);
+    el = if view.border_top {
+        el.border_t_1()
+    } else {
+        el.border_b_1()
+    };
+    if let Some(sel) = view.debug_selector {
+        el = el.debug_selector(move || sel.clone());
+    }
+    if let Some(on_click) = on_click {
+        el = el.on_click(move |ev, window, cx| on_click(ev, window, cx));
+    }
+    if view.selected {
+        el = el.bg(hsla(p.selected));
+    }
+    el.into_any_element()
 }
 
 #[cfg(test)]
@@ -1827,5 +2038,253 @@ mod tests {
             skip_error_text(SkipKind::ChangedSinceScan),
             Some(CHANGED_SINCE_SCAN_TEXT)
         );
+    }
+
+    #[test]
+    fn progress_bar_clamping_bounds_out_of_range_and_non_finite_values() {
+        assert_eq!(clamp_progress(0.0), 0.0);
+        assert_eq!(clamp_progress(0.42), 0.42);
+        assert_eq!(clamp_progress(1.0), 1.0);
+        assert_eq!(clamp_progress(-0.5), 0.0);
+        assert_eq!(clamp_progress(2.5), 1.0);
+        assert_eq!(clamp_progress(f32::NAN), 0.0);
+        assert_eq!(clamp_progress(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamp_progress(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn unified_row_tooltip_formats_strip_and_history_headers() {
+        let mut r = live_row(
+            "sftp:tip",
+            TransferProtocol::Sftp,
+            TransferStatus::Active,
+            500,
+            100,
+        );
+        let strip_tip = unified_row_tooltip(&r, true);
+        assert!(strip_tip.starts_with("sftp:tip.bin (download)\nsrv.example\n"));
+        let panel_tip = unified_row_tooltip(&r, false);
+        assert!(panel_tip.starts_with("sftp:tip.bin\nsrv.example\n"));
+
+        r.host_label.clear();
+        let no_host = unified_row_tooltip(&r, false);
+        assert!(!no_host.contains("srv.example"));
+        assert!(no_host.starts_with("sftp:tip.bin\n"));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod gpui_tests {
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+    use std::cell::{Cell, RefCell};
+
+    struct UnifiedRowHarness {
+        strip_row: UnifiedTransferRow,
+        panel_row: UnifiedTransferRow,
+        clicked_actions: Rc<RefCell<Vec<(&'static str, RowAction)>>>,
+        panel_clicked: Rc<Cell<usize>>,
+        toolbar_enabled_clicked: Rc<Cell<bool>>,
+        toolbar_disabled_clicked: Rc<Cell<bool>>,
+    }
+
+    impl Render for UnifiedRowHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = crate::ui::palette::current(cx);
+            let a1 = self.clicked_actions.clone();
+            let a2 = self.clicked_actions.clone();
+            let panel_clicked = self.panel_clicked.clone();
+            let tb_en = self.toolbar_enabled_clicked.clone();
+            let tb_dis = self.toolbar_disabled_clicked.clone();
+            div()
+                .size_full()
+                .vbox()
+                .child(render_unified_transfer_row(
+                    &self.strip_row,
+                    UnifiedRowView {
+                        row_id: (
+                            "strip-row",
+                            action_key(&self.strip_row.id, RowAction::Pause),
+                        )
+                            .into(),
+                        debug_selector: Some(format!("strip-row-{}", self.strip_row.id)),
+                        action_prefix: "strip-action",
+                        color: status_color(self.strip_row.status, &p),
+                        show_progress: true,
+                        tooltip: unified_row_tooltip(&self.strip_row, true),
+                        selected: false,
+                        border_top: true,
+                        py: 4.0,
+                        right_pad: 8.0,
+                    },
+                    vec![RowAction::Pause, RowAction::Cancel],
+                    move |act, _w, _cx| a1.borrow_mut().push(("strip", act)),
+                    None,
+                    None,
+                    &p,
+                ))
+                .child(render_unified_transfer_row(
+                    &self.panel_row,
+                    UnifiedRowView {
+                        row_id: ("tp-row", 0usize).into(),
+                        debug_selector: Some("tp-row-0".into()),
+                        action_prefix: "tp-action",
+                        color: status_color(self.panel_row.status, &p),
+                        show_progress: false,
+                        tooltip: unified_row_tooltip(&self.panel_row, false),
+                        selected: true,
+                        border_top: false,
+                        py: 5.0,
+                        right_pad: 8.0,
+                    },
+                    vec![RowAction::RetrySaved, RowAction::Remove],
+                    move |act, _w, _cx| a2.borrow_mut().push(("tp", act)),
+                    None,
+                    Some(Box::new(move |_e, _w, _cx| {
+                        panel_clicked.set(panel_clicked.get() + 1);
+                    })),
+                    &p,
+                ))
+                .child(div().debug_selector(|| "test-ledger-banner".into()).child(
+                    ledger_error_banner("history-ledger-write-failed", "Disk full", &p),
+                ))
+                .child(
+                    div()
+                        .debug_selector(|| "test-progress-clamped".into())
+                        .child(transfer_progress_bar(2.5, p.accent, &p)),
+                )
+                .child(
+                    small_btn(
+                        "test-tb-enabled",
+                        "Upload",
+                        SmallBtnStyle::Toolbar(true),
+                        &p,
+                        move |_e, _w, _cx| tb_en.set(true),
+                    )
+                    .debug_selector(|| "test-tb-enabled".into()),
+                )
+                .child(
+                    small_btn(
+                        "test-tb-disabled",
+                        "Delete",
+                        SmallBtnStyle::Toolbar(false),
+                        &p,
+                        move |_e, _w, _cx| tb_dis.set(true),
+                    )
+                    .debug_selector(|| "test-tb-disabled".into()),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn unified_transfer_row_renders_actions_and_fires_callbacks(cx: &mut TestAppContext) {
+        let clicked_actions = Rc::new(RefCell::new(Vec::new()));
+        let panel_clicked = Rc::new(Cell::new(0usize));
+        let toolbar_enabled_clicked = Rc::new(Cell::new(false));
+        let toolbar_disabled_clicked = Rc::new(Cell::new(false));
+
+        let strip_row = row_from_ledger(&TransferLedgerEntry {
+            id: "sftp:active1".into(),
+            protocol: TransferProtocol::Sftp,
+            direction: TransferDirection::Download,
+            host_key: String::new(),
+            host_label: "srv.example".into(),
+            name: "archive.tar".into(),
+            local_path: "/tmp/archive.tar".into(),
+            remote_path: "/srv/archive.tar".into(),
+            total_bytes: Some(1000),
+            done_bytes: 500,
+            checkpoint_acked: 0,
+            is_dir: false,
+            status: TransferStatus::Active,
+            error_text: String::new(),
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            write_seq: 0,
+            created_at: 1,
+            updated_at: 1,
+        });
+        let panel_row = row_from_ledger(&TransferLedgerEntry {
+            id: "sftp:failed1".into(),
+            protocol: TransferProtocol::Sftp,
+            direction: TransferDirection::Upload,
+            host_key: String::new(),
+            host_label: "srv.example".into(),
+            name: "notes.txt".into(),
+            local_path: "/tmp/notes.txt".into(),
+            remote_path: "/srv/notes.txt".into(),
+            total_bytes: Some(200),
+            done_bytes: 100,
+            checkpoint_acked: 0,
+            is_dir: false,
+            status: TransferStatus::Failed,
+            error_text: "denied".into(),
+            partial_name: String::new(),
+            local_dev: None,
+            local_ino: None,
+            write_seq: 0,
+            created_at: 2,
+            updated_at: 2,
+        });
+
+        let a = clicked_actions.clone();
+        let pc = panel_clicked.clone();
+        let te = toolbar_enabled_clicked.clone();
+        let td = toolbar_disabled_clicked.clone();
+        let (_view, cx): (_, &mut gpui::VisualTestContext) =
+            cx.add_window_view(move |_, _| UnifiedRowHarness {
+                strip_row,
+                panel_row,
+                clicked_actions: a,
+                panel_clicked: pc,
+                toolbar_enabled_clicked: te,
+                toolbar_disabled_clicked: td,
+            });
+        cx.simulate_resize(gpui::size(px(400.0), px(400.0)));
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("strip-row-sftp:active1").is_some());
+        assert!(cx.debug_bounds("test-ledger-banner").is_some());
+        assert!(cx.debug_bounds("test-progress-clamped").is_some());
+
+        let pause_btn = cx
+            .debug_bounds("strip-action-sftp:active1-Pause")
+            .expect("strip Pause action button laid out");
+        cx.simulate_click(pause_btn.center(), gpui::Modifiers::none());
+        let retry_btn = cx
+            .debug_bounds("tp-action-sftp:failed1-Retry")
+            .expect("panel Retry action button laid out");
+        cx.simulate_click(retry_btn.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            panel_clicked.get(),
+            0,
+            "clicking an action button must not bubble to the parent row click handler"
+        );
+        let panel_box = cx.debug_bounds("tp-row-0").expect("panel row laid out");
+        cx.simulate_click(
+            gpui::point(panel_box.left() + px(10.0), panel_box.center().y),
+            gpui::Modifiers::none(),
+        );
+        let en_btn = cx
+            .debug_bounds("test-tb-enabled")
+            .expect("enabled toolbar button laid out");
+        cx.simulate_click(en_btn.center(), gpui::Modifiers::none());
+        let dis_btn = cx
+            .debug_bounds("test-tb-disabled")
+            .expect("disabled toolbar button laid out");
+        cx.simulate_click(dis_btn.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(
+            *clicked_actions.borrow(),
+            vec![("strip", RowAction::Pause), ("tp", RowAction::RetrySaved)]
+        );
+        assert_eq!(panel_clicked.get(), 1);
+        assert!(toolbar_enabled_clicked.get());
+        assert!(!toolbar_disabled_clicked.get());
     }
 }

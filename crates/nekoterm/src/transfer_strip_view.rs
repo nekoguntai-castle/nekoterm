@@ -29,8 +29,8 @@ use crate::transfer_strip::{
     is_running, keeps_expanded, layout,
 };
 use crate::transfers_view::{
-    LiveSource, RowAction, UnifiedTransferRow, action_key, detail_line, panel_detail_line,
-    progress_fraction, row_actions, small_btn, status_color,
+    LiveSource, RowAction, UnifiedRowView, UnifiedTransferRow, action_key, progress_fraction,
+    render_unified_transfer_row, row_actions, status_color, unified_row_tooltip,
 };
 use crate::ui::flex::LayoutExt;
 use crate::ui::list::{SCROLLBAR_GUTTER, list_thumb_overlay, sync_list_state_keys};
@@ -457,125 +457,71 @@ impl TransferStrip {
         p: &Palette,
         with_scrollbar_gutter: bool,
     ) -> AnyElement {
-        let color = status_color(row.status, p);
-        let mut actions = div().hbox_center().gap(px(3.0)).flex_none();
-        if live {
-            for action in row_actions(row).into_iter().filter(|a| {
-                matches!(
-                    a,
-                    RowAction::Pause | RowAction::Resume | RowAction::Cancel | RowAction::Retry
-                )
-            }) {
-                let r = row.clone();
-                let data = data.clone();
-                actions = actions.child(small_btn(
-                    ("strip-action", action_key(&row.id, action)),
-                    action.label(),
-                    action.is_primary(),
-                    p,
-                    move |_e, _w, cx| data.update(cx, |d, cx| d.perform(action, &r, cx)),
-                ));
-            }
-        }
-        if !is_running(row.status) {
+        let offered: Vec<RowAction> = if live {
+            row_actions(row)
+                .into_iter()
+                .filter(|a| {
+                    matches!(
+                        a,
+                        RowAction::Pause | RowAction::Resume | RowAction::Cancel | RowAction::Retry
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let dismiss = (!is_running(row.status)).then(|| {
             let hover = p.hover;
             let id = row.id.clone();
             let data = data.clone();
             let sel = format!("strip-dismiss-{}", row.id);
-            actions = actions.child(
-                div()
-                    .id(("strip-dismiss", action_key(&row.id, RowAction::Remove)))
-                    .debug_selector(move || sel.clone())
-                    .px(px(5.0))
-                    .rounded(px(R_CONTROL))
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text_dim))
-                    .hover(move |s| s.bg(hsla(hover)))
-                    .cursor_pointer()
-                    .tooltip(chrome_tooltip(
-                        "Take it off this list (it stays in History)",
-                        *p,
-                    ))
-                    .on_click(move |_e, _w, cx| data.update(cx, |d, cx| d.dismiss(&id, cx)))
-                    .child("\u{00d7}"),
-            );
-        }
-        let first = div()
-            .hbox_center()
-            .gap(px(4.0))
-            .w_full()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(hsla(color))
-                    .text_size(px(12.0))
-                    .child(row.direction.arrow()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(T_SMALL))
-                    .text_color(hsla(p.text))
-                    .child(row.name.clone()),
-            )
-            .child(actions);
-        let mut col = div().vbox().gap(px(2.0)).w_full().child(first);
-        if is_running(row.status)
-            && let Some(frac) = progress_fraction(row)
-        {
-            col = col.child(
-                div()
-                    .w_full()
-                    .h(px(3.0))
-                    .rounded(px(2.0))
-                    .bg(hsla(p.border))
-                    .overflow_hidden()
-                    .child(div().h_full().w(gpui::relative(frac)).bg(hsla(color))),
-            );
-        }
-        col = col.child(
             div()
-                .w_full()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(T_CAPTION))
-                .text_color(if row.status == TransferStatus::Failed {
-                    hsla(p.danger)
-                } else {
-                    hsla(p.text_dim)
+                .id(("strip-dismiss", action_key(&row.id, RowAction::Remove)))
+                .debug_selector(move || sel.clone())
+                .px(px(5.0))
+                .rounded(px(R_CONTROL))
+                .text_size(px(T_SMALL))
+                .text_color(hsla(p.text_dim))
+                .hover(move |s| s.bg(hsla(hover)))
+                .cursor_pointer()
+                .tooltip(chrome_tooltip(
+                    "Take it off this list (it stays in History)",
+                    *p,
+                ))
+                .on_click(move |_e, _w, cx| {
+                    cx.stop_propagation();
+                    data.update(cx, |d, cx| d.dismiss(&id, cx));
                 })
-                .child(panel_detail_line(row)),
-        );
-        let mut tip = format!("{} ({})", row.name, row.direction.as_str());
-        if !row.host_label.is_empty() {
-            tip.push('\n');
-            tip.push_str(&row.host_label);
-        }
-        tip.push('\n');
-        tip.push_str(&detail_line(row));
-        let sel = format!("strip-row-{}", row.id);
+                .child("\u{00d7}")
+                .into_any_element()
+        });
+        let r_act = row.clone();
+        let data = data.clone();
         let right_pad = if with_scrollbar_gutter {
             SCROLLBAR_GUTTER
         } else {
             8.0
         };
-        div()
-            .id(("strip-row", action_key(&row.id, RowAction::Pause)))
-            .debug_selector(move || sel.clone())
-            .w_full()
-            .pl(px(8.0))
-            .pr(px(right_pad))
-            .py(px(4.0))
-            .border_t_1()
-            .border_color(hsla(p.border))
-            .tooltip(chrome_tooltip(tip, *p))
-            .child(col)
-            .into_any_element()
+        render_unified_transfer_row(
+            row,
+            UnifiedRowView {
+                row_id: ("strip-row", action_key(&row.id, RowAction::Pause)).into(),
+                debug_selector: Some(format!("strip-row-{}", row.id)),
+                action_prefix: "strip-action",
+                color: status_color(row.status, p),
+                show_progress: is_running(row.status),
+                tooltip: unified_row_tooltip(row, true),
+                selected: false,
+                border_top: true,
+                py: 4.0,
+                right_pad,
+            },
+            offered,
+            move |action, _w, cx| data.update(cx, |d, cx| d.perform(action, &r_act, cx)),
+            dismiss,
+            None,
+            p,
+        )
     }
 }
 
