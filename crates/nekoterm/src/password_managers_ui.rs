@@ -62,6 +62,8 @@ enum Presence {
     Saved,
     NotSaved,
     VaultLocked,
+    /// The storage did not answer: nothing is known.
+    Unreadable,
 }
 
 fn locked(e: &nekoterm_store::Error) -> bool {
@@ -90,11 +92,16 @@ fn presence(svc: &Services, token: ExternalToken) -> Presence {
     let found = with_secrets(svc, |ss| {
         Ok(ss.get(&svc.store().ext_secret_token_key(token)?)?.is_some())
     });
+    presence_of(found)
+}
+
+fn presence_of(found: nekoterm_store::Result<bool>) -> Presence {
     match found {
         Ok(true) => Presence::Saved,
-        Ok(false) => Presence::NotSaved,
-        Err(e) if locked(&e) => Presence::VaultLocked,
-        Err(_) => Presence::NotSaved,
+        // A vault that was never set up holds nothing, and there is nothing to unlock.
+        Ok(false) | Err(nekoterm_store::Error::VaultNotInitialised) => Presence::NotSaved,
+        Err(nekoterm_store::Error::VaultLocked) => Presence::VaultLocked,
+        Err(_) => Presence::Unreadable,
     }
 }
 
@@ -800,6 +807,7 @@ impl PasswordManagersDialog {
             Presence::Saved => "Saved. Leave the field empty to keep it.",
             Presence::NotSaved => "Not saved.",
             Presence::VaultLocked => "The vault is locked.",
+            Presence::Unreadable => "Could not read whether one is saved.",
         };
         col = col.child(caption(state.to_string(), p));
         if row.presence == Presence::VaultLocked {
@@ -1216,5 +1224,19 @@ mod tests {
     #[test]
     fn pass_is_offered_where_it_works() {
         assert_eq!(offered().contains(&ExternalProvider::UnixPass), cfg!(unix));
+    }
+
+    #[test]
+    fn presence_says_only_what_is_known() {
+        use nekoterm_store::Error;
+        assert_eq!(
+            presence_of(Err(Error::VaultNotInitialised)),
+            Presence::NotSaved
+        );
+        assert_eq!(presence_of(Err(Error::VaultLocked)), Presence::VaultLocked);
+        assert_eq!(
+            presence_of(Err(Error::BackendChanged)),
+            Presence::Unreadable
+        );
     }
 }
