@@ -96,6 +96,14 @@ fn discovery_token_count(n: usize) -> String {
     }
 }
 
+fn manager_token_count(n: usize) -> String {
+    if n == 1 {
+        "1 password manager token".to_string()
+    } else {
+        format!("{n} password manager tokens")
+    }
+}
+
 fn describe_extra_tokens(
     c: ExtraSecretCounts,
     n: KeychainNames,
@@ -187,6 +195,9 @@ pub fn describe_locations(
     if let Some(disc_desc) = describe_discovery_tokens(l.discovery_tokens, n) {
         held.push(disc_desc);
     }
+    if let Some(m) = describe_extra_tokens(l.external_tokens, n, manager_token_count) {
+        held.push(m);
+    }
     if !held.is_empty() {
         text.push_str(&format!(" Also saved: {}.", held.join("; ")));
     }
@@ -230,8 +241,16 @@ pub fn describe_locations(
         if disc_away > 0 {
             away_extras.push(discovery_token_count(disc_away));
         }
+        let ext_away = if target == BackendKind::Vault && !keychain_checked {
+            0
+        } else {
+            l.external_tokens.outside(target)
+        };
+        if ext_away > 0 {
+            away_extras.push(manager_token_count(ext_away));
+        }
         if !away_extras.is_empty() {
-            let plural = away_extras.len() > 1 || mcp_away > 1 || disc_away > 1;
+            let plural = away_extras.len() > 1 || mcp_away > 1 || disc_away > 1 || ext_away > 1;
             text.push_str(&format!(
                 " {} {} not in {}, where new ones are saved, so {} not found until moved.",
                 away_extras.join(" and "),
@@ -262,6 +281,7 @@ pub struct MoveOffer {
     pub sync_passphrase: bool,
     pub mcp_tokens: usize,
     pub discovery_tokens: usize,
+    pub external_tokens: usize,
 }
 
 impl MoveOffer {
@@ -272,6 +292,7 @@ impl MoveOffer {
             + usize::from(self.sync_passphrase)
             + self.mcp_tokens
             + self.discovery_tokens
+            + self.external_tokens
     }
 }
 
@@ -298,6 +319,7 @@ pub fn move_offer(
         sync_passphrase: l.sync_passphrase.outside(target),
         mcp_tokens: l.mcp_tokens.outside(target),
         discovery_tokens: l.discovery_tokens.outside(target),
+        external_tokens: l.external_tokens.outside(target),
     };
     (offer.items() > 0).then_some(offer)
 }
@@ -363,6 +385,9 @@ pub fn move_label(offer: &MoveOffer) -> String {
     }
     if offer.discovery_tokens > 0 {
         parts.push(discovery_token_count(offer.discovery_tokens));
+    }
+    if offer.external_tokens > 0 {
+        parts.push(manager_token_count(offer.external_tokens));
     }
     let what = match parts.as_slice() {
         [] => String::new(),
@@ -522,6 +547,7 @@ mod tests {
             sync_passphrase: false,
             mcp_tokens: 0,
             discovery_tokens: 0,
+            external_tokens: 0,
         }
     }
 
@@ -713,6 +739,7 @@ mod tests {
             sync_passphrase: false,
             mcp_tokens: 0,
             discovery_tokens: 0,
+            external_tokens: 0,
         };
         assert_eq!(
             move_label(&worst),
@@ -961,5 +988,28 @@ mod tests {
         );
         assert!(may_start_switch(false));
         assert!(!may_start_switch(true));
+    }
+
+    #[test]
+    fn saved_password_manager_tokens_are_counted_and_moved() {
+        let l = SecretLocations {
+            external_tokens: ExtraSecretCounts {
+                only_vault: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let text = describe_locations(
+            &l,
+            Some(BackendKind::Keychain),
+            true,
+            false,
+            nekoterm_core::platform::keychain_names(),
+        );
+        assert!(text.contains("2 password manager tokens"), "{text}");
+        assert!(text.contains("not found until moved"), "{text}");
+        let offer = move_offer(&l, Some(BackendKind::Keychain), true).expect("offer");
+        assert_eq!(offer.items(), 2);
+        assert!(move_label(&offer).contains("2 password manager tokens"));
     }
 }

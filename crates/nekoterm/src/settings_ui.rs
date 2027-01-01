@@ -7337,6 +7337,22 @@ impl SettingsDialog {
                 )
                 .py(px(8.0)),
             )
+            .child(self.setting_row_stacked(
+                "password_managers",
+                compact_button(
+                    "open-password-managers",
+                    "Password managers...",
+                    ButtonKind::Secondary,
+                    true,
+                    p,
+                    cx.listener(|_this, _e, _w, cx| {
+                        cx.emit(AppRequest::Open(DialogKind::PasswordManagers))
+                    }),
+                )
+                .py(px(8.0)),
+                p,
+                cx,
+            ))
             .child(section_title(t(locale, Msg::SshKeysSection), p))
             .child(form_row(
                 "SSH keypair",

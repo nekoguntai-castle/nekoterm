@@ -159,6 +159,7 @@ fn field_label(path: &str) -> String {
         "description" => "Description",
         "profile_id" => "Profile",
         "log" => "Session logging",
+        "external_refs" => "Password manager entries",
         "session" => "Connection",
         "session.host" => "Host",
         "session.port" => "Port",

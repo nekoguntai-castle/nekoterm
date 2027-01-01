@@ -1,0 +1,70 @@
+# Passwords from a password manager
+
+A bookmark can take a password, a key passphrase or a proxy password from 1Password, Bitwarden,
+KeePassXC, HashiCorp Vault or `pass` (not offered on Windows) instead of from NekoTerm's own
+saved passwords. The bookmark holds only the names of the entry. The value is looked up when it is
+needed and is not saved by NekoTerm.
+
+## Switching a manager on
+
+Settings > Security > **Password managers...**. Every manager is off until you switch it on, and
+nothing is started or contacted for one that is off. The settings belong to this computer: they are
+never exported or synced. Tokens are kept where saved passwords are kept (system keychain or
+encrypted vault). An empty token field keeps what is saved; **Remove** deletes it. **Test** asks the
+manager with the values on screen.
+
+| Manager | What it needs | Settings | Token |
+| --- | --- | --- | --- |
+| 1Password | the `op` command line tool, signed in or linked to the desktop app | account (optional) | none |
+| Bitwarden | the `bw` command line tool, logged in | use `BW_SESSION` from the environment (off) | session key from `bw unlock` |
+| KeePassXC | `keepassxc-cli` and a database | database file, key file (optional) | database password (none with a key file only) |
+| HashiCorp Vault | a server with a KV secrets engine, HTTPS (HTTP only on this computer) | address, KV version, namespace, use `VAULT_TOKEN` from the environment (off) | Vault token |
+| pass | `pass`, and `gpg` able to unlock your key | store folder (default: `PASSWORD_STORE_DIR`, else `~/.password-store`) | none |
+
+## Using an entry in a bookmark
+
+In the bookmark editor, choose **From a password manager** for a password, passphrase or proxy
+password (SSH, telnet, RDP, VNC, and hosts typed into a jump chain), pick the manager and fill in
+the fields. **Paste a reference** fills them from text such as `op://vault/item/field`.
+**Test lookup** reports only "Found" or the error.
+
+A password already saved in NekoTerm stays saved; the editor says it is no longer used and offers
+to remove it. Changing a bookmark's type, or removing a jump host, drops the entries that have no
+place any more.
+
+## Reference formats
+
+| Manager | Format |
+| --- | --- |
+| 1Password | `op://vault/item[/section]/field` |
+| Bitwarden | `bw://item[#field]`: item id or exact name; `password` (default), `notes` or `field:<name>` |
+| KeePassXC | `keepassxc://path/to/entry[#attribute]` (default `Password`) |
+| HashiCorp Vault | `vault://mount/path#field` (not `sys`, `auth`, `cubbyhole`, `identity`) |
+| pass | `pass://path/to/entry[#field]`: the first line, or the `field: value` line |
+
+At most 512 characters, no control or invisible characters, no part starting with `-`, no `.` or
+`..` part.
+
+## When a lookup fails
+
+NekoTerm never uses a password saved in NekoTerm in its place. A connection you are watching says
+why and then asks you. The multi-host runner and automatic reconnects fail with the reason. In the
+editor, **Test connection** stops with the reason.
+
+## Approvals
+
+A looked-up password goes only to a destination you approved on this computer. Pressing **Save** in
+the editor approves the entries shown there for the destination shown. An entry under a closed
+**Advanced** or **Jump hosts** section is not on screen and is not approved. A bookmark that was
+imported, synced, duplicated or made over MCP, or whose destination or entry was changed anywhere
+other than the editor, asks
+before the first lookup. **Test connection** counts as approval for that one test and records
+nothing. A saved jump bookmark's own entry must already be approved.
+
+## Limits
+
+- 1Password and Bitwarden have not been tried against real accounts.
+- Looked-up values are wiped when NekoTerm drops them, but copies made inside the JSON and HTTP
+  libraries cannot be reliably wiped.
+- "This computer" means this NekoTerm data folder: a copied data folder carries its settings and
+  approvals with it.

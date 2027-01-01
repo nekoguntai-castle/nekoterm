@@ -535,6 +535,8 @@ pub enum DialogKind {
     HostDiscovery,
     /// Configure opt-in cloud, Ansible, Proxmox VE, and NetBox discovery sources & tokens.
     DiscoverySources,
+    /// External password managers on this computer: switches, settings and tokens.
+    PasswordManagers,
     /// Manage user-configured stdio MCP servers (`ui.mcp_servers`).
     McpServers,
     /// Run one command on many SSH bookmarks (`multi_runner_ui.rs`).

@@ -594,6 +594,7 @@ fn action_buttons_stay_compact(cx: &mut TestAppContext) {
             None,
             &[
                 "open-secrets",
+                "open-password-managers",
                 "open-keygen",
                 "open-keys",
                 "open-known-hosts",

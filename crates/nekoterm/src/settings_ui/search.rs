@@ -113,6 +113,21 @@ pub const PAGE_HITS: &[PageHit] = &[
         section: SettingsSection::Profiles,
     },
     PageHit {
+        key: "password_managers",
+        title: "Password managers",
+        description: "Take passwords from 1Password, Bitwarden, KeePassXC, HashiCorp Vault or pass",
+        keywords: &[
+            "1password",
+            "bitwarden",
+            "keepassxc",
+            "keepass",
+            "hashicorp",
+            "vault token",
+            "secrets",
+        ],
+        section: SettingsSection::Secrets,
+    },
+    PageHit {
         key: "quick_commands",
         title: "Quick commands",
         description: "Saved text commands and snippets sent to the active terminal",
@@ -1374,7 +1389,9 @@ mod tests {
             assert!(
                 matches!(
                     h.section,
-                    SettingsSection::Profiles | SettingsSection::QuickCommands
+                    SettingsSection::Profiles
+                        | SettingsSection::QuickCommands
+                        | SettingsSection::Secrets
                 ),
                 "{:?}",
                 h.section

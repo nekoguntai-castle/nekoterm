@@ -5,6 +5,10 @@
 
 pub mod form;
 mod inherit;
+mod ref_form;
+#[cfg(all(test, not(windows)))]
+mod ref_tests;
+mod ref_ui;
 mod stream_ui;
 
 use crate::app::{
@@ -295,6 +299,7 @@ fn saved_when_absent(loc: nekoterm_store::secrets::SecretLocation) -> Saved {
 /// The hint under every secret field's label (password, key passphrase, proxy password): short, and
 /// true for all of them. It replaces a long line that sat under "Show what I type".
 const SECRET_HINT: &str = "Kept outside the bookmark.";
+const EXTERNAL_HINT: &str = "Looked up when needed.";
 
 /// The user name may be left empty only when ssh_config names a user for this host: a match that
 /// sets only a port, a key or a jump host does not supply one.
@@ -338,6 +343,8 @@ struct SecretStatus {
     problem: Option<String>,
     /// The vault must be made or unlocked first (the button that says which).
     unlock: Option<VaultNeed>,
+    /// Saved jump host passwords and passphrases, by slot.
+    hops: HashMap<String, Saved>,
 }
 
 /// A shown test result is stale when the form was edited after the run started.
@@ -395,6 +402,9 @@ struct Stale {
     pick: Pick,
 }
 
+/// The bookmark is written but a password manager approval is not.
+const APPROVAL_NOT_RECORDED: &str = "The bookmark was saved, but its password manager approval could not be recorded, so NekoTerm will ask at the next connection.";
+
 /// Typed secrets, zeroised on drop.
 #[derive(Default)]
 struct TypedSecrets {
@@ -403,6 +413,8 @@ struct TypedSecrets {
     proxy_password: Option<Zeroizing<String>>,
     /// (inline hop id, password)
     hops: Vec<(String, Zeroizing<String>)>,
+    /// Jump host slots whose saved secret is to be removed.
+    remove_hops: Vec<String>,
 }
 
 type SecretFor<'a> = &'a dyn Fn(
@@ -479,6 +491,9 @@ fn touched_secret_keys(
     }
     for (hid, _) in &typed.hops {
         keys.push(SecretKey::new(id, slots::hop_password(hid)));
+    }
+    for slot in &typed.remove_hops {
+        keys.push(SecretKey::new(id, slot.clone()));
     }
     keys
 }
@@ -614,6 +629,9 @@ fn save_blocking(
             SecretKey::new(&saved.id, slots::hop_password(hid)),
             Some(SecretString::new(v.as_str())),
         ));
+    }
+    for slot in &typed.remove_hops {
+        ops.push((SecretKey::new(&saved.id, slot.clone()), None));
     }
     // Saved secrets the new destination must not inherit, and that were not typed again.
     let lost = keys
@@ -755,6 +773,7 @@ impl TypedSecrets {
         }
         if !hops {
             self.hops.clear();
+            self.remove_hops.clear();
         }
     }
 }
@@ -835,6 +854,7 @@ fn close_question(ask: CloseAsk, then: crate::app::ConfirmThen) -> Option<Confir
 fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus {
     let st = svc.store();
     let mut status = SecretStatus {
+        hops: HashMap::new(),
         password: Saved::Unknown,
         passphrase: Saved::Unknown,
         proxy: Saved::Unknown,
@@ -864,6 +884,17 @@ fn probe_secret_status(svc: &crate::app::Services, b: &Bookmark) -> SecretStatus
                 status.password = probe(SecretKey::password(&b.id))?;
                 status.passphrase = probe(SecretKey::passphrase(&b.id))?;
                 status.proxy = probe(SecretKey::proxy_password(&b.id))?;
+                if let Session::Ssh(s) = &b.session {
+                    for j in &s.jump_chain {
+                        let nekoterm_store::model::JumpHost::Inline(h) = j else {
+                            continue;
+                        };
+                        for slot in [slots::hop_password(&h.id), slots::hop_passphrase(&h.id)] {
+                            let v = probe(SecretKey::new(&b.id, slot.clone()))?;
+                            status.hops.insert(slot, v);
+                        }
+                    }
+                }
                 Ok(())
             })();
             if let Err(e) = r {
@@ -917,6 +948,36 @@ fn strip_removed_saved_secrets(
     SavedSecrets::from_lease(store.lease(token, filtered))
 }
 
+/// The saved secrets without those of the jump host slots the form is removing.
+fn without_removed_hops(
+    mut saved: SavedSecrets,
+    plan: &crate::connect::ConnectPlan,
+    b: &Bookmark,
+    removed: &[String],
+    store: &nekoterm_store::Store,
+    token: LockToken,
+) -> SavedSecrets {
+    let mut set = crate::connect::prompter::SecretSet::default();
+    for hop in &plan.hops {
+        let id = hop.inline_id.as_deref().filter(|_| hop.owner == b.id);
+        if let Some(v) = saved
+            .password(hop.index)
+            .filter(|_| !id.is_some_and(|i| removed.contains(&slots::hop_password(i))))
+        {
+            set.passwords.insert(hop.index, v);
+        }
+        if let Some(v) = saved
+            .passphrase(hop.index)
+            .filter(|_| !id.is_some_and(|i| removed.contains(&slots::hop_passphrase(i))))
+        {
+            set.passphrases.insert(hop.index, v);
+        }
+    }
+    set.proxy_password = saved.proxy_password();
+    saved.release();
+    SavedSecrets::from_lease(store.lease(token, set))
+}
+
 pub struct BookmarkEditor {
     focus: FocusHandle,
     target: EditTarget,
@@ -952,6 +1013,15 @@ pub struct BookmarkEditor {
     remove_password: bool,
     remove_passphrase: bool,
     remove_proxy_password: bool,
+    /// Jump host slots whose saved secret is to be removed.
+    remove_hops: HashSet<String>,
+    /// "Test lookup" per slot.
+    lookups: HashMap<String, ref_ui::LookupTest>,
+    lookup_checks: crate::bg_image::Latest,
+    /// Why the last "Paste a reference" gave nothing, and where.
+    paste_error: Option<(String, String)>,
+    /// Stops the lookups of the running connection test.
+    test_cancel: Option<ref_ui::CancelOnDrop>,
     save_error: Option<String>,
     save_retry: SaveRetry,
     saving: bool,
@@ -1085,6 +1155,22 @@ impl BookmarkEditor {
             this.refresh_inherited(cx);
             cx.notify();
         }));
+        // A change of the password managers' settings makes a lookup's result stale.
+        let mut managers = app::settings(cx)
+            .extra
+            .get(crate::ext_secrets_bridge::SETTING_KEY)
+            .cloned();
+        subs.push(cx.observe_global::<app::SettingsGlobal>(move |this, cx| {
+            let now = app::settings(cx)
+                .extra
+                .get(crate::ext_secrets_bridge::SETTING_KEY)
+                .cloned();
+            if now != managers {
+                managers = now;
+                this.lookups.clear();
+                cx.notify();
+            }
+        }));
         let touched = TouchedFields::new(m.jumps.len(), m.forwards.len(), m.env.len());
         let st_ui = stream_ui::StreamUi::new(p, cx);
         let mut ed = BookmarkEditor {
@@ -1114,6 +1200,7 @@ impl BookmarkEditor {
             attempted: false,
             load_state: LoadState::Loading,
             status: SecretStatus {
+                hops: HashMap::new(),
                 password: Saved::Unknown,
                 passphrase: Saved::Unknown,
                 proxy: Saved::Unknown,
@@ -1125,6 +1212,11 @@ impl BookmarkEditor {
             remove_password: false,
             remove_passphrase: false,
             remove_proxy_password: false,
+            remove_hops: HashSet::new(),
+            lookups: HashMap::new(),
+            lookup_checks: crate::bg_image::Latest::default(),
+            paste_error: None,
+            test_cancel: None,
             save_error: None,
             save_retry: SaveRetry::None,
             saving: false,
@@ -1184,6 +1276,7 @@ impl BookmarkEditor {
                 let status = match &b {
                     Some(b) => probe_secret_status(&svc, b),
                     None => SecretStatus {
+                        hops: HashMap::new(),
                         password: Saved::Unknown,
                         passphrase: Saved::Unknown,
                         proxy: Saved::Unknown,
@@ -1409,6 +1502,9 @@ impl BookmarkEditor {
                 if this.status.proxy.none_here() {
                     this.remove_proxy_password = false;
                 }
+                let status = &this.status;
+                this.remove_hops
+                    .retain(|s| status.hops.get(s).is_some_and(|v| !v.none_here()));
                 cx.notify();
             },
         );
@@ -1430,7 +1526,16 @@ impl BookmarkEditor {
             "port" if self.m.kind == Kind::Ssh => "22".into(),
             "font_family" => self.inherited_text(inherit::Field::FontFamily, cx),
             "font_size" => self.inherited_text(inherit::Field::FontSize, cx),
-            _ => Self::placeholder(id).into(),
+            _ => match form::parse_field_id(id) {
+                Some((slot, i)) => self
+                    .m
+                    .refs
+                    .get(slot)
+                    .and_then(|r| r.fields().into_iter().find(|(n, ..)| *n == i))
+                    .map_or("", |(.., ph)| ph)
+                    .into(),
+                None => Self::placeholder(id).into(),
+            },
         };
         let idc = id.to_string();
         let multiline = id == "description";
@@ -1724,6 +1829,9 @@ impl BookmarkEditor {
     ) {
         self.sync(cx);
         f(&mut self.m, &mut self.touched);
+        self.m.prune_refs();
+        let slots = self.m.ref_slots();
+        self.remove_hops.retain(|s| slots.contains(s));
         self.rebuild(window, cx);
         self.test_gen = self.test_gen.wrapping_add(1);
         self.save_error = None;
@@ -1735,6 +1843,7 @@ impl BookmarkEditor {
         self.test_checks.next();
         self.test = TestState::Idle;
         self.test_guard = None;
+        self.test_cancel = None;
         self._test_wait = None;
         self.test_needs_unlock = false;
         self.test_gen = self.test_gen.wrapping_add(1);
@@ -1746,10 +1855,11 @@ impl BookmarkEditor {
         if self.m.kind != Kind::Ssh {
             return vec!["password", "passphrase"];
         }
+        // A row with a password manager entry stays, as one with a saved password does.
         form::auth_rows_for(
             &self.m,
-            self.status.password.is_stored(),
-            self.status.passphrase.is_stored(),
+            self.status.password.is_stored() || self.has_ref(slots::PASSWORD),
+            self.status.passphrase.is_stored() || self.has_ref(slots::PASSPHRASE),
         )
     }
 
@@ -1760,13 +1870,17 @@ impl BookmarkEditor {
         };
         let shown = self.shown_secret_rows();
         let mut t = TypedSecrets {
-            password: get(&self.password).filter(|_| shown.contains(&"password")),
-            passphrase: get(&self.passphrase).filter(|_| shown.contains(&"passphrase")),
-            proxy_password: get(&self.proxy_password),
+            password: get(&self.password)
+                .filter(|_| shown.contains(&"password") && !self.has_ref(slots::PASSWORD)),
+            passphrase: get(&self.passphrase)
+                .filter(|_| shown.contains(&"passphrase") && !self.has_ref(slots::PASSPHRASE)),
+            proxy_password: get(&self.proxy_password)
+                .filter(|_| !self.has_ref(slots::PROXY_PASSWORD)),
             hops: Vec::new(),
+            remove_hops: self.remove_hops.iter().cloned().collect(),
         };
         for h in &self.m.jumps {
-            if h.is_ref {
+            if h.is_ref || self.has_ref(&slots::hop_password(&h.id)) {
                 continue;
             }
             if let Some(v) = self.hop_pw.get(&h.id).and_then(get) {
@@ -1813,6 +1927,7 @@ impl BookmarkEditor {
             self.hint_checks.next();
         }
         self.m.set_kind(k);
+        self.m.prune_refs();
         self.folds = form::initial_folds(&self.m, matches!(self.target, EditTarget::New { .. }));
         self.rebuild(window, cx);
         if cleared {
@@ -1849,6 +1964,7 @@ impl BookmarkEditor {
             || self.remove_password
             || self.remove_passphrase
             || self.remove_proxy_password
+            || !t.remove_hops.is_empty()
     }
 
     // ------------------------------------------------------------- actions
@@ -1966,6 +2082,9 @@ impl BookmarkEditor {
             self.remove_proxy_password,
         );
         let svc = app::services(cx);
+        // What was on screen when Save was pressed, for the password manager approvals.
+        let mine = bookmark.clone();
+        let shown = self.shown_ref_slots();
         self.saving = true;
         self.save_error = None;
         self.save_retry = SaveRetry::None;
@@ -1974,8 +2093,8 @@ impl BookmarkEditor {
             window,
             cx,
             move || {
-                save_blocking(
-                    svc,
+                let r = save_blocking(
+                    svc.clone(),
                     bookmark,
                     existing,
                     opened_profile,
@@ -1983,10 +2102,34 @@ impl BookmarkEditor {
                     typed,
                     (rm_pw, rm_pp, rm_proxy),
                     &|svc| svc.secret_store(),
-                )
+                );
+                let written = match &r {
+                    Ok((b, ..)) => Some(b),
+                    Err(e) => e.saved.as_ref(),
+                };
+                let approved = match (&svc, written) {
+                    (Some(svc), Some(b)) => ref_ui::approve_shown(&mine, b, &shown, &|t| {
+                        crate::ext_secrets_bridge::approve(
+                            svc,
+                            &b.id,
+                            &t.slot,
+                            &t.reference,
+                            &t.dest,
+                        )
+                        .is_ok()
+                    }),
+                    _ => true,
+                };
+                (r, approved)
             },
-            move |this, r, window, cx| {
+            move |this, (r, approved), window, cx| {
                 this.saving = false;
+                if !approved {
+                    cx.emit(AppRequest::Toast(
+                        ToastLevel::Warning,
+                        APPROVAL_NOT_RECORDED.into(),
+                    ));
+                }
                 match r {
                     Ok((saved, lost, left_behind)) => {
                         let id = saved.id.clone();
@@ -2003,6 +2146,7 @@ impl BookmarkEditor {
                         {
                             f.update(cx, |f, cx| f.clear(cx));
                         }
+                        this.remove_hops.clear();
                         cx.emit(AppRequest::BookmarksChanged);
                         if left_behind {
                             cx.emit(AppRequest::Toast(
@@ -2115,6 +2259,7 @@ impl BookmarkEditor {
         }
         self.remove_password = false;
         self.remove_proxy_password = false;
+        self.remove_hops.retain(|s| !s.ends_with(".password"));
         self.m = FormModel::from_bookmark(&shown);
         self.initial = FormModel::from_bookmark(&stored);
         self.touched
@@ -2206,6 +2351,16 @@ impl BookmarkEditor {
             cx.notify();
             return;
         }
+        // A test sends the entry's password to the destination on screen: it must be on screen.
+        if self.reveal_unseen_refs() {
+            self.abort_test();
+            self.test = TestState::Failed(
+                "A password manager entry is under Advanced, now open. Check it, then press Test connection again."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let b = self.build_bookmark();
         let typed = self.typed_secrets(cx);
         let (rm_pw, rm_pp, rm_proxy) = (
@@ -2221,11 +2376,14 @@ impl BookmarkEditor {
         self._test_wait = None;
         let test_tok = self.test_checks.next();
         self.test_ran_gen = self.test_gen;
+        let cancel = nekoterm_core::ext_secrets::Cancel::new();
+        self.test_cancel = Some(ref_ui::CancelOnDrop(cancel.clone()));
         cx.notify();
         bg_in(
             window,
             cx,
-            move || -> Result<TestPrep, String> {
+            move || -> Result<TestPrep, ref_ui::Refusal> {
+                let not_run = |why: String| ref_ui::Refusal { why, locked: false };
                 let mut all: HashMap<String, Bookmark> = HashMap::new();
                 if let Some(svc) = &svc
                     && let Ok(v) = svc.store().list_bookmarks()
@@ -2238,7 +2396,7 @@ impl BookmarkEditor {
                     &lookup,
                     &PlanDefaults::from_ssh_config_with_settings(&settings),
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| not_run(e.to_string()))?;
                 let mut saved = SavedSecrets::none();
                 let mut warnings = plan.warnings.clone();
                 let mut locked = false;
@@ -2286,6 +2444,25 @@ impl BookmarkEditor {
                         token.clone(),
                     );
                 }
+                if let Some(svc) = &svc
+                    && let Some((store, token)) = lock.as_ref()
+                {
+                    // A saved jump host secret the form is removing is not used.
+                    if !typed.remove_hops.is_empty() {
+                        saved = without_removed_hops(
+                            saved,
+                            &plan,
+                            &b,
+                            &typed.remove_hops,
+                            store,
+                            token.clone(),
+                        );
+                    }
+                    let external = ref_ui::external_for_test(svc, &b, &all, &plan, &cancel)?;
+                    if !external.is_empty() {
+                        saved = external.apply(saved, &plan, store, token.clone());
+                    }
+                }
                 if let Some(p) = &typed.password {
                     saved
                         .typed_mut()
@@ -2321,7 +2498,9 @@ impl BookmarkEditor {
                 }
                 match r {
                     Err(e) => {
-                        this.test = TestState::Failed(e);
+                        this.test_needs_unlock = e.locked;
+                        this.test = TestState::Failed(e.why);
+                        this.scroll.scroll_to_bottom();
                         cx.notify();
                     }
                     Ok((options, saved, warnings, locked, lock)) => {
@@ -2616,7 +2795,7 @@ impl BookmarkEditor {
 
     fn secret_row(
         &self,
-        label: &str,
+        (label, slot): (&str, &str),
         field: &Entity<TextField>,
         saved: Saved,
         remove: bool,
@@ -2624,12 +2803,22 @@ impl BookmarkEditor {
         toggle_remove: impl Fn(&mut Self) + 'static,
     ) -> gpui::Div {
         let p = &self.palette;
+        let mut col = div()
+            .vbox()
+            .gap(px(2.0))
+            .child(self.source_choice(slot, cx));
+        if self.has_ref(slot) {
+            col = col
+                .child(self.ref_panel(slot, cx))
+                .children(self.unused_saved(slot, saved, remove, cx, toggle_remove));
+            return form_row(label.to_string(), Some(EXTERNAL_HINT.into()), col, p);
+        }
+        col = col.child(field.clone());
         let status = saved_status_text(
             saved,
             self.status.store,
             nekoterm_core::platform::keychain_names(),
         );
-        let mut col = div().vbox().gap(px(2.0)).child(field.clone());
         if !status.is_empty() {
             col = col.child(message(status, p.text_dim));
         }
@@ -2663,6 +2852,62 @@ impl BookmarkEditor {
             ));
         }
         form_row(label.to_string(), Some(SECRET_HINT.into()), col, p)
+    }
+
+    /// The password and key passphrase of a typed-in jump host.
+    fn hop_secrets(
+        &mut self,
+        hop_id: &str,
+        has_key: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let p = self.palette;
+        let pw = self.hop_pw_field(hop_id, window, cx);
+        let mut col = div().vbox();
+        for (label, slot, field) in [
+            ("Password", slots::hop_password(hop_id), Some(pw)),
+            ("Key passphrase", slots::hop_passphrase(hop_id), None),
+        ] {
+            let saved = self
+                .status
+                .hops
+                .get(&slot)
+                .copied()
+                .unwrap_or(Saved::Unknown);
+            let external = self.has_ref(&slot);
+            if field.is_none() && !has_key && !external && !saved.is_stored() {
+                continue;
+            }
+            let remove = self.remove_hops.contains(&slot);
+            let toggled = slot.clone();
+            let toggle = move |this: &mut Self| {
+                if !this.remove_hops.remove(&toggled) {
+                    this.remove_hops.insert(toggled.clone());
+                }
+            };
+            let mut c = div()
+                .vbox()
+                .gap(px(2.0))
+                .child(self.source_choice(&slot, cx));
+            let hint = if external {
+                c = c
+                    .child(self.ref_panel(&slot, cx))
+                    .children(self.unused_saved(&slot, saved, remove, cx, toggle));
+                EXTERNAL_HINT
+            } else if let Some(f) = field {
+                c = c.child(f);
+                "Saved for this hop; leave empty to keep."
+            } else {
+                c = c.child(message(
+                    "NekoTerm asks for it when the key needs it.",
+                    p.text_dim,
+                ));
+                SECRET_HINT
+            };
+            col = col.child(form_row(label, Some(hint.into()), c, &p));
+        }
+        col
     }
 
     fn swatches(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3062,7 +3307,7 @@ impl BookmarkEditor {
                 "password" => {
                     let pw = self.password.clone();
                     c = c.child(self.secret_row(
-                        "Password",
+                        ("Password", slots::PASSWORD),
                         &pw,
                         self.status.password,
                         self.remove_password,
@@ -3091,7 +3336,7 @@ impl BookmarkEditor {
                 "passphrase" => {
                     let pp = self.passphrase.clone();
                     c = c.child(self.secret_row(
-                        "Key passphrase",
+                        ("Key passphrase", slots::PASSPHRASE),
                         &pp,
                         self.status.passphrase,
                         self.remove_passphrase,
@@ -3196,7 +3441,7 @@ impl BookmarkEditor {
             c = c.child(self.row("Proxy user", "proxy_user", None));
             let ppw = self.proxy_password.clone();
             c = c.child(self.secret_row(
-                "Proxy password",
+                ("Proxy password", slots::PROXY_PASSWORD),
                 &ppw,
                 self.status.proxy,
                 self.remove_proxy_password,
@@ -3521,13 +3766,8 @@ impl BookmarkEditor {
                     ),
                     &p,
                 ));
-                let pw = self.hop_pw_field(&h.id, window, cx);
-                card = card.child(form_row(
-                    "Password",
-                    Some("Saved for this hop; leave empty to keep.".into()),
-                    pw,
-                    &p,
-                ));
+                let has_key = !h.key_path.trim().is_empty();
+                card = card.child(self.hop_secrets(&h.id, has_key, window, cx));
             }
             col = col.child(card);
         }
@@ -3733,7 +3973,7 @@ impl BookmarkEditor {
         }
         let pw = self.password.clone();
         c = c.child(self.secret_row(
-            "Password",
+            ("Password", slots::PASSWORD),
             &pw,
             self.status.password,
             self.remove_password,
@@ -4122,7 +4362,15 @@ impl BookmarkEditor {
                 )
             }
             TestState::Failed(e) => {
-                col = col.child(message(format!("Test not run: {e}"), p.danger))
+                col = col.child(message(format!("Test not run: {e}"), p.danger));
+                if self.test_needs_unlock {
+                    col =
+                        col.child(div().flex().child(
+                            Btn::secondary("unlock-test", "Unlock the vault...", &p).on(
+                                cx.listener(|this, _e, _w, cx| this.unlock(VaultNeed::Unlock, cx)),
+                            ),
+                        ));
+                }
             }
             TestState::Done(r, warnings) => {
                 col = col.child(message(
@@ -4561,6 +4809,7 @@ mod tests {
         let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
         let b = nekoterm_store::Bookmark::ssh("web", "web.example.com", "deploy");
         let typed = TypedSecrets {
+            remove_hops: Vec::new(),
             password: Some(Zeroizing::new("hunter2".to_string())),
             ..Default::default()
         };
@@ -4591,6 +4840,7 @@ mod tests {
         let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
         let b = nekoterm_store::Bookmark::ssh("web", "web.example.com", "deploy");
         let typed = TypedSecrets {
+            remove_hops: Vec::new(),
             password: Some(Zeroizing::new("hunter2".to_string())),
             ..Default::default()
         };
@@ -4846,6 +5096,7 @@ mod tests {
         let before = kc.1.load(std::sync::atomic::Ordering::SeqCst);
         let svc = crate::app::Services::new(store.clone());
         let typed = TypedSecrets {
+            remove_hops: Vec::new(),
             password: Some(Zeroizing::new("new".to_string())),
             ..Default::default()
         };
@@ -4905,6 +5156,7 @@ mod tests {
             s.host = "elsewhere.example.com".into();
         }
         let typed = TypedSecrets {
+            remove_hops: Vec::new(),
             password: Some(Zeroizing::new("new".to_string())),
             ..Default::default()
         };
@@ -4980,6 +5232,7 @@ mod tests {
 
     fn typed_password() -> TypedSecrets {
         TypedSecrets {
+            remove_hops: Vec::new(),
             password: Some(Zeroizing::new("hunter2".to_string())),
             ..Default::default()
         }
@@ -5267,6 +5520,7 @@ mod tests {
         let svc = crate::app::Services::new(nekoterm_store::Store::open_in_memory().unwrap());
         let b = nekoterm_store::Bookmark::ssh("web", "web.example.com", "deploy");
         let typed = TypedSecrets {
+            remove_hops: Vec::new(),
             password: Some(Zeroizing::new("hunter2".to_string())),
             ..Default::default()
         };
@@ -5293,6 +5547,7 @@ mod tests {
     #[test]
     fn typed_secrets_that_do_not_belong_to_the_kind_are_not_kept() {
         let mk = || TypedSecrets {
+            remove_hops: Vec::new(),
             password: Some(Zeroizing::new("pw".into())),
             passphrase: Some(Zeroizing::new("pp".into())),
             proxy_password: Some(Zeroizing::new("px".into())),
@@ -5846,6 +6101,7 @@ mod gpui_tests {
             None,
             None,
             TypedSecrets {
+                remove_hops: Vec::new(),
                 password: None,
                 passphrase: Some(Zeroizing::new("new-pp".into())),
                 proxy_password: None,

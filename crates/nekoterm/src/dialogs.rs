@@ -130,6 +130,7 @@ pub fn can_open(kind: &DialogKind, services_ready: bool, temporary: bool) -> boo
             | DialogKind::SshConfigImport { .. }
             | DialogKind::Unlock { .. }
             | DialogKind::DiscoverySources
+            | DialogKind::PasswordManagers
             | DialogKind::McpServers
             | DialogKind::MultiHostRunner
             | DialogKind::Keys
@@ -379,6 +380,26 @@ pub fn open(
             root.on_storage_changed_for(
                 id,
                 std::rc::Rc::new(move |w, cx| d_stor.update(cx, |d, cx| d.storage_changed(w, cx))),
+            );
+        }
+        DialogKind::PasswordManagers => {
+            let d =
+                cx.new(|cx| crate::password_managers_ui::PasswordManagersDialog::new(window, cx));
+            let id = root.push_modal(d.clone(), ModalRole::General, prev, window, cx);
+            pushed = Some(id);
+            let d_lock = d.clone();
+            let d_stor = d.clone();
+            root.on_unlock_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| d.update(cx, |d, cx| d.vault_unlocked(cx))),
+            );
+            root.on_lock_for(
+                id,
+                std::rc::Rc::new(move |cx| d_lock.update(cx, |d, cx| d.vault_locked(cx))),
+            );
+            root.on_storage_changed_for(
+                id,
+                std::rc::Rc::new(move |_w, cx| d_stor.update(cx, |d, cx| d.storage_changed(cx))),
             );
         }
         DialogKind::McpServers => {

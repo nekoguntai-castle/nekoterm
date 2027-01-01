@@ -375,6 +375,15 @@ const EXTRAS: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
     ),
     (
         "Security",
+        "passwords",
+        "Password managers...",
+        "button that opens a window",
+        "",
+        "local",
+        "settings_ui.rs:7345",
+    ),
+    (
+        "Security",
         "keys",
         "Generate SSH key... / View keys...",
         "two buttons that open windows",

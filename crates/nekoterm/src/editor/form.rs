@@ -2,12 +2,14 @@
 //! conversion to and from the store's `Bookmark` (unknown fields survive), and validation.
 //! Secrets are not part of the model; the view holds them in masked fields only.
 
+pub use super::ref_form::{RefForm, field_id, parse_field_id};
 use nekoterm_core::ssh::{KeyFileInfo, valid_host, valid_user};
 use nekoterm_store::Bookmark;
 use nekoterm_store::model::{
     AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, RdpClipboardMode,
     RdpSecurityMode, RdpSession, Session, SshSession, VncSession, default_auth_order,
 };
+use nekoterm_store::secrets::slots;
 use nekoterm_store::util::has_control_chars;
 use std::collections::BTreeMap;
 
@@ -68,6 +70,9 @@ pub struct FwdForm {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormModel {
     pub kind: Kind,
+    /// The slots whose password comes from a password manager; a slot not here is "Saved in
+    /// NekoTerm". Only the slots of [`FormModel::ref_slots`] are written.
+    pub refs: BTreeMap<String, RefForm>,
     pub title: String,
     pub group_id: Option<String>,
     pub color: String,
@@ -352,6 +357,12 @@ impl FormModel {
     pub fn from_bookmark(b: &Bookmark) -> FormModel {
         let mut m = FormModel {
             kind: Kind::Ssh,
+            refs: b
+                .external_refs
+                .iter()
+                .filter(|(slot, _)| is_ref_slot(slot))
+                .map(|(slot, r)| (slot.clone(), RefForm::from_stored(r)))
+                .collect(),
             title: b.title.clone(),
             group_id: b.group_id.clone(),
             color: b.color.clone().unwrap_or_default(),
@@ -622,6 +633,7 @@ impl FormModel {
         if matches!(self.kind, Kind::Other(_)) {
             return;
         }
+        let kind_before = b.kind_str().to_string();
         b.title = self.title.trim().to_string();
         b.group_id = self.group_id.clone();
         let c = self.color.trim();
@@ -762,6 +774,48 @@ impl FormModel {
             }
             Kind::Other(_) => {}
         }
+        // References: the form's, for the slots it has. A slot this build does not know stays
+        // (a newer one wrote it) unless the type changed.
+        let same_kind = b.kind_str() == kind_before;
+        b.external_refs
+            .retain(|slot, _| same_kind && !is_ref_slot(slot));
+        for slot in self.ref_slots() {
+            if let Some(r) = self.refs.get(&slot) {
+                b.external_refs.insert(slot, r.text());
+            }
+        }
+    }
+
+    /// The slots that can take a reference as the form stands.
+    pub fn ref_slots(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        match self.kind {
+            Kind::Ssh => {
+                v.push(slots::PASSWORD.to_string());
+                v.push(slots::PASSPHRASE.to_string());
+                if matches!(self.proxy, ProxyChoice::Socks5 | ProxyChoice::Http) {
+                    v.push(slots::PROXY_PASSWORD.to_string());
+                }
+                for h in self.jumps.iter().filter(|h| !h.is_ref) {
+                    v.push(slots::hop_password(&h.id));
+                    v.push(slots::hop_passphrase(&h.id));
+                }
+            }
+            Kind::Telnet | Kind::Rdp | Kind::Vnc => v.push(slots::PASSWORD.to_string()),
+            _ => {}
+        }
+        v
+    }
+
+    /// Drop the references of slots that no longer exist (a removed jump host, another type).
+    /// A proxy switched off keeps its entry until the bookmark is saved, so switching back
+    /// brings it back.
+    pub fn prune_refs(&mut self) {
+        let mut keep = self.ref_slots();
+        if self.kind == Kind::Ssh {
+            keep.push(slots::PROXY_PASSWORD.to_string());
+        }
+        self.refs.retain(|slot, _| keep.contains(slot));
     }
 
     fn apply_ssh(&self, s: &mut SshSession, env: BTreeMap<String, String>) {
@@ -864,6 +918,9 @@ impl FormModel {
 
     /// Text of a form field by id (see `TEXT_IDS` and the list patterns).
     pub fn get_text(&self, id: &str) -> Option<String> {
+        if let Some((slot, i)) = parse_field_id(id) {
+            return self.refs.get(slot).and_then(|r| r.parts.get(i)).cloned();
+        }
         let t = match id {
             "title" => &self.title,
             "color" => &self.color,
@@ -896,6 +953,12 @@ impl FormModel {
     }
 
     pub fn set_text(&mut self, id: &str, v: &str) {
+        if let Some((slot, i)) = parse_field_id(id) {
+            if let Some(r) = self.refs.get_mut(slot) {
+                r.set(i, v);
+            }
+            return;
+        }
         let v = v.to_string();
         match id {
             "title" => self.title = v,
@@ -983,6 +1046,11 @@ impl FormModel {
         for i in 0..self.env.len() {
             v.push(format!("env.{i}.k"));
             v.push(format!("env.{i}.v"));
+        }
+        for slot in self.ref_slots() {
+            if let Some(r) = self.refs.get(&slot) {
+                v.extend(r.fields().iter().map(|(i, ..)| field_id(&slot, *i)));
+            }
         }
         v
     }
@@ -1231,6 +1299,14 @@ pub fn validate_form_with(m: &FormModel, alias_known: bool) -> Vec<FieldError> {
         Kind::Rdp => validate_remote_desktop(m, true, &mut out),
         Kind::Vnc => validate_remote_desktop(m, false, &mut out),
         Kind::Other(_) => {}
+    }
+    for slot in m.ref_slots() {
+        // An unchanged stored reference is the store's to judge, not the form's.
+        if let Some(r) = m.refs.get(&slot)
+            && let Err((i, why)) = r.reference()
+        {
+            out.push(err(field_id(&slot, i), why));
+        }
     }
     out
 }
@@ -1482,6 +1558,8 @@ pub fn folds_of(kind: &Kind) -> Vec<Fold> {
 pub fn fold_of_field(kind: &Kind, id: &str) -> Option<Fold> {
     let advanced = matches!(kind, Kind::Ssh | Kind::Local);
     match id {
+        _ if advanced && id.starts_with("ref:hop.") => Some(Fold::Jumps),
+        _ if advanced && id.starts_with("ref:proxy.") => Some(Fold::Advanced),
         "color" | "description" | "tags" => Some(Fold::Details),
         "font_size" | "font_family" => Some(Fold::Appearance),
         _ if advanced && id.starts_with("jump.") => Some(Fold::Jumps),
@@ -1878,6 +1956,16 @@ pub fn visible_errors<'a>(
     errs.iter()
         .filter(|e| attempted || touched.contains(&e.id))
         .collect()
+}
+
+/// Is `slot` one this build knows a reference can be in (of some type of bookmark)?
+fn is_ref_slot(slot: &str) -> bool {
+    slot == slots::PASSWORD
+        || slot == slots::PASSPHRASE
+        || slot == slots::PROXY_PASSWORD
+        || slot
+            .strip_prefix("hop.")
+            .is_some_and(|r| r.ends_with(".password") || r.ends_with(".passphrase"))
 }
 
 #[cfg(test)]

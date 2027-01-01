@@ -317,7 +317,7 @@ impl BookmarkEditor {
             }
             let pw = self.password.clone();
             c = c.child(self.secret_row(
-                "Password",
+                ("Password", nekoterm_store::secrets::slots::PASSWORD),
                 &pw,
                 self.status.password,
                 self.remove_password,
