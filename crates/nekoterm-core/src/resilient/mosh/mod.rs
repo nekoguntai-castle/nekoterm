@@ -1,5 +1,9 @@
 //! The Mosh client.
 
+#[allow(dead_code)] // until the engine is built
+mod frame;
+mod render;
+
 use super::MoshOptions;
 use crate::stream::{SessionKind, SessionPair, failed};
 use bytes::Bytes;
@@ -14,6 +18,9 @@ pub(crate) trait RemoteScreen: Send {
     /// The newest state applied, which is what to acknowledge.
     fn newest(&self) -> u64;
     fn echo_ack(&self) -> u64;
+    /// The emulator was resized, so what it shows is no longer known: the next [`RemoteScreen::take_output`] repaints
+    /// everything. Call it whenever the session's size changes.
+    fn redraw(&mut self) {}
     /// Bytes that take the emulator from what it shows to the newest state. `None`: nothing to draw.
     /// Call it only when they can be delivered: afterwards they count as shown.
     fn take_output(&mut self) -> Option<Bytes>;
