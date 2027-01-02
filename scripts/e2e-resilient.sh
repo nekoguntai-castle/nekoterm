@@ -91,11 +91,20 @@ sleep 1
 shot e02-exit
 
 # --- 3. nothing gets through
-F0=$(log_count "E2E_EVENT ssh_state=failed")
+U0=$(log_count "E2E_EVENT link_unanswered=1")
 pick Deaf 0.5
-check "a UDP port that does not get through is a failed start" 'wait_log_gt "E2E_EVENT ssh_state=failed" "$F0" 40'
-sleep 1
+check "a UDP port that does not get through shows the no-answer strip" 'wait_log_gt "E2E_EVENT link_unanswered=1" "$U0" 25'
+sleep 0.5
 shot d01-no-answer
+# Click "Connect with plain SSH" on the strip (top-right of the content pane in 1000x640).
+C0=$(log_count "E2E_EVENT ssh_state=connected")
+$XI click $((WX+900)) $((WY+64)); sleep 0.5
+check "Connect with plain SSH recovers a blocked Mosh tab" 'wait_log_gt "E2E_EVENT ssh_state=connected" "$C0" 20'
+sleep 0.8
+type_line "echo four >> $MARK"
+check "what is typed reaches the plain SSH fallback session" 'until_ran four 1'
+check "plain SSH fallback keeps an SSH connection open" '[ "$(conns "$PORT_SSH")" -ge 1 ]'
+shot d02-plain-ssh
 
 # --- 4. secrets
 check "no start line of a server in the app log" '! grep -aqE "MOSH CONNECT|IDPASSKEY" "$OUT/app.log"'

@@ -173,6 +173,10 @@ fn until(
 ) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
+        // `TerminalView`'s wake task paces repaints on `background_executor().timer(FRAME_INTERVAL)`.
+        // Under `TestAppContext` that timer only fires when the test clock advances.
+        cx.background_executor
+            .advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
         if view.read_with(cx, |v, _| f(v)) {
             return;
@@ -401,6 +405,114 @@ fn cancelling_the_wait_closes_the_session(cx: &mut TestAppContext) {
     assert!(server.seen.closed.load(Ordering::SeqCst));
     view.read_with(cx, |v, _| {
         assert!(v.term.is_none() && v.link.is_none());
+        assert!(v._link_tick.is_none());
         assert!(matches!(v.state, State::Failed(Reason::Cancelled)));
     });
+}
+
+#[gpui::test]
+fn a_waiting_resilient_tab_hides_its_terminal_from_callers(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, start(Kind::Mosh));
+    let server = attach(&view, cx, Kind::Mosh, None);
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.term.is_some(),
+            "internal terminal exists to receive link events"
+        );
+        assert!(v.shown_term().is_none());
+        assert!(
+            v.terminal_view().is_none(),
+            "callers must not reach the unshown terminal before first contact"
+        );
+    });
+    server.link(LinkPhase::Connected);
+    until(&view, cx, "running", running);
+    view.read_with(cx, |v, _| {
+        assert!(v.terminal_view().is_some());
+    });
+}
+
+#[gpui::test]
+fn cancelling_a_waiting_mosh_tab_stops_the_link_tick(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, start(Kind::Mosh));
+    let _server = attach(&view, cx, Kind::Mosh, None);
+    assert!(view.read_with(cx, |v, _| v._link_tick.is_some()));
+    view.update(cx, |v, cx| v.cancel_connect(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v._link_tick.is_none());
+        assert!(v.link.is_none());
+    });
+}
+
+#[gpui::test]
+fn the_no_answer_and_no_contact_strips_render_visibly_and_do_not_overlap_the_terminal(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx, start(Kind::Mosh));
+    let server = attach(&view, cx, Kind::Mosh, None);
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+    };
+    cx.simulate_resize(gpui::size(px(800.0), px(400.0)));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("link-unanswered").is_none(),
+        "no-answer strip must stay hidden before ten seconds"
+    );
+
+    // Backdate the start of the wait past NO_ANSWER_AFTER and re-render.
+    view.update(cx, |v, cx| {
+        if let Some(l) = v.link.as_mut() {
+            l.phase = LinkPhase::AwaitingFirstContact {
+                since: Instant::now() - Duration::from_secs(11),
+            };
+        }
+        cx.notify();
+    });
+    draw(cx);
+    let win = cx.debug_bounds("ssh-view").expect("ssh-view laid out");
+    let unanswered = cx
+        .debug_bounds("link-unanswered")
+        .expect("no-answer strip rendered");
+    let try_again = cx
+        .debug_bounds("link-try-again")
+        .expect("Try again button rendered");
+    let plain = cx
+        .debug_bounds("link-plain-ssh")
+        .expect("Connect with plain SSH button rendered");
+    assert!(
+        unanswered.origin.y >= win.origin.y
+            && unanswered.bottom() <= win.bottom()
+            && unanswered.size.height > px(0.0),
+        "no-answer strip must lie inside the window: strip={unanswered:?}, win={win:?}"
+    );
+    assert!(
+        try_again.size.width > px(0.0) && plain.size.width > px(0.0),
+        "both recovery buttons must have positive size"
+    );
+
+    // Connect, then enter NoContact: the status strip must sit above the terminal without covering row 1.
+    server.link(LinkPhase::Connected);
+    until(&view, cx, "running", running);
+    server.link(LinkPhase::NoContact {
+        since: Instant::now() - Duration::from_secs(12),
+    });
+    until(&view, cx, "no contact", |v| v._link_tick.is_some());
+    draw(cx);
+    let status = cx
+        .debug_bounds("link-status")
+        .expect("no-contact status strip rendered");
+    let term = cx
+        .debug_bounds("ssh-term-body")
+        .expect("terminal rendered below strip");
+    assert!(
+        status.size.height > px(0.0) && status.origin.y >= win.origin.y,
+        "status strip must be visible at top: status={status:?}, win={win:?}"
+    );
+    assert!(
+        term.origin.y >= status.bottom(),
+        "status strip must not overlap the terminal's first row: status={status:?}, term={term:?}"
+    );
 }

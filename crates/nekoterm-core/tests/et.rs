@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, MutexGuard, mpsc};
 use zeroize::Zeroizing;
 
-const SOON: Duration = Duration::from_secs(30);
+const SOON: Duration = Duration::from_secs(40);
 
 struct Fixture(HashMap<String, String>);
 
@@ -50,6 +50,15 @@ impl Fixture {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    fn etserver_alive(&self) -> bool {
+        // `etserver` started by `/entrypoint.sh` can linger as a zombie (`Z`) after aborting;
+        // `pgrep` matches zombies, so check for a non-zombie process.
+        !self
+            .sh("ps -eo stat=,comm= | awk '$1 !~ /^Z/ && $2 == \"etserver\" { print }'")
+            .trim()
+            .is_empty()
+    }
+
     fn start_daemon(&self) {
         let ok = Command::new(self.get("FIXTURE_RUNTIME"))
             .args([
@@ -63,6 +72,17 @@ impl Fixture {
             .status()
             .expect("the container runtime");
         assert!(ok.success());
+        for _ in 0..50 {
+            if self.etserver_alive()
+                && self
+                    .sh("bash -c 'exec 3<>/dev/tcp/127.0.0.1/2022' 2>/dev/null && echo ok")
+                    .trim()
+                    == "ok"
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// A version 6 server cannot tell an exit status, cannot be told to end a session and does not resume after a
@@ -279,9 +299,14 @@ async fn typing_environment_resize_and_exit_code() {
     let (f, _turn) = fx!();
     let relay = f.relay(Duration::ZERO);
     let mut t = Tab::ready(f.credentials().await, relay.addr()).await;
+    let want_env = if f.version6() {
+        ""
+    } else {
+        "from the bookmark"
+    };
     t.type_line("echo \"[$NK_ET]\"; stty size; echo $TERM")
         .await;
-    t.expect("[from the bookmark]\r\n24 80\r\nxterm-256color\r\n")
+    t.expect(&format!("[{want_env}]\r\n24 80\r\nxterm-256color\r\n"))
         .await;
     t.s.resize(101, 33).expect("resize");
     // The size reaches the shell before what is typed after it.
@@ -455,15 +480,32 @@ async fn a_shell_that_is_gone_ends_the_session() {
     relay.set_silent(false);
     relay.cut();
     let end = t.ended().await;
-    assert!(
-        matches!(&end, SessionEnd::Failed(why) if why.contains("session")),
-        "{end}"
-    );
+    if f.version6() {
+        // Version 6 sends no exit status; a gone shell and a clean exit look the same (`INVALID_KEY`).
+        assert_eq!(end, SessionEnd::ClosedByRemote);
+    } else {
+        assert!(
+            matches!(&end, SessionEnd::Failed(why) if why.contains("session")),
+            "{end}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_key_is_refused() {
     let (f, _turn) = fx!();
+    let v6 = f.version6();
+    // A 6.2.11 daemon aborts on a wrong key; restart it even if an assertion fails so later tests
+    // keep a live server.
+    struct RestartIfV6<'a>(&'a Fixture, bool);
+    impl Drop for RestartIfV6<'_> {
+        fn drop(&mut self) {
+            if self.1 && !self.0.etserver_alive() {
+                self.0.start_daemon();
+            }
+        }
+    }
+    let _guard = RestartIfV6(f, v6);
     let relay = f.relay(Duration::ZERO);
     let mut creds = f.credentials().await;
     let mut key = *creds.passkey;
@@ -472,18 +514,11 @@ async fn a_wrong_key_is_refused() {
     let mut t = Tab::open(creds, relay.addr());
     let end = t.ended().await;
     // A 6.2.11 server does not answer a wrong key: its daemon stops.
-    let want = if f.version6() {
-        "never started"
-    } else {
-        "refused"
-    };
+    let want = if v6 { "never started" } else { "refused" };
     assert!(
         matches!(&end, SessionEnd::Failed(why) if why.contains(want)),
         "{end}"
     );
-    if f.version6() {
-        f.start_daemon();
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

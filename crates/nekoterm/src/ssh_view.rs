@@ -1437,6 +1437,8 @@ struct Link {
     contact: bool,
     /// Typed into the shell at the first contact.
     typed: Option<String>,
+    #[cfg(feature = "test-hooks")]
+    unanswered_logged: bool,
 }
 
 /// What a timer firing does to an offer.
@@ -2356,6 +2358,32 @@ impl SshView {
     #[cfg(all(test, not(windows)))]
     pub(crate) fn term_for_test(&self) -> Option<Entity<TerminalView>> {
         self.term.clone()
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn on_started_for_test(
+        &mut self,
+        opened: crate::resilient::Opened,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_started(opened, cols, rows, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn is_running_for_test(&self) -> bool {
+        matches!(self.state, State::Running)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn is_closed_for_test(&self) -> bool {
+        matches!(self.state, State::Closed)
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn link_phase_for_test(&self) -> Option<LinkPhase> {
+        self.link.as_ref().map(|l| l.phase.clone())
     }
 
     /// Register focus-in listeners on `window` (and re-register if moved to a different OS window).
@@ -3424,7 +3452,7 @@ impl SshView {
     }
 
     pub fn terminal_view(&self) -> Option<Entity<TerminalView>> {
-        self.term.clone()
+        self.shown_term().cloned()
     }
 
     pub fn is_observe(&self) -> bool {
@@ -3460,7 +3488,7 @@ impl SshView {
                 None => format!("Files \u{2014} {}", title_text(&self.start.label, "ssh")),
             };
         }
-        match &self.term {
+        match self.shown_term() {
             Some(t) => t.read(cx).title.clone(),
             None => title_text(&self.start.label, "ssh"),
         }
@@ -4950,6 +4978,8 @@ impl SshView {
             },
             contact: false,
             typed: opened.typed,
+            #[cfg(feature = "test-hooks")]
+            unanswered_logged: false,
         });
         let opts = &self.start.opts;
         if (!opts.jumps.is_empty() || opts.proxy.is_some())
@@ -5138,7 +5168,7 @@ impl SshView {
         self.request_reconnect(window, cx);
     }
 
-    /// What a tab with a Mosh or ET session shows over its terminal.
+    /// What a tab with a Mosh or ET session shows above its terminal or login log.
     fn link_strips(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let link = self.link.as_ref()?;
         let now = std::time::Instant::now();
@@ -5148,6 +5178,8 @@ impl SshView {
         }
         let bar = || {
             div()
+                .flex_none()
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -5161,11 +5193,21 @@ impl SshView {
                 .text_color(hsla(pal.text))
         };
         if let Some(reason) = unanswered {
-            let mut words = div().flex_1().min_w_0().child(reason.headline());
+            let mut words = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(reason.headline());
             for line in reason.explain() {
-                words = words.child(line);
+                words = words.child(
+                    div()
+                        .text_size(px(T_CAPTION))
+                        .text_color(hsla(pal.text_dim))
+                        .child(line),
+                );
             }
-            let button = |id, label, plain: bool| {
+            let button = |id: &'static str, label, plain: bool| {
                 crate::ui::widgets::button(
                     id,
                     label,
@@ -5176,10 +5218,12 @@ impl SshView {
                         this.retry_unanswered(plain, window, cx)
                     }),
                 )
+                .debug_selector(move || id.to_string())
             };
             return Some(
                 bar()
                     .id("link-unanswered")
+                    .debug_selector(|| "link-unanswered".to_string())
                     .child(words)
                     .child(button("link-try-again", "Try again", false))
                     .child(button("link-plain-ssh", "Connect with plain SSH", true))
@@ -5189,6 +5233,7 @@ impl SshView {
         let status = crate::resilient::status_line(&link.phase, now).map(|line| {
             let mut row = bar()
                 .id("link-status")
+                .debug_selector(|| "link-status".to_string())
                 .child(div().flex_1().min_w_0().child(line));
             if crate::resilient::offers_new_session(link.kind, &link.phase, now) {
                 row = row.child(crate::ui::widgets::button(
@@ -5238,10 +5283,8 @@ impl SshView {
         }
         Some(
             div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
+                .flex_none()
+                .w_full()
                 .flex()
                 .flex_col()
                 .children(status)
@@ -6038,6 +6081,7 @@ impl SshView {
         self.halt_x11_on_end();
         self.clear_share_state();
         // A session still waiting for its server is closed with the attempt.
+        self._link_tick = None;
         if self.link.take().is_some_and(|l| !l.contact) {
             self.term = None;
             self._term_sub = None;
@@ -7472,9 +7516,12 @@ impl Render for SshView {
         let bgc = nekoterm_store::Color::new(t.background.r, t.background.g, t.background.b);
         let mut root = div()
             .id("ssh-view")
+            .debug_selector(|| "ssh-view".to_string())
             .relative()
             .size_full()
-            .bg(self.settings.host_fill(hsla(bgc), self.term.is_some()))
+            .bg(self
+                .settings
+                .host_fill(hsla(bgc), self.shown_term().is_some()))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key));
         // A question this pane is too small for is shown in the window (when the pane is the focused
@@ -7485,7 +7532,16 @@ impl Render for SshView {
             .touch_id()
             .and(self.touch_waiting.as_ref())
             .filter(|_| too_small.is_none());
-        match (self.shown_term().cloned(), &self.files) {
+        #[cfg(feature = "test-hooks")]
+        if self.unanswered_so_far(std::time::Instant::now()).is_some()
+            && let Some(link) = self.link.as_mut()
+            && !link.unanswered_logged
+        {
+            link.unanswered_logged = true;
+            eprintln!("E2E_EVENT link_unanswered=1");
+        }
+        let link_strips = self.link_strips(&pal, cx);
+        let body: AnyElement = match (self.shown_term().cloned(), &self.files) {
             (Some(term), _) => {
                 if self.settings.ssh_resource_bar
                     && matches!(self.state, State::Running)
@@ -7508,19 +7564,22 @@ impl Render for SshView {
                         .text_size(px(T_CAPTION))
                         .text_color(hsla(pal.text_dim))
                         .child(nekoterm_core::ssh::metrics::format_strip(m));
-                    root = root.child(
-                        div()
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .child(strip)
-                            .child(div().flex_1().min_h_0().w_full().child(term.clone())),
-                    );
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(strip)
+                        .child(div().flex_1().min_h_0().w_full().child(term.clone()))
+                        .into_any_element()
                 } else {
-                    root = root.child(div().size_full().child(term.clone()));
+                    div()
+                        .size_full()
+                        .debug_selector(|| "ssh-term-body".to_string())
+                        .child(term.clone())
+                        .into_any_element()
                 }
             }
-            (None, Some((_, files))) => root = root.child(div().size_full().child(files.clone())),
+            (None, Some((_, files))) => div().size_full().child(files.clone()).into_any_element(),
             (None, None) => {
                 let to_c = |c: alacritty_terminal::vte::ansi::Rgb| {
                     nekoterm_store::Color::new(c.r, c.g, c.b)
@@ -7569,8 +7628,20 @@ impl Render for SshView {
                 {
                     col = col.child(self.text("Press Esc to cancel.", dim));
                 }
-                root = root.child(col);
+                col.into_any_element()
             }
+        };
+        if let Some(strips) = link_strips {
+            root = root.child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(strips)
+                    .child(div().flex_1().min_h_0().w_full().child(body)),
+            );
+        } else {
+            root = root.child(body);
         }
         if self.shown_term().is_none()
             && self.files.is_some()
@@ -7599,9 +7670,6 @@ impl Render for SshView {
             root = root.child(self.question_mark(k, &pal, cx));
         } else if let Some(b) = self.banner(cx) {
             root = root.child(b);
-        }
-        if let Some(s) = self.link_strips(&pal, cx) {
-            root = root.child(s);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {
             root = root.child(n);

@@ -4820,18 +4820,21 @@ mod tests {
     fn the_transport_is_hashed_only_when_set() {
         let mut b = Bookmark::ssh("t", "host", "user");
         b.id = "fixed".into();
-        assert_eq!(
-            hash_bookmark(&b),
+        // Both taken from a plain SSH bookmark before the transport fields existed. The app turns
+        // on serde_json's `preserve_order` (through gpui); this crate built alone sorts keys.
+        let sample = serde_json::json!({"b": 1, "a": 2}).to_string();
+        let keeps_order = sample.starts_with(r#"{"b""#);
+        let want = if keeps_order {
+            "d59c79dcff9d4488b9db90b4c065844a00ec36bf80e6752c4923b28c89a8a0c8"
+        } else {
             "d2eb7792140a7902e16070f6f3957971876b60e31d2e1da4c351f999475472ef"
-        );
+        };
+        assert_eq!(hash_bookmark(&b), want);
         let crate::model::Session::Ssh(s) = &mut b.session else {
             panic!("not ssh");
         };
         s.transport = crate::model::SshTransport::Mosh;
-        assert_ne!(
-            hash_bookmark(&b),
-            "d2eb7792140a7902e16070f6f3957971876b60e31d2e1da4c351f999475472ef"
-        );
+        assert_ne!(hash_bookmark(&b), want);
     }
 
     use super::*;

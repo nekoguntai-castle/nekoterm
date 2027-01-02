@@ -17,7 +17,7 @@ RT=${NEKOTERM_FIXTURE_RUNTIME:-docker}
 IMG=${NEKOTERM_RESILIENT_IMAGE:-nekoterm-resilient-fixture:1}
 FID=${NEKOTERM_FIXTURE_ID:-$(printf %s "$DIR" | cksum | cut -d' ' -f1)}
 NAME=nekoterm-resilient-fixture-$FID
-UDP_COUNT=20
+UDP_COUNT=40
 
 running() { $RT inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null | grep -q true; }
 port_of() { $RT port "$NAME" "$1" | head -1 | sed 's/.*://'; }
@@ -36,7 +36,7 @@ start() {
     local try low ok=0
     for try in $(seq 0 19); do
       # The id may be any text (CI names the run); a number from it picks the range.
-      low=$(( 21000 + (($(printf %s "$FID" | cksum | cut -d' ' -f1) + try * 7) % 400) * UDP_COUNT ))
+      low=$(( 21000 + (($(printf %s "$FID" | cksum | cut -d' ' -f1) + try * 7) % 200) * UDP_COUNT ))
       $RT rm -f "$NAME" >/dev/null 2>&1 || true
       if $RT run -d --rm --init --name "$NAME" --label "nekoterm-resilient-fixture=$FID" \
           --label "nekoterm-udp-low=$low" -v "$DIR/server:/fixture:ro" \
@@ -85,10 +85,12 @@ forward_udp() {
     */docker-publish-all.sh) ;;
     *) return 0 ;;
   esac
+  [ -e "$DIR/udp-forwarded" ] && return 0
   local low i ports=()
   low=$(label_of nekoterm-udp-low)
   for i in $(seq 0 $((UDP_COUNT - 1))); do ports+=("udp:$((low + i))"); done
   "$(dirname "$RT")/forward-ports.sh" "${ports[@]}" </dev/null >/dev/null 2>&1
+  : > "$DIR/udp-forwarded"
 }
 
 case "${1:-}" in

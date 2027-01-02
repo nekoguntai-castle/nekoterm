@@ -1623,6 +1623,18 @@ impl Root {
         }
     }
 
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn paste_ssh_drop_paths_for_test(
+        &mut self,
+        pane_id: PaneId,
+        confirmed_host: files_toggle::HostKey,
+        confirmed_dest: nekoterm_store::Destination,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste_ssh_drop_paths(pane_id, confirmed_host, confirmed_dest, paths, cx);
+    }
+
     fn paste_ssh_drop_paths(
         &mut self,
         pane_id: PaneId,

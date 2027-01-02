@@ -16,6 +16,11 @@ for p in "$@"; do
   # udp:PORT: one child per sender, so that a session keeps one source port towards the container.
   if [ "${p#udp:}" != "$p" ]; then
     p=${p#udp:}
+    hex=$(printf '0100007F:%04X' "$p")
+    if [ -r /proc/net/udp ] && grep -qi " $hex " /proc/net/udp 2>/dev/null; then
+      # Something already listens on 127.0.0.1:$p, probably our forwarder.
+      continue
+    fi
     setsid nohup socat "UDP4-LISTEN:$p,bind=127.0.0.1,fork,reuseaddr" "UDP4:$HOST:$p" \
       </dev/null >/dev/null 2>&1 &
     continue

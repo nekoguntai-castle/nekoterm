@@ -179,10 +179,24 @@ impl LocalSession {
 
     /// Start `spec` on a PTY with initial in-band detection and `tmux -CC` mode settings.
     pub fn spawn_spec_with(
-        spec: SpawnSpec,
+        #[cfg_attr(not(test), allow(unused_mut))] mut spec: SpawnSpec,
         detect_inband: bool,
         tmux_mode: crate::tmux_ui::TmuxCcMode,
     ) -> Result<Connected, String> {
+        #[cfg(test)]
+        {
+            // Shells opened by unit tests must never write to the developer's shell history file.
+            spec.env.retain(|(k, _)| {
+                !matches!(
+                    k.to_str(),
+                    Some("HISTFILE" | "HISTSIZE" | "SAVEHIST" | "fish_private_mode")
+                )
+            });
+            spec.env.push(("HISTFILE".into(), "".into()));
+            spec.env.push(("HISTSIZE".into(), "0".into()));
+            spec.env.push(("SAVEHIST".into(), "0".into()));
+            spec.env.push(("fish_private_mode".into(), "1".into()));
+        }
         let shell = spec.exec.clone();
         let (byte, rx) = nekoterm_core::stream::spawn_pty("tab", spec);
         if let nekoterm_core::stream::SessionState::Ended(
@@ -336,6 +350,43 @@ mod tests {
         assert_eq!(
             SessionEnd::Terminated(0xC123_4567).describe(),
             "terminated abnormally (0xC1234567)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_shells_do_not_write_to_shell_history() {
+        if !std::path::Path::new("/bin/bash").is_file() {
+            return;
+        }
+        let home = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            home.path().join(".bashrc"),
+            "HISTSIZE=1000\nHISTFILESIZE=2000\n",
+        )
+        .expect("write .bashrc");
+        let spec = SpawnSpec {
+            exec: "/bin/bash".into(),
+            args: vec!["-i".into()],
+            cwd: Some(home.path().to_path_buf()),
+            env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), home.path().as_os_str().to_os_string()),
+                ("TERM".into(), "xterm-256color".into()),
+            ],
+            cols: 80,
+            rows: 24,
+        };
+        let mut c = LocalSession::spawn_spec(spec).expect("spawn bash");
+        c.session.write(b"echo hi\nexit\n");
+        while let Some(ev) = c.events.recv() {
+            if matches!(ev, SessionEvent::End(_)) {
+                break;
+            }
+        }
+        assert!(
+            !home.path().join(".bash_history").exists(),
+            "unit tests must not write to .bash_history"
         );
     }
 }

@@ -336,7 +336,11 @@ pub fn no_contact_reason(
     let (protocol, block) = match kind {
         Kind::Mosh => (
             "UDP",
-            format!("A firewall may block UDP ports {}–{}.", ports.0, ports.1),
+            if ports.0 == ports.1 {
+                format!("A firewall may block UDP port {}.", ports.0)
+            } else {
+                format!("A firewall may block UDP ports {}–{}.", ports.0, ports.1)
+            },
         ),
         Kind::Et => (
             "TCP",
