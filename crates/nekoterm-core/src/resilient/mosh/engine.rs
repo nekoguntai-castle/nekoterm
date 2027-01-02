@@ -164,7 +164,7 @@ async fn run<S: RemoteScreen>(o: MoshOptions, screen: S, mut port: Port) {
         end: None,
     };
     drop(o);
-    let close = port.closing();
+    let close = port.close_signal();
     tokio::pin!(close);
     let out = port.out.clone();
     let (mut closed, mut listening, mut typing, mut sizing) = (false, true, true, true);
