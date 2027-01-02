@@ -962,7 +962,7 @@ jobs:
         include:
           - {group: ssh-1, runner: docker-socket, fixtures: "1", jobs: "5"}
           - {group: ssh-2, runner: docker-socket, fixtures: "1", jobs: "5"}
-          - {group: mixed, runner: docker-socket, fixtures: "1", jobs: "7"}
+          - {group: mixed, runner: docker-socket, fixtures: "1", jobs: "4"}
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}

@@ -161,7 +161,7 @@ the full suite):
   `telnet-tests.sh` at `--test-threads 4`, and `inband-tests.sh`) without Cargo target-lock
   contention.
 - `e2e` (`ssh-1`, `ssh-2`, `mixed`) and `e2e (gui)`: headless GUI scripts under Xvfb + lavapipe
-  with `LP_NUM_THREADS=2`, `E2E_JOBS=5` (`ssh-1`/`ssh-2`), `E2E_JOBS=7` (`mixed`), `E2E_JOBS=6`
+  with `LP_NUM_THREADS=2`, `E2E_JOBS=5` (`ssh-1`/`ssh-2`), `E2E_JOBS=4` (`mixed`), `E2E_JOBS=6`
   (`gui`), deterministic slot displays (`NEKOTERM_E2E_DISPLAY`), hash-verified pre-baked fixture
   images (`SKIP_FLOOD=1` in modern-only mode), and event-driven `test-hooks` readiness/SSH markers
   (`E2E_READY`, `E2E_EVENT`) replacing blind sleeps. Besides the SSH ones: `E2E_EVENT modals n=<open dialogs>` (every dialog
