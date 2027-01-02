@@ -3,6 +3,8 @@
 mod crypto;
 mod engine;
 mod frame;
+#[doc(hidden)]
+pub mod fuzz;
 mod render;
 mod sync;
 mod wire;

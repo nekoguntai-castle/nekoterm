@@ -52,6 +52,13 @@ const SERVER_END_WAIT: Duration = Duration::from_secs(2);
 const MAX_SIDE: u16 = 1000;
 const MAX_CELLS: u32 = 300_000;
 
+/// Input as the tests and the fuzzer give it.
+impl Chunk for Bytes {
+    fn data(&self) -> &Bytes {
+        self
+    }
+}
+
 /// A piece of input, kept until the server has it.
 pub(crate) trait Chunk: Send {
     fn data(&self) -> &Bytes;

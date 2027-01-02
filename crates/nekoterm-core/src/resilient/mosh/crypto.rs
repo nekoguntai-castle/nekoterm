@@ -19,8 +19,7 @@ const SEQ_LIMIT: u64 = 1 << 62;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
     Client,
-    /// Tests play the server.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Tests and the fuzzer play the server.
     Server,
 }
 
