@@ -625,6 +625,7 @@ fn entry_lines(
                         false,
                     ));
                 }
+                transport_lines(s, &l, out);
                 for f in &s.forwards {
                     out.push(DetailLine::new(l("Port forward"), forward_text(f), false));
                 }
@@ -815,6 +816,33 @@ fn entry_lines(
     if !risks.is_empty() {
         let names: Vec<&str> = risks.iter().map(|r| r.label()).collect();
         out.push(DetailLine::new(l("Flags"), names.join(", "), false));
+    }
+}
+
+/// What starts the shell when it is not plain SSH, and what the bookmark sets for it.
+fn transport_lines(
+    s: &nekoterm_store::model::SshSession,
+    l: &impl Fn(&str) -> String,
+    out: &mut Vec<DetailLine>,
+) {
+    use nekoterm_store::model::SshTransport;
+    let o = &s.transport_options;
+    let name = match &s.transport {
+        SshTransport::Ssh => return,
+        SshTransport::Mosh => "Mosh".to_string(),
+        SshTransport::EternalTerminal => "Eternal Terminal".to_string(),
+        SshTransport::Unknown(_) => "a kind this version does not know".to_string(),
+    };
+    out.push(DetailLine::new(l("Session"), name, false));
+    if let Some(p) = text_set(&o.server_path) {
+        out.push(DetailLine::new(
+            l("Program to run on the host"),
+            quote(p, LINE_CAP),
+            true,
+        ));
+    }
+    if let Some(a) = text_set(&o.session_address) {
+        out.push(DetailLine::new(l("Session goes to"), quote(a, 200), true));
     }
 }
 

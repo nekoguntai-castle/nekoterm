@@ -13,6 +13,7 @@
 //!   serialized stdout writer only after MCP `initialize` has succeeded and never during teardown.
 //! * Logs diagnostics only to `stderr`; `stdout` is strictly line-delimited JSON-RPC 2.0.
 
+use nekoterm_store::model::SshTransport;
 use std::collections::HashMap;
 use std::io::{self, BufReader, BufWriter};
 use std::path::PathBuf;
@@ -76,6 +77,16 @@ fn scrub_bookmark_for_mcp(b: &Bookmark, groups: &HashMap<String, String>) -> Mcp
         user: b.session.username().to_string(),
         group,
         tags: b.tags.clone(),
+        transport: match &b.session {
+            // A transport of a newer version is not named: its text is not ours to pass on.
+            Session::Ssh(s) => match s.transport {
+                SshTransport::Mosh | SshTransport::EternalTerminal => {
+                    Some(s.transport.tag().to_string())
+                }
+                SshTransport::Ssh | SshTransport::Unknown(_) => None,
+            },
+            _ => None,
+        },
     }
 }
 
