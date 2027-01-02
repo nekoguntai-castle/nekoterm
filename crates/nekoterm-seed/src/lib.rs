@@ -552,4 +552,85 @@ mod tests {
             store.create_bookmark(b).expect("bookmark");
         }
     }
+
+    /// Bookmarks for `scripts/e2e-remote-desktop.sh`: `"VNC Fixture"` (TigerVNC with
+    /// `dynamic_resize: true`), `"RDP Classic"` (xrdp, `gfx: Some(false)`), and `"RDP Graphics"`
+    /// (xrdp, `gfx: Some(true)`), all with saved passwords in a throwaway vault whose master
+    /// password is `correct horse battery staple`.
+    #[test]
+    #[ignore = "writes remote desktop bookmarks and vault to $NEKOTERM_DATA_DIR"]
+    fn seed_rd_bookmarks() {
+        use nekoterm_store::model::{RdpSession, VncSession};
+        let dir =
+            std::path::PathBuf::from(env("NEKOTERM_DATA_DIR").expect("set NEKOTERM_DATA_DIR"));
+        let vnc_port: u16 = env("NEKOTERM_SEED_TIGERVNC_PORT")
+            .expect("set NEKOTERM_SEED_TIGERVNC_PORT")
+            .parse()
+            .expect("vnc port number");
+        let xrdp_port: u16 = env("NEKOTERM_SEED_XRDP_PORT")
+            .expect("set NEKOTERM_SEED_XRDP_PORT")
+            .parse()
+            .expect("xrdp port number");
+        let vnc_password = env("NEKOTERM_SEED_VNC_PASSWORD").unwrap_or_else(|| "tester".into());
+        let rdp_user = env("NEKOTERM_SEED_RDP_USER").unwrap_or_else(|| "tester".into());
+        let rdp_password = env("NEKOTERM_SEED_RDP_PASSWORD").unwrap_or_else(|| "tester".into());
+
+        let store = open_store(&dir);
+        store
+            .update_settings(|s| {
+                s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
+            })
+            .expect("backend");
+        store
+            .vault()
+            .init("correct horse battery staple")
+            .expect("init vault");
+
+        let vnc = store
+            .create_bookmark(Bookmark::new(
+                "VNC Fixture",
+                Session::Vnc(VncSession {
+                    host: "127.0.0.1".into(),
+                    port: vnc_port,
+                    dynamic_resize: true,
+                    ..Default::default()
+                }),
+            ))
+            .expect("vnc bookmark");
+        store
+            .save_secret(
+                &store.vault(),
+                &SecretKey::password(&vnc.id),
+                &SecretString::new(vnc_password),
+                None,
+            )
+            .expect("save vnc password");
+
+        for (title, gfx) in [("RDP Classic", false), ("RDP Graphics", true)] {
+            let b = store
+                .create_bookmark(Bookmark::new(
+                    title,
+                    Session::Rdp(RdpSession {
+                        host: "127.0.0.1".into(),
+                        port: xrdp_port,
+                        username: rdp_user.clone(),
+                        width: 800,
+                        height: 600,
+                        tls_accept_self_signed: true,
+                        gfx: Some(gfx),
+                        ..Default::default()
+                    }),
+                ))
+                .expect("rdp bookmark");
+            store
+                .save_secret(
+                    &store.vault(),
+                    &SecretKey::password(&b.id),
+                    &SecretString::new(rdp_password.clone()),
+                    None,
+                )
+                .expect("save rdp password");
+        }
+        store.vault().lock();
+    }
 }

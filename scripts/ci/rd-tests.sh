@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the real-server remote desktop tests of nekoterm-core (tests/vnc_real.rs)
+# Run the real-server remote desktop tests of nekoterm-core (tests/vnc_real.rs, tests/rdp_real.rs)
 # against the remote-desktop fixture on a docker-socket runner. Fails if the
 # fixture cannot start, if a test is skipped, or if no test ran.
 set -euo pipefail
@@ -23,7 +23,7 @@ trap stop EXIT
 stop
 
 env_out=$(bash "$FIXTURE" start) || { echo "rd-tests: fixture failed to start" >&2; exit 1; }
-ports=$(echo "$env_out" | sed -n -e 's/^TIGERVNC_PORT=//p' -e 's/^X11VNC_PORT=//p')
+ports=$(echo "$env_out" | sed -n -e 's/^TIGERVNC_PORT=//p' -e 's/^X11VNC_PORT=//p' -e 's/^XRDP_PORT=//p' -e 's/^SHADOW_PORT=//p')
 # shellcheck disable=SC2086
 "$ROOT/scripts/ci/forward-ports.sh" $ports
 
@@ -38,7 +38,7 @@ else
 fi
 
 set +e
-cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test vnc_real \
+cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test vnc_real --test rdp_real \
   --no-fail-fast -- --nocapture --test-threads 4 2>&1 | tee "$LOG"
 status=${PIPESTATUS[0]}
 set -e

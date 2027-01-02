@@ -23,6 +23,28 @@ Choose the starting preset in the bookmark editor under **Quality**. While a VNC
 in the strip (`Quality: High`, etc.) to cycle through `Lossless`, `High`, `Medium` and `Low`. Changing the preset sends a
 new `SetEncodings` and requests a full screen refresh; the tab keeps the chosen preset across reconnects.
 
+## RDP graphics pipeline and fast-path output
+
+NekoTerm sends the RDP Extended Info Packet and negotiates fast-path output with multi-fragment reassembly (up to
+256 KiB per update), which lets it connect to servers such as FreeRDP's shadow server in addition to xrdp. Dynamic
+virtual channels share a single `drdynvc` multiplexer (hosting Display Control and the graphics pipeline; unknown
+channels are refused with `0xC0000001`).
+
+The opt-in **RDP graphics pipeline** (`MS-RDPEGFX`) advertises capability sets 8, 8.1, 10 and 10.4 with `SMALL_CACHE`
+and `AVC_DISABLED`:
+
+- **Supported codecs**: uncompressed, **Planar**, **ClearCodec**, **RemoteFX Progressive** and **Alpha**. **H.264 /
+  AVC** is not advertised or decoded.
+- **Opt-in default**: the graphics pipeline is **off by default** until verified against real Windows servers. Enable it
+  per bookmark in the editor under **Graphics pipeline** (**Use graphics pipeline (faster, experimental)**). Bookmarks
+  that leave the setting untouched follow the app's default; toggling it stores an explicit on/off choice.
+- **Decode path**: frames are decoded on a dedicated worker thread behind a bounded queue (8 messages / 32 MiB) so
+  keyboard and pointer input stay responsive under heavy updates; codec decoders run inside `catch_unwind`.
+- **Unsupported format fallback**: if a server sends a codec NekoTerm cannot show (for example H.264), the session ends
+  cleanly with **"This server uses a picture format NekoTerm cannot show"** and a **Reconnect without the graphics
+  pipeline** button. Clicking it turns the graphics pipeline off for that tab and reconnects using standard RDP bitmap
+  updates without changing the bookmark (no automatic retry loop).
+
 ## Dynamic resize
 
 - **RDP** negotiates Display Control (`Microsoft::Windows::RDS::DisplayControl`) and starts with **Auto-resize** on
@@ -75,16 +97,22 @@ reconnects and notes on the disconnect banner when they differ from the bookmark
   rectangle dimensions before decoding.
 - VNC updates: capped at 4096 rectangles per update (65535 is accepted only as the `LastRect` marker, still capped at
   4096 decoded rectangles) plus a per-update decoded-pixel budget.
+- RDP fast-path and `drdynvc`: fast-path multi-fragment reassembly capped at 256 KiB; at most 8 open dynamic channels,
+  per-channel reassembly capped (64 KiB for Display Control, 16 MiB for the graphics pipeline) and 32 MiB overall.
+- RDP graphics pipeline (`MS-RDPEGFX`): at most 64 surfaces and 16,777,216 pixels (64 MiB) across all surfaces; bitmap
+  cache capped at 16 MiB and 4096 slots (`SMALL_CACHE`); ZGFX segments at most 65,535 bytes and 64 MiB total
+  decompressed; per-frame painted pixels capped at 8× the output size.
 - Clipboard text: capped at 1 MiB and sanitized before reaching the UI or OS clipboard.
 - Certificate pin store: up to 256 pinned hosts (refuses new pins when full; never evicts).
 
 ## Not yet included
 
-- RDP graphics pipeline (`MS-RDPEGFX`), audio playback (`rdpsnd`), image clipboard (`CF_DIB` / `PNG`) and folder sharing
-  (`rdpdr`) are planned in follow-up work.
+- RDP audio playback (`rdpsnd`), image clipboard (`CF_DIB` / `PNG`) and folder sharing (`rdpdr`) are planned in
+  follow-up work.
 - VNC cursor pseudo-encoding, VNC Extended Clipboard, and continuous updates are not implemented.
 - RealVNC proprietary login, UltraVNC MS-Logon, Apple Remote Desktop (macOS Remote Management), Tight and RA2 VNC
   security types are not supported; enable standard VNC password or VeNCrypt on the server.
-- H.264 video codecs, file clipboard, multiple monitors and classic RDP bitmap caches are out of scope for now.
-- VNC encodings and resize have been tested on Linux against TigerVNC and x11vnc (plus scripted mock servers and
-  fuzzing); nothing has been run on Windows or macOS yet.
+- H.264 / AVC video codecs, file clipboard, multiple monitors and classic RDP bitmap caches are out of scope for now.
+- VNC encodings/resize and the RDP graphics pipeline have been tested on Linux against TigerVNC, x11vnc, xrdp and
+  FreeRDP shadow (plus scripted mock servers and fuzzing); nothing has been run against real Windows servers or on
+  Windows/macOS yet.

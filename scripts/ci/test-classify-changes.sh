@@ -92,7 +92,7 @@ check_case "core update" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui" $'c
 check_case "inband engine + fixture + runner" "lint,rust_test,need_gui_bin,cross_windows,docker,e2e_gui" $'crates/nekoterm-core/src/inband/zmodem.rs\ncrates/nekoterm-core/tests/inband_interop.rs\ncrates/nekoterm-core/tests/fixture/inband/Dockerfile\ncrates/nekoterm-core/tests/fixture/inband-fixture.sh\nscripts/ci/inband-tests.sh\n'
 check_case "ssh/sftp/telnet integration tests" "lint,rust_test,cross_windows,docker" $'crates/nekoterm-core/tests/ssh_session.rs\ncrates/nekoterm-core/tests/sftp_suite/main.rs\ncrates/nekoterm-core/tests/telnet_docker.rs\nscripts/ci/ssh-tests.sh\nscripts/ci/telnet-tests.sh\n'
 check_case "mosh and ET tests, fixture and runner" "lint,rust_test,need_gui_bin,cross_windows,docker,e2e_mixed" $'crates/nekoterm-core/tests/mosh.rs\ncrates/nekoterm-core/tests/resilient_start.rs\ncrates/nekoterm-core/tests/fixture/resilient/Dockerfile\ncrates/nekoterm-core/tests/fixture/resilient-fixture.sh\nscripts/ci/resilient-tests.sh\n'
-check_case "remote desktop tests, fixture and runner" "lint,rust_test,cross_windows,docker" $'crates/nekoterm-core/tests/vnc_real.rs\ncrates/nekoterm-core/tests/fixture/rd/Dockerfile\ncrates/nekoterm-core/tests/fixture/rd-fixture.sh\nscripts/ci/rd-tests.sh\n'
+check_case "remote desktop tests, fixture and runner" "lint,rust_test,need_gui_bin,cross_windows,docker,e2e_mixed" $'crates/nekoterm-core/tests/vnc_real.rs\ncrates/nekoterm-core/tests/rdp_real.rs\ncrates/nekoterm-core/tests/fixture/rd/Dockerfile\ncrates/nekoterm-core/tests/fixture/rd-fixture.sh\nscripts/ci/rd-tests.sh\n'
 check_case "telnet fixture" "need_gui_bin,docker,e2e_mixed" $'crates/nekoterm-core/tests/fixture/telnet/Dockerfile\ncrates/nekoterm-core/tests/fixture/telnet-fixture.sh\n'
 check_case "ssh fixture" "need_gui_bin,docker,e2e_ssh1,e2e_ssh2,e2e_mixed" $'crates/nekoterm-core/tests/fixture/Dockerfile\ncrates/nekoterm-core/tests/fixture/fixture.sh\n'
 check_case "nekoterm-store (including space in path)" "$UI_SET" $'crates/nekoterm-store/src/store.rs\ncrates/nekoterm-store/tests/fixtures/Gruvbox Dark.itermcolors\n'
@@ -106,7 +106,8 @@ check_case "nekoterm files/transfers/drop UI" "lint,rust_test,need_gui_bin,cross
 check_case "nekoterm x11 and agent_fwd UI" "lint,rust_test,need_gui_bin,cross_windows,e2e_ssh1,e2e_ssh2" $'crates/nekoterm/src/x11_dialog.rs\ncrates/nekoterm/src/agent_fwd.rs\n'
 check_case "nekoterm single_instance/deep_link/cli" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,e2e_ssh2,e2e_mixed" $'crates/nekoterm-ipc/src/single_instance/unix.rs\ncrates/nekoterm-ipc/src/deep_link.rs\ncrates/nekoterm/src/cli.rs\n'
 check_case "nekoterm ai_panel and mcp_modal (selftest + e2e_gui + e2e_ssh2)" "lint,rust_test,need_gui_bin,cross_windows,selftest,e2e_gui,e2e_ssh2" $'crates/nekoterm/src/ai/mod.rs\ncrates/nekoterm/src/ai_panel.rs\ncrates/nekoterm/src/mcp/mod.rs\ncrates/nekoterm/src/mcp_modal.rs\n'
-check_case "nekoterm report/remote_desktop/mcp_server (no E2E)" "lint,rust_test,cross_windows" $'crates/nekoterm-report/src/redact.rs\ncrates/nekoterm/src/report_ui.rs\ncrates/nekoterm/src/remote_desktop_view.rs\ncrates/nekoterm/src/mcp_server.rs\n'
+check_case "nekoterm remote_desktop UI (e2e_mixed)" "lint,rust_test,need_gui_bin,cross_windows,e2e_mixed" $'crates/nekoterm/src/remote_desktop_view.rs\n'
+check_case "nekoterm report/mcp_server (no E2E)" "lint,rust_test,cross_windows" $'crates/nekoterm-report/src/redact.rs\ncrates/nekoterm/src/report_ui.rs\ncrates/nekoterm/src/mcp_server.rs\n'
 check_case "crates/nekoterm-term-core" "$UI_SET" $'crates/nekoterm-term-core/src/find.rs\n'
 check_case "nekoterm fail-safe UI files" "$UI_SET" $'crates/nekoterm/src/root.rs\ncrates/nekoterm/src/terminal.rs\ncrates/nekoterm/src/ssh_view.rs\ncrates/nekoterm/src/settings_ui/search.rs\ncrates/nekoterm/src/ui/panes.rs\ncrates/nekoterm/Cargo.toml\ncrates/nekoterm/build.rs\ncrates/nekoterm/src/brand_new_module.rs\n'
 check_case "nekoterm union: update + files" "lint,rust_test,need_gui_bin,cross_windows,e2e_gui,e2e_ssh2" $'crates/nekoterm/src/update/hooks.rs\ncrates/nekoterm/src/files/ops.rs\n'
@@ -126,6 +127,7 @@ check_case "single e2e-app.sh (ssh-2)" "need_gui_bin,e2e_ssh2" $'scripts/e2e-app
 check_case "single e2e-batch.sh (ssh-1)" "need_gui_bin,e2e_ssh1" $'scripts/e2e-batch.sh\n'
 check_case "single e2e-quick-commands.sh (mixed)" "need_gui_bin,e2e_mixed" $'scripts/e2e-quick-commands.sh\n'
 check_case "single e2e-secrets-offers.sh (mixed)" "need_gui_bin,e2e_mixed" $'scripts/e2e-secrets-offers.sh\n'
+check_case "single e2e-remote-desktop.sh (mixed)" "need_gui_bin,e2e_mixed" $'scripts/e2e-remote-desktop.sh\n'
 check_case "unlisted e2e-new.sh -> e2e_gui" "need_gui_bin,e2e_gui" $'scripts/e2e-new.sh\n'
 
 # Unrecognized non-empty group in e2e-groups.txt must fail safe to ALL.

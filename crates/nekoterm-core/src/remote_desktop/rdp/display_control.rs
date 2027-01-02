@@ -1,48 +1,35 @@
-//! Pure-Rust Dynamic Virtual Channel (`drdynvc`, MS-RDPEDYC) multiplexer and Display Control
-//! (`Microsoft::Windows::RDS::DisplayControl`, MS-RDPEDISP) state machine for live RDP desktop
-//! resizing.
+//! Pure-Rust Display Control (`Microsoft::Windows::RDS::DisplayControl`, MS-RDPEDISP) state
+//! machine and [`DvcHandler`] for live RDP desktop resizing.
+//!
+//! Dynamic Virtual Channel framing (`drdynvc`, MS-RDPEDYC) lives in [`super::dvc`].
 //!
 //! Safety properties:
-//! - Accepts only `"Microsoft::Windows::RDS::DisplayControl"` with `STATUS_SUCCESS`; refuses
-//!   all other DVC creation requests cleanly with `STATUS_UNSUCCESSFUL`.
-//! - Strictly bounded SVC and DVC reassembly (`MAX_DVC_PDU = 64 KiB`).
+//! - Strictly bounded DVC message size (`MAX_DVC_PDU = 64 KiB`).
 //! - Clamps requested display dimensions to `[200, 4096]`, enforces even width (`w & !1`), and
 //!   preserves aspect ratio within `min(server_max_area, MAX_FB_PIXELS)`.
 //! - Graceful no-op when `view_only` or when the server does not support DisplayControl.
 
-use super::cliprdr::{SvcReassembler, chunk_svc_pdu};
+use super::dvc::{DvcActions, DvcHandler, DvcMux, DvcOut};
 use crate::remote_desktop::framebuffer::{MAX_FB_HEIGHT, MAX_FB_PIXELS, MAX_FB_WIDTH};
-use crate::remote_desktop::{ResizeOutcome, ResizeResult};
+use crate::remote_desktop::{RemoteDesktopError, ResizeOutcome, ResizeResult};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+// Re-export drdynvc channel identity from `dvc` for callers that import them from here.
+pub use super::dvc::{DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS};
 
 /// How long a sent monitor layout waits for the server's resize before the session stops
 /// waiting (`ResizeResult::NoAnswer`), so a server that ignores a layout cannot block later ones.
 pub const RESIZE_ANSWER_WAIT: Duration = Duration::from_secs(10);
 
-/// Static Virtual Channel name registered in `CS_NET`.
-pub const DRDYNVC_CHANNEL_NAME: [u8; 8] = *b"drdynvc\0";
-/// `CS_NET` channel options (`INITIALIZED | ENCRYPT_RDP`, uncompressed).
-pub const DRDYNVC_CHANNEL_OPTIONS: u32 = 0xC000_0000;
-
 /// Target DVC name for MS-RDPEDISP.
 pub const DISPLAY_CONTROL_DVC_NAME: &str = "Microsoft::Windows::RDS::DisplayControl";
 
-/// Maximum reassembled DVC PDU size (64 KiB).
+/// Maximum reassembled Display Control DVC PDU size (64 KiB).
 pub const MAX_DVC_PDU: usize = 65_536;
 
 /// Minimum dimension permitted by MS-RDPEDISP §2.2.2.2.1.
 pub const MIN_DISPLAY_DIM: u16 = 200;
-
-// MS-RDPEDYC commands
-const DYNVC_CMD_CREATE: u8 = 0x01;
-const DYNVC_CMD_DATA_FIRST: u8 = 0x02;
-const DYNVC_CMD_DATA: u8 = 0x03;
-const DYNVC_CMD_CLOSE: u8 = 0x04;
-const DYNVC_CMD_CAPABILITY: u8 = 0x05;
-
-// NTSTATUS codes for DYNVC_CREATE_RSP
-const STATUS_SUCCESS: u32 = 0x0000_0000;
-const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
 
 // MS-RDPEDISP PDU types
 const DISPLAYCONTROL_PDU_TYPE_MONITOR_LAYOUT: u32 = 0x0000_0002;
@@ -89,7 +76,7 @@ pub struct DisplayControlActions {
     pub resize_outcome: Option<ResizeOutcome>,
 }
 
-/// A monitor layout sent to the server and not yet answered by a reactivation.
+/// A monitor layout sent to the server and not yet answered by a reactivation or `ResetGraphics`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InFlight {
     /// The aligned size in the layout.
@@ -100,42 +87,44 @@ struct InFlight {
     sent_at: Instant,
 }
 
-/// Pure-Rust `drdynvc` + `MS-RDPEDISP` state machine.
+/// Pure `MS-RDPEDISP` state machine (independent of `drdynvc` framing).
 #[derive(Debug)]
-pub struct DisplayControlState {
-    svc_reassembler: SvcReassembler,
-    display_channel_id: Option<u32>,
-    dvc_reassembly: Vec<u8>,
-    dvc_expected_len: usize,
-    dvc_reassembling: bool,
-    dvc_discard_remaining: usize,
+pub struct DisplayControl {
     supported: bool,
+    /// Per-monitor area limit in pixels (`MaxMonitorAreaFactorA * MaxMonitorAreaFactorB`).
+    /// Intentionally omits `MaxNumMonitors` because NekoTerm supports only a single monitor.
     max_area: usize,
     current_size: (u16, u16),
     in_flight: Option<InFlight>,
     /// A request that arrived during a reactivation: the asked size and its request id.
     pending_resize: Option<((u16, u16), u64)>,
+    pending_support_changed: Option<bool>,
+    pending_resize_outcome: Option<ResizeOutcome>,
 }
 
-impl DisplayControlState {
+impl DisplayControl {
     pub fn new(initial_w: u16, initial_h: u16) -> Self {
         Self {
-            svc_reassembler: SvcReassembler::new(MAX_DVC_PDU),
-            display_channel_id: None,
-            dvc_reassembly: Vec::new(),
-            dvc_expected_len: 0,
-            dvc_reassembling: false,
-            dvc_discard_remaining: 0,
             supported: false,
             max_area: MAX_FB_PIXELS,
             current_size: (initial_w, initial_h),
             in_flight: None,
             pending_resize: None,
+            pending_support_changed: None,
+            pending_resize_outcome: None,
         }
     }
 
     pub fn is_supported(&self) -> bool {
         self.supported
+    }
+
+    /// Drain pending UI notifications produced by DVC open/message/close callbacks.
+    pub fn take_events(&mut self) -> (Option<bool>, Option<ResizeOutcome>) {
+        (
+            self.pending_support_changed.take(),
+            self.pending_resize_outcome.take(),
+        )
     }
 
     /// Record a resize request that arrived while the session is in Deactivation-Reactivation.
@@ -180,64 +169,59 @@ impl DisplayControlState {
         })
     }
 
-    /// Notify that the server finished a Deactivation-Reactivation resize to `(w, h)`. Only a
-    /// resize to the size in flight answers that layout; any other size (the answer to an earlier
-    /// layout, or the server's own) keeps waiting for it, until it comes or `RESIZE_ANSWER_WAIT`.
-    /// Returns outbound chunks and the outcome if a coalesced pending resize was handled now.
+    /// Notify that the server resized the desktop to `(w, h)` (from Deactivation-Reactivation or
+    /// `RDPGFX_RESET_GRAPHICS_PDU`). Only a resize to the size in flight answers that layout; any
+    /// other size keeps waiting until it arrives or `RESIZE_ANSWER_WAIT` expires.
+    ///
+    /// Returns an optional raw `DISPLAYCONTROL_MONITOR_LAYOUT_PDU` payload (to send on the
+    /// DisplayControl DVC) and the outcome if a coalesced pending resize was handled now.
     pub fn on_resized(
         &mut self,
         w: u16,
         h: u16,
         view_only: bool,
         now: Instant,
-    ) -> (Vec<Vec<u8>>, Option<ResizeOutcome>) {
+    ) -> (Option<Vec<u8>>, Option<ResizeOutcome>) {
         self.current_size = (w, h);
         if self.in_flight.is_some_and(|f| f.size == (w, h)) {
             self.in_flight = None;
         }
         if let Some(((pw, ph), id)) = self.pending_resize.take() {
-            let (chunks, outcome) = self.request_resize(pw, ph, id, view_only, now);
-            return (chunks, Some(outcome));
+            let (pdu, outcome) = self.build_resize_pdu(pw, ph, id, view_only, now);
+            return (pdu, Some(outcome));
         }
-        (Vec::new(), None)
+        (None, None)
     }
 
-    /// Request a desktop resize via `DISPLAYCONTROL_MONITOR_LAYOUT_PDU`.
-    ///
-    /// Returns outbound SVC chunks (empty unless sent) and what was done (`ResizeResult`).
-    pub fn request_resize(
+    /// Build a raw `DISPLAYCONTROL_MONITOR_LAYOUT_PDU` payload if the request should be sent,
+    /// along with the [`ResizeOutcome`] for this request.
+    pub fn build_resize_pdu(
         &mut self,
         w: u16,
         h: u16,
         id: u64,
         view_only: bool,
         now: Instant,
-    ) -> (Vec<Vec<u8>>, ResizeOutcome) {
+    ) -> (Option<Vec<u8>>, ResizeOutcome) {
         let asked = (w, h);
         let outcome = |result| ResizeOutcome { id, asked, result };
         if view_only {
-            return (Vec::new(), outcome(ResizeResult::ViewOnly));
+            return (None, outcome(ResizeResult::ViewOnly));
         }
-        let (true, Some(chan_id)) = (self.supported, self.display_channel_id) else {
-            return (Vec::new(), outcome(ResizeResult::Unsupported));
-        };
+        if !self.supported {
+            return (None, outcome(ResizeResult::Unsupported));
+        }
         let aligned = align_display_dimensions(w, h, self.max_area);
         if aligned == self.current_size {
             self.in_flight = None;
-            return (
-                Vec::new(),
-                outcome(ResizeResult::AlreadyAtSize { size: aligned }),
-            );
+            return (None, outcome(ResizeResult::AlreadyAtSize { size: aligned }));
         }
         if let Some(f) = self.in_flight.as_mut()
             && f.size == aligned
         {
             f.asked = asked;
             f.id = id;
-            return (
-                Vec::new(),
-                outcome(ResizeResult::InFlight { size: aligned }),
-            );
+            return (None, outcome(ResizeResult::InFlight { size: aligned }));
         }
         self.in_flight = Some(InFlight {
             size: aligned,
@@ -264,173 +248,25 @@ impl DisplayControlState {
         body.extend_from_slice(&100u32.to_le_bytes()); // DesktopScaleFactor
         body.extend_from_slice(&100u32.to_le_bytes()); // DeviceScaleFactor
 
-        let dvc_pdu = encode_dvc_data(chan_id, &body);
-        (
-            chunk_svc_pdu(&dvc_pdu, 0),
-            outcome(ResizeResult::Sent { size: aligned }),
-        )
+        (Some(body), outcome(ResizeResult::Sent { size: aligned }))
     }
 
-    /// Process an incoming MCS payload on the `drdynvc` Static Virtual Channel.
-    pub fn on_svc_pdu(&mut self, svc_pdu: &[u8]) -> DisplayControlActions {
-        let mut actions = DisplayControlActions::default();
-        let Some(dvc) = self.svc_reassembler.push_chunk(svc_pdu) else {
-            return actions;
-        };
-        if dvc.is_empty() {
-            return actions;
+    fn reset_channel(&mut self) {
+        self.in_flight = None;
+        if let Some((asked, id)) = self.pending_resize.take() {
+            self.pending_resize_outcome = Some(ResizeOutcome {
+                id,
+                asked,
+                result: ResizeResult::Unsupported,
+            });
         }
-        let hdr = dvc[0];
-        let cmd = (hdr >> 4) & 0x0F;
-        let sp = (hdr >> 2) & 0x03;
-        let cb_id = hdr & 0x03;
-
-        match cmd {
-            DYNVC_CMD_CAPABILITY => {
-                // Reply with v2 (or v1 if server only advertised v1) Capabilities Response.
-                let srv_ver = if dvc.len() >= 4 {
-                    u16::from_le_bytes([dvc[2], dvc[3]])
-                } else {
-                    2
-                };
-                let ver = srv_ver.clamp(1, 2);
-                let mut rsp = Vec::with_capacity(4);
-                rsp.push(DYNVC_CMD_CAPABILITY << 4);
-                rsp.push(0x00);
-                rsp.extend_from_slice(&ver.to_le_bytes());
-                actions.outbound_chunks.extend(chunk_svc_pdu(&rsp, 0));
-            }
-            DYNVC_CMD_CREATE => {
-                let mut pos = 1usize;
-                let Some(chan_id) = read_var_u32(&dvc, &mut pos, cb_id) else {
-                    return actions;
-                };
-                let name_slice = &dvc[pos..];
-                let nul = name_slice
-                    .iter()
-                    .position(|&b| b == 0)
-                    .unwrap_or(name_slice.len());
-                let name = std::str::from_utf8(&name_slice[..nul]).unwrap_or("");
-
-                let status = if name == DISPLAY_CONTROL_DVC_NAME {
-                    self.display_channel_id = Some(chan_id);
-                    self.dvc_reassembly.clear();
-                    self.dvc_reassembling = false;
-                    self.dvc_discard_remaining = 0;
-                    self.in_flight = None;
-                    actions.resize_outcome =
-                        self.pending_resize.take().map(|(asked, id)| ResizeOutcome {
-                            id,
-                            asked,
-                            result: ResizeResult::Unsupported,
-                        });
-                    if self.supported {
-                        self.supported = false;
-                        actions.support_changed = Some(false);
-                    }
-                    STATUS_SUCCESS
-                } else {
-                    STATUS_UNSUCCESSFUL
-                };
-                let rsp = encode_dvc_create_rsp(chan_id, status);
-                actions.outbound_chunks.extend(chunk_svc_pdu(&rsp, 0));
-            }
-            DYNVC_CMD_DATA_FIRST => {
-                let mut pos = 1usize;
-                let Some(chan_id) = read_var_u32(&dvc, &mut pos, cb_id) else {
-                    return actions;
-                };
-                if Some(chan_id) != self.display_channel_id {
-                    return actions;
-                }
-                let Some(total_len) = read_var_u32(&dvc, &mut pos, sp) else {
-                    return actions;
-                };
-                let total_len = total_len as usize;
-                let chunk = &dvc[pos..];
-                self.dvc_discard_remaining = 0;
-                if total_len > MAX_DVC_PDU || chunk.len() > MAX_DVC_PDU {
-                    self.dvc_reassembly.clear();
-                    self.dvc_reassembling = false;
-                    self.dvc_discard_remaining = total_len.saturating_sub(chunk.len());
-                    return actions;
-                }
-                self.dvc_reassembly.clear();
-                self.dvc_reassembly.extend_from_slice(chunk);
-                self.dvc_expected_len = total_len;
-                if self.dvc_reassembly.len() >= total_len {
-                    self.dvc_reassembling = false;
-                    let msg = std::mem::take(&mut self.dvc_reassembly);
-                    self.handle_display_control_pdu(&msg, &mut actions);
-                } else {
-                    self.dvc_reassembling = true;
-                }
-            }
-            DYNVC_CMD_DATA => {
-                let mut pos = 1usize;
-                let Some(chan_id) = read_var_u32(&dvc, &mut pos, cb_id) else {
-                    return actions;
-                };
-                if Some(chan_id) != self.display_channel_id {
-                    return actions;
-                }
-                let chunk = &dvc[pos..];
-                if self.dvc_discard_remaining > 0 {
-                    self.dvc_discard_remaining =
-                        self.dvc_discard_remaining.saturating_sub(chunk.len());
-                    return actions;
-                }
-                if self.dvc_reassembling {
-                    let next_len = self.dvc_reassembly.len().saturating_add(chunk.len());
-                    if next_len > MAX_DVC_PDU {
-                        self.dvc_discard_remaining = self.dvc_expected_len.saturating_sub(next_len);
-                        self.dvc_reassembly.clear();
-                        self.dvc_reassembling = false;
-                        return actions;
-                    }
-                    self.dvc_reassembly.extend_from_slice(chunk);
-                    if self.dvc_reassembly.len() >= self.dvc_expected_len {
-                        self.dvc_reassembling = false;
-                        let msg = std::mem::take(&mut self.dvc_reassembly);
-                        self.handle_display_control_pdu(&msg, &mut actions);
-                    }
-                } else {
-                    self.handle_display_control_pdu(chunk, &mut actions);
-                }
-            }
-            DYNVC_CMD_CLOSE => {
-                let mut pos = 1usize;
-                let Some(chan_id) = read_var_u32(&dvc, &mut pos, cb_id) else {
-                    return actions;
-                };
-                if Some(chan_id) == self.display_channel_id {
-                    self.display_channel_id = None;
-                    self.dvc_reassembly.clear();
-                    self.dvc_reassembling = false;
-                    self.dvc_discard_remaining = 0;
-                    self.in_flight = None;
-                    actions.resize_outcome =
-                        self.pending_resize.take().map(|(asked, id)| ResizeOutcome {
-                            id,
-                            asked,
-                            result: ResizeResult::Unsupported,
-                        });
-                    let was_supported = self.supported;
-                    self.supported = false;
-                    // Echo DYNVC_CLOSE back per MS-RDPEDYC §2.2.4.
-                    let close_rsp = encode_dvc_close(chan_id);
-                    actions.outbound_chunks.extend(chunk_svc_pdu(&close_rsp, 0));
-                    if was_supported {
-                        actions.support_changed = Some(false);
-                    }
-                }
-            }
-            _ => {}
+        if self.supported {
+            self.supported = false;
+            self.pending_support_changed = Some(false);
         }
-        actions
     }
 
-    fn handle_display_control_pdu(&mut self, msg: &[u8], actions: &mut DisplayControlActions) {
+    fn handle_pdu(&mut self, msg: &[u8]) {
         if msg.len() < 8 {
             return;
         }
@@ -441,6 +277,10 @@ impl DisplayControlState {
             let factor_a = u32::from_le_bytes([msg[12], msg[13], msg[14], msg[15]]) as usize;
             let factor_b = u32::from_le_bytes([msg[16], msg[17], msg[18], msg[19]]) as usize;
             if max_monitors >= 1 {
+                // MS-RDPEDISP §2.2.2.2 defines total max monitor area as
+                // MaxNumMonitors * MaxMonitorAreaFactorA * MaxMonitorAreaFactorB.
+                // `max_area` intentionally omits `MaxNumMonitors` because we only support
+                // one monitor, so `factor_a * factor_b` is the single-monitor pixel budget.
                 let prod = factor_a.saturating_mul(factor_b);
                 self.max_area = if prod == 0 {
                     MAX_FB_PIXELS
@@ -449,88 +289,168 @@ impl DisplayControlState {
                 };
                 if !self.supported {
                     self.supported = true;
-                    actions.support_changed = Some(true);
+                    self.pending_support_changed = Some(true);
                 }
             }
         }
     }
 }
 
-fn read_var_u32(buf: &[u8], pos: &mut usize, width_code: u8) -> Option<u32> {
-    match width_code {
-        0 => {
-            if *pos >= buf.len() {
-                return None;
-            }
-            let v = u32::from(buf[*pos]);
-            *pos += 1;
-            Some(v)
-        }
-        1 => {
-            if *pos + 2 > buf.len() {
-                return None;
-            }
-            let v = u32::from(u16::from_le_bytes([buf[*pos], buf[*pos + 1]]));
-            *pos += 2;
-            Some(v)
-        }
-        2 => {
-            if *pos + 4 > buf.len() {
-                return None;
-            }
-            let v = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
-            *pos += 4;
-            Some(v)
-        }
-        _ => None,
+/// [`DvcHandler`] adapter registering a shared [`DisplayControl`] with [`DvcMux`].
+pub struct DisplayControlDvc(pub Arc<Mutex<DisplayControl>>);
+
+impl DvcHandler for DisplayControlDvc {
+    fn name(&self) -> &'static str {
+        DISPLAY_CONTROL_DVC_NAME
+    }
+
+    fn max_message(&self) -> usize {
+        MAX_DVC_PDU
+    }
+
+    fn on_open(&mut self) -> Vec<Vec<u8>> {
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.reset_channel();
+        Vec::new()
+    }
+
+    fn on_message(&mut self, msg: &[u8]) -> Result<DvcActions, RemoteDesktopError> {
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.handle_pdu(msg);
+        Ok(DvcActions::default())
+    }
+
+    fn on_close(&mut self) {
+        let mut g = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.reset_channel();
     }
 }
 
-fn push_var_u32(out: &mut Vec<u8>, val: u32) -> u8 {
-    if val <= 0xFF {
-        out.push(val as u8);
-        0
-    } else if val <= 0xFFFF {
-        out.extend_from_slice(&(val as u16).to_le_bytes());
-        1
-    } else {
-        out.extend_from_slice(&val.to_le_bytes());
-        2
+/// Standalone `drdynvc` + `MS-RDPEDISP` wrapper backed by [`DvcMux`] and [`DisplayControl`].
+#[derive(Debug)]
+pub struct DisplayControlState {
+    mux: DvcMux,
+    inner: Arc<Mutex<DisplayControl>>,
+}
+
+impl DisplayControlState {
+    pub fn new(initial_w: u16, initial_h: u16) -> Self {
+        let inner = Arc::new(Mutex::new(DisplayControl::new(initial_w, initial_h)));
+        let mut mux = DvcMux::new();
+        mux.register(Box::new(DisplayControlDvc(Arc::clone(&inner))));
+        Self { mux, inner }
     }
-}
 
-fn encode_dvc_create_rsp(chan_id: u32, status: u32) -> Vec<u8> {
-    let mut id_bytes = Vec::with_capacity(4);
-    let cb_id = push_var_u32(&mut id_bytes, chan_id);
-    let mut out = Vec::with_capacity(1 + id_bytes.len() + 4);
-    out.push((DYNVC_CMD_CREATE << 4) | cb_id);
-    out.extend_from_slice(&id_bytes);
-    out.extend_from_slice(&status.to_le_bytes());
-    out
-}
+    pub fn is_supported(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_supported()
+    }
 
-fn encode_dvc_data(chan_id: u32, payload: &[u8]) -> Vec<u8> {
-    let mut id_bytes = Vec::with_capacity(4);
-    let cb_id = push_var_u32(&mut id_bytes, chan_id);
-    let mut out = Vec::with_capacity(1 + id_bytes.len() + payload.len());
-    out.push((DYNVC_CMD_DATA << 4) | cb_id);
-    out.extend_from_slice(&id_bytes);
-    out.extend_from_slice(payload);
-    out
-}
+    pub fn queue_pending_resize(&mut self, w: u16, h: u16, id: u64) -> Option<ResizeOutcome> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queue_pending_resize(w, h, id)
+    }
 
-fn encode_dvc_close(chan_id: u32) -> Vec<u8> {
-    let mut id_bytes = Vec::with_capacity(4);
-    let cb_id = push_var_u32(&mut id_bytes, chan_id);
-    let mut out = Vec::with_capacity(1 + id_bytes.len());
-    out.push((DYNVC_CMD_CLOSE << 4) | cb_id);
-    out.extend_from_slice(&id_bytes);
-    out
+    pub fn cancel_resize(&mut self) -> Option<ResizeOutcome> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cancel_resize()
+    }
+
+    pub fn answer_deadline(&self) -> Option<Instant> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answer_deadline()
+    }
+
+    pub fn expire_in_flight(&mut self, now: Instant) -> Option<ResizeOutcome> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .expire_in_flight(now)
+    }
+
+    pub fn on_resized(
+        &mut self,
+        w: u16,
+        h: u16,
+        view_only: bool,
+        now: Instant,
+    ) -> (Vec<Vec<u8>>, Option<ResizeOutcome>) {
+        let (pdu, outcome) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .on_resized(w, h, view_only, now);
+        let chunks = match (pdu, self.mux.channel_id(DISPLAY_CONTROL_DVC_NAME)) {
+            (Some(body), Some(chan_id)) => DvcMux::encode_send(chan_id, &body),
+            _ => Vec::new(),
+        };
+        (chunks, outcome)
+    }
+
+    pub fn request_resize(
+        &mut self,
+        w: u16,
+        h: u16,
+        id: u64,
+        view_only: bool,
+        now: Instant,
+    ) -> (Vec<Vec<u8>>, ResizeOutcome) {
+        let chan_id = self.mux.channel_id(DISPLAY_CONTROL_DVC_NAME);
+        let (pdu, outcome) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .build_resize_pdu(w, h, id, view_only, now);
+        let chunks = match (pdu, chan_id) {
+            (Some(body), Some(cid)) => DvcMux::encode_send(cid, &body),
+            _ => Vec::new(),
+        };
+        (chunks, outcome)
+    }
+
+    pub fn on_svc_pdu(&mut self, svc_pdu: &[u8]) -> DisplayControlActions {
+        let mut actions = DisplayControlActions::default();
+        if let Ok(outs) = self.mux.on_svc_pdu(svc_pdu) {
+            for DvcOut::SvcChunk(chunk) in outs {
+                actions.outbound_chunks.push(chunk);
+            }
+        }
+        let (support_changed, resize_outcome) = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_events();
+        actions.support_changed = support_changed;
+        actions.resize_outcome = resize_outcome;
+        actions
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_desktop::rdp::cliprdr::chunk_svc_pdu;
+    use crate::remote_desktop::rdp::dvc::{
+        DYNVC_CMD_CLOSE, DYNVC_CMD_CREATE, DYNVC_CMD_DATA, DYNVC_CMD_DATA_FIRST, STATUS_SUCCESS,
+        STATUS_UNSUCCESSFUL, encode_dvc_data,
+    };
 
     fn wrap_svc(payload: &[u8]) -> Vec<u8> {
         chunk_svc_pdu(payload, 0).pop().unwrap()

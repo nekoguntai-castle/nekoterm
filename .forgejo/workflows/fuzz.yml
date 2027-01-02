@@ -47,6 +47,7 @@ jobs:
           - bookmark_parse
           - vnc_session
           - rdp_decoders
+          - rdp_gfx
           - inband_machine
           - remote_names
           - files_names

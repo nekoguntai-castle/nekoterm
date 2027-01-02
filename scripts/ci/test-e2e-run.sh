@@ -94,11 +94,13 @@ case "$1 ${2:-}" in
       "nekoterm-fixture-${W1}-inner" \
       "nekoterm-fixture-${W1}-bastion-mp" \
       "nekoterm-telnet-fixture-${W1}" \
+      "nekoterm-rd-fixture-${W1}" \
       "nekoterm-fixture-${W2}-bastion" \
       "nekoterm-telnet-fixture-${W2}" \
       "nekoterm-fixture-${W10}-bastion" \
       "nekoterm-fixture-${OTHER_W1}-bastion" \
       "nekoterm-telnet-fixture-${OTHER_W1}" \
+      "nekoterm-rd-fixture-${OTHER_W1}" \
       "nekoterm-fixture-${OTHER_BASE}-bastion" \
       "nekoterm-fixture-ci-999-1-mssh-1-job-99999999-bastion" \
       "unrelated-container"
@@ -169,11 +171,13 @@ for expected_target in \
   "nekoterm-fixture-${long1}-bastion" \
   "nekoterm-fixture-${long1}-int" \
   "nekoterm-telnet-fixture-${long1}" \
+  "nekoterm-rd-fixture-${long1}" \
   "nekoterm-ci-${long1}-0000000000000001" \
   "nekoterm-fixture-${w1}-bastion" \
   "nekoterm-fixture-${w1}-inner" \
   "nekoterm-fixture-${w1}-bastion-mp" \
   "nekoterm-telnet-fixture-${w1}" \
+  "nekoterm-rd-fixture-${w1}" \
   "nekoterm-fixture-${w2}-bastion" \
   "nekoterm-telnet-fixture-${w2}" \
   "nekoterm-fixture-${w10}-bastion" \

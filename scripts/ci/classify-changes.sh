@@ -181,8 +181,9 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_mixed=true
       ;;
 
-    # Remote desktop (VNC/RDP): core real-server tests, fixture and runner.
+    # Remote desktop (VNC/RDP): core real-server tests, fixture and runner (docker + mixed e2e e2e-remote-desktop).
     crates/nekoterm-core/tests/vnc_real.rs \
+    | crates/nekoterm-core/tests/rdp_real.rs \
     | crates/nekoterm-core/tests/fixture/rd/* \
     | crates/nekoterm-core/tests/fixture/rd-fixture.sh \
     | scripts/ci/rd-tests.sh)
@@ -190,6 +191,7 @@ while IFS= read -r f || [ -n "$f" ]; do
       rust_test=true
       cross_windows=true
       docker=true
+      e2e_mixed=true
       ;;
 
     # SSH / SFTP / telnet core integration tests & runners.
@@ -295,11 +297,18 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_ssh2=true
       ;;
 
-    # Crash reporting, remote desktop, and standalone MCP server (not constructed in Root::new; unit-tested & cross-compiled).
+    # Remote desktop UI (e2e-remote-desktop.sh in mixed).
+    crates/nekoterm/src/remote_desktop*.rs)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      e2e_mixed=true
+      ;;
+
+    # Crash reporting and standalone MCP server (not constructed in Root::new; unit-tested & cross-compiled).
     crates/nekoterm-report/* \
     | crates/nekoterm/src/report/* \
     | crates/nekoterm/src/report_ui.rs \
-    | crates/nekoterm/src/remote_desktop*.rs \
     | crates/nekoterm/src/mcp_server.rs)
       lint=true
       rust_test=true

@@ -1,7 +1,9 @@
 #!/bin/bash
-# Test fixture for nekoterm-core's real-server remote desktop integration tests (tests/vnc_real.rs).
+# Test fixture for nekoterm-core's real-server remote desktop integration tests
+# (tests/vnc_real.rs, tests/rdp_real.rs) and E2E GUI tests (scripts/e2e-remote-desktop.sh).
 #
-#   rd-fixture.sh start   build the image (once) and start TigerVNC (5901) + x11vnc (5902) on free 127.0.0.1 ports
+#   rd-fixture.sh start   build the image (once) and start TigerVNC (5901), x11vnc (5902),
+#                         xrdp (3389), and FreeRDP shadow (3390) on free 127.0.0.1 ports
 #   rd-fixture.sh stop    remove the container
 #   rd-fixture.sh env     print KEY=VALUE lines describing the running fixture
 #
@@ -22,7 +24,11 @@ port_of() { $RT port "$NAME" "$1" | head -1 | sed 's/.*://'; }
 env_out() {
   echo "TIGERVNC_PORT=$(port_of 5901/tcp)"
   echo "X11VNC_PORT=$(port_of 5902/tcp)"
+  echo "XRDP_PORT=$(port_of 3389/tcp)"
+  echo "SHADOW_PORT=$(port_of 3390/tcp)"
   echo "VNC_PASSWORD=tester"
+  echo "RDP_USER=tester"
+  echo "RDP_PASSWORD=tester"
   echo "RD_CONTAINER=$NAME"
   echo "FIXTURE_RUNTIME=$RT"
 }
@@ -34,21 +40,24 @@ start() {
     fi
     $RT rm -f "$NAME" >/dev/null 2>&1 || true
     $RT run -d --rm --init --name "$NAME" --label "nekoterm-rd-fixture=$FID" \
-      -p 127.0.0.1::5901 -p 127.0.0.1::5902 "$IMG" >/dev/null
+      -p 127.0.0.1::5901 -p 127.0.0.1::5902 -p 127.0.0.1::3389 -p 127.0.0.1::3390 \
+      "$IMG" >/dev/null
   fi
-  local p1 p2
+  local p1 p2 p3 p4
   for _ in $(seq 1 100); do
     p1=$(port_of 5901/tcp 2>/dev/null || true)
     p2=$(port_of 5902/tcp 2>/dev/null || true)
-    if [ -n "$p1" ] && [ -n "$p2" ] \
+    p3=$(port_of 3389/tcp 2>/dev/null || true)
+    p4=$(port_of 3390/tcp 2>/dev/null || true)
+    if [ -n "$p1" ] && [ -n "$p2" ] && [ -n "$p3" ] && [ -n "$p4" ] \
         && $RT exec "$NAME" bash -c \
-          '(exec 3<>/dev/tcp/127.0.0.1/5901 && head -c4 <&3 | grep -q "RFB ") && (exec 4<>/dev/tcp/127.0.0.1/5902 && head -c4 <&4 | grep -q "RFB ")' \
+          '(exec 3<>/dev/tcp/127.0.0.1/5901 && head -c4 <&3 | grep -q "RFB ") && (exec 4<>/dev/tcp/127.0.0.1/5902 && head -c4 <&4 | grep -q "RFB ") && (exec 5<>/dev/tcp/127.0.0.1/3389) && (exec 6<>/dev/tcp/127.0.0.1/3390)' \
           >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.2
   done
-  echo "rd fixture: VNC servers did not come up" >&2
+  echo "rd fixture: remote desktop servers did not come up" >&2
   $RT logs "$NAME" >&2 || true
   exit 1
 }

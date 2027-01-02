@@ -3221,6 +3221,7 @@ fn g5_connect_pane_with_mode_marks_remote_desktop_for_reconnect(cx: &mut gpui::T
             tls_accept_self_signed: false,
             security_mode: nekoterm_core::remote_desktop::RdpSecurityMode::Auto,
             clipboard_mode: nekoterm_core::remote_desktop::RdpClipboardMode::Off,
+            gfx: false,
             vnc_quality: nekoterm_core::remote_desktop::VncQuality::High,
             start_toggles: crate::remote_desktop_view::SessionToggles {
                 auto_resize: true,

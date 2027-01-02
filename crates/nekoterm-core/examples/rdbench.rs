@@ -10,10 +10,12 @@
 //!   --password <password>
 //!   --username <username>
 //!   --self-signed
+//!   --gfx
+//!   --tls-only
 
 use nekoterm_core::remote_desktop::{
-    RemoteDesktopConfig, RemoteDesktopEvent, RemoteDesktopProtocol, RemoteDesktopSession,
-    VncQuality,
+    RdpSecurityMode, RemoteDesktopConfig, RemoteDesktopEvent, RemoteDesktopProtocol,
+    RemoteDesktopSession, VncQuality,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,6 +71,8 @@ struct Args {
     username: Option<String>,
     password: Option<Zeroizing<String>>,
     self_signed: bool,
+    gfx: bool,
+    tls_only: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -77,11 +81,17 @@ fn parse_args() -> Result<Args, String> {
     let mut password_flag: Option<String> = None;
     let mut username_flag: Option<String> = None;
     let mut self_signed = false;
+    let mut gfx = false;
+    let mut tls_only = false;
 
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--self-signed" {
             self_signed = true;
+        } else if arg == "--gfx" {
+            gfx = true;
+        } else if arg == "--tls-only" {
+            tls_only = true;
         } else if let Some(val) = arg.strip_prefix("--quality=") {
             quality_flag = Some(VncQuality::parse_lenient(val));
         } else if arg == "--quality" {
@@ -149,6 +159,8 @@ fn parse_args() -> Result<Args, String> {
         username: username_flag,
         password,
         self_signed,
+        gfx,
+        tls_only,
     })
 }
 
@@ -253,6 +265,12 @@ fn main() {
             width: args.width,
             height: args.height,
             vnc_quality: args.quality,
+            gfx: args.gfx,
+            security_mode: if args.tls_only {
+                RdpSecurityMode::TlsOnly
+            } else {
+                RdpSecurityMode::Auto
+            },
             connect_timeout: Duration::from_secs(15),
             ..Default::default()
         };

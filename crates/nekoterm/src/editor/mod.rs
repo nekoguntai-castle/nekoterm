@@ -4151,6 +4151,27 @@ impl BookmarkEditor {
                 ),
                 &p,
             ));
+            c = c.child(form_row(
+                "Graphics pipeline",
+                Some(
+                    "Uses the RDP graphics pipeline (RemoteFX Progressive, ClearCodec, Planar; no H.264). Off by default until verified against Windows; turn off if a server sends an unsupported format."
+                        .into(),
+                ),
+                self.check(
+                    "rdp-gfx".into(),
+                    "Use graphics pipeline (faster, experimental)",
+                    m.rdp_gfx
+                        .unwrap_or(crate::remote_desktop_view::DEFAULT_RDP_GFX),
+                    cx,
+                    |m| {
+                        let cur = m
+                            .rdp_gfx
+                            .unwrap_or(crate::remote_desktop_view::DEFAULT_RDP_GFX);
+                        m.rdp_gfx = Some(!cur);
+                    },
+                ),
+                &p,
+            ));
             let sec_pick = |label: &'static str,
                             v: nekoterm_store::model::RdpSecurityMode,
                             cx: &mut Context<Self>| {

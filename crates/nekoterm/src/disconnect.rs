@@ -71,6 +71,11 @@ pub enum Reason {
     SerialNotFound,
     SerialBusy,
     RdpNlaRequired,
+    /// The RDP server sent a graphics pipeline codec NekoTerm cannot decode (for example H.264).
+    /// The primary banner action reconnects this tab with the graphics pipeline disabled.
+    RdpGraphicsUnsupported {
+        codec: u16,
+    },
     /// A remote desktop server did not accept the user name and password.
     PasswordRejected,
     /// The server's TLS certificate has no trusted issuer (a self-made certificate). The
@@ -127,6 +132,8 @@ pub struct Shown {
     pub tone: Tone,
     /// The first button trusts the server's certificate for this tab instead of just retrying.
     pub accept_cert: bool,
+    /// The first button reconnects this tab with the RDP graphics pipeline disabled.
+    pub reconnect_without_gfx: bool,
 }
 
 /// NekoTerm's own sentence for a setup failure it knows by its message. Messages are matched by
@@ -205,6 +212,9 @@ impl Reason {
             Reason::SerialNotFound => "Serial port not found".into(),
             Reason::SerialBusy => "Serial port busy or access denied".into(),
             Reason::RdpNlaRequired => "Server requires NLA sign-in".into(),
+            Reason::RdpGraphicsUnsupported { .. } => {
+                "This server uses a picture format NekoTerm cannot show".into()
+            }
             Reason::PasswordRejected => "Password not accepted".into(),
             Reason::CertUntrusted { .. } => "Server certificate not trusted".into(),
             Reason::CertRefused { fault, .. } => match fault {
@@ -278,6 +288,14 @@ impl Reason {
             Reason::RdpNlaRequired => &[
                 "The server needs CredSSP/NLA. Set RDP Security to Auto or NLA-only (it is TLS-only now).",
             ],
+            Reason::RdpGraphicsUnsupported { codec } => {
+                return vec![
+                    format!(
+                        "The server sent a graphics pipeline codec NekoTerm does not support (0x{codec:04X})."
+                    ),
+                    "Reconnect without the graphics pipeline uses standard RDP bitmap updates for this tab without changing the bookmark.".into(),
+                ];
+            }
             Reason::PasswordRejected => &[
                 "The server did not accept the sign-in. Check the user name and the password.",
                 "Edit and retry lets you correct the user name; Reconnect asks for the password again.",
@@ -353,6 +371,7 @@ impl Reason {
             detail: self.detail(),
             tone: self.tone(),
             accept_cert: matches!(self, Reason::CertUntrusted { .. }),
+            reconnect_without_gfx: matches!(self, Reason::RdpGraphicsUnsupported { .. }),
         }
     }
 
@@ -1308,5 +1327,21 @@ mod tests {
         assert!(said.contains("CredSSP/NLA"), "{said}");
         assert!(said.contains("Auto"), "{said}");
         assert!(said.contains("TLS-only"), "{said}");
+    }
+
+    #[test]
+    fn rdp_graphics_unsupported_reason_uses_plain_headline_and_flags_fallback() {
+        let shown = Reason::RdpGraphicsUnsupported { codec: 0x000B }.shown();
+        assert_eq!(shown.tone, Tone::Failure);
+        assert_eq!(shown.detail, None);
+        assert_eq!(
+            shown.headline,
+            "This server uses a picture format NekoTerm cannot show"
+        );
+        assert!(shown.reconnect_without_gfx);
+        assert!(!shown.accept_cert);
+        let said = shown.explain.join(" ");
+        assert!(said.contains("0x000B"), "{said}");
+        assert!(said.contains("without changing the bookmark"), "{said}");
     }
 }

@@ -302,6 +302,12 @@ fn first_button_text(m: &DownBanner<'_>) -> String {
     if m.shown.accept_cert {
         return "Trust and reconnect".into();
     }
+    if m.shown.reconnect_without_gfx {
+        return format!(
+            "{}  Reconnect without the graphics pipeline",
+            Action::Reconnect.key_hint().unwrap_or_default()
+        );
+    }
     // No "(in N s)": the banner is not redrawn each second, so the number never counted down
     // (A3-13).
     if m.try_again {
@@ -1048,6 +1054,20 @@ mod tests {
         assert!(
             d.contains("UnknownIssuer"),
             "the library's words stay behind Details"
+        );
+    }
+
+    #[test]
+    fn rdp_graphics_unsupported_offers_reconnect_without_graphics_pipeline() {
+        let shown = crate::disconnect::Reason::RdpGraphicsUnsupported { codec: 0x000B }.shown();
+        assert!(shown.reconnect_without_gfx);
+        assert_eq!(
+            shown.headline,
+            "This server uses a picture format NekoTerm cannot show"
+        );
+        assert_eq!(
+            first_button_text(&plain(&shown)),
+            "Alt+R  Reconnect without the graphics pipeline"
         );
     }
 

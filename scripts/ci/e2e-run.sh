@@ -38,6 +38,7 @@ OUTROOT=$ROOT/target/e2e-out
 SSH_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh
 TELNET_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh
 RESILIENT_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/resilient-fixture.sh
+RD_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/rd-fixture.sh
 
 # entries GROUP SCRIPT [REASON...] without comments and blank lines
 all_lines() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE"; }
@@ -103,6 +104,7 @@ fixtures_stop() {
   bash "$SSH_FIXTURE" stop >/dev/null 2>&1 || true
   bash "$TELNET_FIXTURE" stop >/dev/null 2>&1 || true
   bash "$RESILIENT_FIXTURE" stop >/dev/null 2>&1 || true
+  bash "$RD_FIXTURE" stop >/dev/null 2>&1 || true
   remove_fixture_volumes
 }
 
@@ -121,7 +123,7 @@ fixtures_stop_all() {
   fi
   while IFS= read -r c; do
     [ -n "$c" ] && docker rm -f "$c" >/dev/null 2>&1 || true
-  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^nekoterm-(telnet-|resilient-)?fixture-${_pat}(-|$)" || true)
+  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^nekoterm-(telnet-|resilient-|rd-)?fixture-${_pat}(-|$)" || true)
   while IFS= read -r n; do
     [ -n "$n" ] && docker network rm "$n" >/dev/null 2>&1 || true
   done < <(docker network ls --format '{{.Name}}' 2>/dev/null | grep -E "^nekoterm-fixture-${_pat}-int$" || true)
@@ -284,6 +286,7 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   export NEKOTERM_FIXTURE_IMAGE="${NEKOTERM_FIXTURE_IMAGE:-nekoterm-sshd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
   export NEKOTERM_TELNET_IMAGE="${NEKOTERM_TELNET_IMAGE:-nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
   export NEKOTERM_RESILIENT_IMAGE="${NEKOTERM_RESILIENT_IMAGE:-nekoterm-resilient-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
+  export NEKOTERM_RD_IMAGE="${NEKOTERM_RD_IMAGE:-nekoterm-rd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
   # Only reuse locally-built images when tagged with a unique per-run id (removed by cleanup).
   # Digest-pinned @sha256:* refs are handled individually by each fixture script without needing
   # NEKOTERM_FIXTURE_REUSE_IMAGE=1, so a drifted fixture falling back to a static :e2e tag still rebuilds.
@@ -299,7 +302,7 @@ case "${1:-}" in
     fixtures_stop_all
     if [ "${E2E_FIXTURES:-0}" = 1 ]; then
       # Never delete shared digest-pinned pre-baked registry images so subsequent jobs reuse them.
-      for img in "$NEKOTERM_FIXTURE_IMAGE" "$NEKOTERM_TELNET_IMAGE" "$NEKOTERM_RESILIENT_IMAGE"; do
+      for img in "$NEKOTERM_FIXTURE_IMAGE" "$NEKOTERM_TELNET_IMAGE" "$NEKOTERM_RESILIENT_IMAGE" "$NEKOTERM_RD_IMAGE"; do
         case "$img" in
           *@sha256:*) ;;
           *) docker rmi -f "$img" >/dev/null 2>&1 || true ;;
@@ -442,10 +445,12 @@ else
     need_ssh_img=0
     need_telnet_img=0
     need_resilient_img=0
+    need_rd_img=0
     for s in $scripts; do
       grep -q 'fixture/fixture\.sh' "$ROOT/scripts/$s" && need_ssh_img=1
       grep -q 'telnet-fixture\.sh' "$ROOT/scripts/$s" && need_telnet_img=1
       grep -q 'resilient-fixture\.sh' "$ROOT/scripts/$s" && need_resilient_img=1
+      grep -q 'rd-fixture\.sh' "$ROOT/scripts/$s" && need_rd_img=1
     done
     if [ "$need_ssh_img" = 1 ]; then
       if [[ "$NEKOTERM_FIXTURE_IMAGE" == *@sha256:* ]]; then
@@ -484,6 +489,19 @@ else
         echo "e2e-run: pre-building $NEKOTERM_RESILIENT_IMAGE"
         "$NEKOTERM_FIXTURE_RUNTIME" build -q -t "$NEKOTERM_RESILIENT_IMAGE" "$ROOT/crates/nekoterm-core/tests/fixture/resilient" >/dev/null \
           || { echo "e2e-run: failed to build $NEKOTERM_RESILIENT_IMAGE" >&2; exit 1; }
+      fi
+    fi
+    if [ "$need_rd_img" = 1 ]; then
+      if [[ "$NEKOTERM_RD_IMAGE" == *@sha256:* ]]; then
+        if ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_RD_IMAGE" >/dev/null 2>&1; then
+          echo "e2e-run: pulling pre-baked $NEKOTERM_RD_IMAGE"
+          "$NEKOTERM_FIXTURE_RUNTIME" pull -q "$NEKOTERM_RD_IMAGE" >/dev/null \
+            || { echo "e2e-run: failed to pull $NEKOTERM_RD_IMAGE" >&2; exit 1; }
+        fi
+      elif [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_RD_IMAGE" >/dev/null 2>&1; then
+        echo "e2e-run: pre-building $NEKOTERM_RD_IMAGE"
+        "$NEKOTERM_FIXTURE_RUNTIME" build -q -t "$NEKOTERM_RD_IMAGE" "$ROOT/crates/nekoterm-core/tests/fixture/rd" >/dev/null \
+          || { echo "e2e-run: failed to build $NEKOTERM_RD_IMAGE" >&2; exit 1; }
       fi
     fi
     export NEKOTERM_FIXTURE_REUSE_IMAGE=1

@@ -43,6 +43,10 @@ use zeroize::Zeroizing;
 
 pub const BAR_HEIGHT: f32 = 26.0;
 
+/// Default RDP graphics pipeline (`MS-RDPEGFX`) setting when a bookmark leaves `gfx` unset.
+/// Stays off until verified against real Windows servers.
+pub const DEFAULT_RDP_GFX: bool = false;
+
 pub type SavedRdPassword = Arc<Leased<Zeroizing<String>>>;
 
 /// Everything needed to open or reconnect a Remote Desktop tab.
@@ -59,6 +63,7 @@ pub struct RemoteDesktopPlan {
     pub tls_accept_self_signed: bool,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
+    pub gfx: bool,
     pub vnc_quality: VncQuality,
     /// What the control strip shows when a tab opens with this plan (the bookmark's settings).
     /// Read once, by `RemoteDesktopView::new`; a running tab keeps its own (`SessionToggles`).
@@ -83,6 +88,7 @@ impl std::fmt::Debug for RemoteDesktopPlan {
             .field("has_password", &self.password.is_some())
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
+            .field("gfx", &self.gfx)
             .field("vnc_quality", &self.vnc_quality)
             .field("start_toggles", &self.start_toggles)
             .field("private", &self.private)
@@ -117,6 +123,7 @@ impl RemoteDesktopPlan {
                 StoreClipboardMode::Manual => RdpClipboardMode::Manual,
                 StoreClipboardMode::Bidirectional => RdpClipboardMode::Bidirectional,
             },
+            gfx: r.gfx.unwrap_or(DEFAULT_RDP_GFX),
             vnc_quality: VncQuality::High,
             start_toggles: SessionToggles {
                 auto_resize: r.dynamic_resize,
@@ -151,6 +158,7 @@ impl RemoteDesktopPlan {
             tls_accept_self_signed: v.tls_accept_self_signed,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
+            gfx: false,
             vnc_quality: VncQuality::parse_lenient(&v.quality),
             // VNC supports ExtendedDesktopSize auto-resize, off by default because resizing
             // changes the remote desktop for everyone connected.
@@ -572,6 +580,7 @@ fn rdp_target_changed(
         || prev.tls_accept_self_signed != next.tls_accept_self_signed
         || prev.security_mode != next.security_mode
         || prev.clipboard_mode != next.clipboard_mode
+        || prev.gfx != next.gfx
 }
 
 /// Where the password for the next start comes from. One value per tab, so Reconnect and Edit and
@@ -637,6 +646,7 @@ fn edit_user_prefill(plan: &RemoteDesktopPlan) -> String {
 /// start (`SessionToggles`).
 #[derive(Debug, PartialEq, Eq)]
 struct EditCarry {
+    target_changed: bool,
     keeps_typed_password: bool,
     username: String,
     domain: Option<String>,
@@ -670,6 +680,7 @@ impl EditCarry {
                 old.clipboard_mode
             };
         Self {
+            target_changed,
             keeps_typed_password: !target_changed
                 && login_identity(domain.as_deref(), &username)
                     == login_identity(old.domain.as_deref(), &old.username),
@@ -1192,6 +1203,10 @@ pub struct RemoteDesktopView {
     toggles: SessionToggles,
     /// VNC picture quality preset; owned by the tab and kept across restarts like `toggles`.
     vnc_quality: VncQuality,
+    /// Set when the user clicked "Reconnect without the graphics pipeline" after an unsupported
+    /// codec: keeps `plan.gfx` off for this tab across subsequent bookmark reconnects to the same
+    /// host and port without modifying the bookmark.
+    gfx_disabled_for_tab: bool,
     /// A VNC quality change refused by a full command channel; retried until delivered or the
     /// session ends (`_owed_quality_task`).
     owed_vnc_quality: Option<VncQuality>,
@@ -1243,6 +1258,10 @@ pub struct RemoteDesktopView {
     _focus_out: Option<Subscription>,
     /// The OS window whose focus and password-field subscriptions are currently registered.
     bound_window: Option<gpui::WindowId>,
+    #[cfg(feature = "test-hooks")]
+    rd_frame_logged: bool,
+    #[cfg(feature = "test-hooks")]
+    last_rd_btn_pos: Rc<Cell<Option<(i32, i32)>>>,
 }
 
 impl EventEmitter<RemoteDesktopViewEvent> for RemoteDesktopView {}
@@ -1325,6 +1344,7 @@ impl RemoteDesktopView {
             vnc_paste_told: false,
             toggles,
             vnc_quality,
+            gfx_disabled_for_tab: false,
             owed_vnc_quality: None,
             resize: ResizeState::new(),
             desktop_size: fb_size,
@@ -1353,6 +1373,10 @@ impl RemoteDesktopView {
             _focus_in: None,
             _focus_out: None,
             bound_window: None,
+            #[cfg(feature = "test-hooks")]
+            rd_frame_logged: false,
+            #[cfg(feature = "test-hooks")]
+            last_rd_btn_pos: Rc::new(Cell::new(None)),
         };
         view.rebind_window_subs(window, cx);
         view.start_or_prompt_password(window, cx);
@@ -1972,13 +1996,24 @@ impl RemoteDesktopView {
 
     pub fn restart(
         &mut self,
-        plan: RemoteDesktopPlan,
+        mut plan: RemoteDesktopPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.restart_allowed() {
             plan.release_password();
             return;
+        }
+        if self.gfx_disabled_for_tab {
+            if plan.protocol != self.plan.protocol
+                || plan.host != self.plan.host
+                || plan.port != self.plan.port
+                || !plan.gfx
+            {
+                self.gfx_disabled_for_tab = false;
+            } else {
+                plan.gfx = false;
+            }
         }
         let target_changed = rdp_target_changed(&self.plan, self.down_state.edited(), &plan);
         if !typed_password_survives(&self.plan, &plan) {
@@ -2224,7 +2259,7 @@ impl RemoteDesktopView {
             cert_pins: self.cert_pins(cx),
             security_mode: self.plan.security_mode,
             clipboard_mode: self.effective_clipboard_mode(),
-            gfx: false,
+            gfx: self.plan.gfx,
             audio: None,
             clipboard_images: false,
             vnc_quality: self.vnc_quality,
@@ -2241,6 +2276,10 @@ impl RemoteDesktopView {
         };
 
         self.session = Some(session);
+        #[cfg(feature = "test-hooks")]
+        {
+            self.rd_frame_logged = false;
+        }
         self.owed_releases.clear();
         self.owed_task = None;
         self.phase = Phase::Connecting;
@@ -2323,6 +2362,11 @@ impl RemoteDesktopView {
                         crate::ui::display::title_text(&desktop_name, self.plan.protocol.label());
                 }
                 self.phase = Phase::Connected;
+                #[cfg(feature = "test-hooks")]
+                {
+                    self.rd_frame_logged = false;
+                    eprintln!("E2E_EVENT rd_connected={}", self.plan.protocol.label());
+                }
                 if !self.plan.external.refs.is_empty() {
                     // Logged in: the looked-up password is not kept.
                     self.plan.release_password();
@@ -2365,10 +2409,17 @@ impl RemoteDesktopView {
                 (true, false)
             }
             CoreEvent::FrameUpdated { .. } => {
+                #[cfg(feature = "test-hooks")]
+                if !self.rd_frame_logged {
+                    self.rd_frame_logged = true;
+                    eprintln!("E2E_EVENT rd_frame=1");
+                }
                 self.schedule_or_notify_frame(cx);
                 (true, false)
             }
             CoreEvent::Resized { width, height } => {
+                #[cfg(feature = "test-hooks")]
+                eprintln!("E2E_EVENT rd_resized={width}x{height}");
                 self.cancel_inflight_image_build();
                 self.last_frame_notify = None;
                 if !self.current_image_presented {
@@ -2453,9 +2504,27 @@ impl RemoteDesktopView {
                 }
                 (true, false)
             }
+            CoreEvent::GraphicsUnsupported { codec } => {
+                self.session = None;
+                self.pending_save = None;
+                self.owed_vnc_quality = None;
+                self._owed_quality_task = None;
+                self.reset_resize_state();
+                self.clear_clipboard_state();
+                self.cancel_image_pipeline();
+                self.buttons_held = 0;
+                self.pressed_keys.clear();
+                self.borrowed_mods.clear();
+                self.wheel.reset();
+                self.wheel_x.reset();
+                self.last_fb_pos = None;
+                self.retire_current_image(None);
+                self.phase = Phase::Down(Reason::RdpGraphicsUnsupported { codec });
+                cx.notify();
+                (false, false)
+            }
             CoreEvent::ServerClipboardImageOffered
             | CoreEvent::ServerClipboardImage(_)
-            | CoreEvent::GraphicsUnsupported { .. }
             | CoreEvent::FolderActivity { .. }
             | CoreEvent::FolderSharingStopped => (true, false),
             CoreEvent::Disconnected(reason) => {
@@ -2742,6 +2811,17 @@ impl RemoteDesktopView {
         self.start_attempt(true, window, cx);
     }
 
+    /// Reconnect this tab with the RDP graphics pipeline turned off after the server sent a codec
+    /// NekoTerm cannot decode. Never retries automatically; only called when the user asks.
+    fn reconnect_without_gfx(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_retry() {
+            return;
+        }
+        self.plan.gfx = false;
+        self.gfx_disabled_for_tab = true;
+        self.ask_reconnect(window, cx);
+    }
+
     fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Every key path comes here (a letter, Enter in the pane, Enter in the window): none of
         // them trusts a certificate.
@@ -2754,6 +2834,13 @@ impl RemoteDesktopView {
         if matches!(self.phase, Phase::Down(Reason::RdpPinDamaged(_))) {
             // Connecting again would meet the same damaged pin: open the list that can forget it.
             cx.emit(RemoteDesktopViewEvent::OpenPinnedList);
+            return;
+        }
+        if matches!(
+            self.phase,
+            Phase::Down(Reason::RdpGraphicsUnsupported { .. })
+        ) {
+            self.reconnect_without_gfx(window, cx);
             return;
         }
         if let Phase::Down(Reason::RdpCertChanged { new, .. }) = &self.phase {
@@ -2985,6 +3072,10 @@ impl RemoteDesktopView {
                 self.plan.domain = carry.domain;
                 self.plan.tls_accept_self_signed = carry.tls_accept_self_signed;
                 self.plan.clipboard_mode = carry.clipboard_mode;
+                if carry.target_changed && self.gfx_disabled_for_tab {
+                    self.gfx_disabled_for_tab = false;
+                    self.plan.gfx = true;
+                }
                 self.plan.host = t.host;
                 self.plan.port = t.port;
                 self.plan.username = carry.username;
@@ -3058,6 +3149,15 @@ impl RemoteDesktopView {
                     self.vnc_quality.label(),
                     self.plan.vnc_quality.label(),
                 ));
+            }
+            if self.plan.protocol == RemoteDesktopProtocol::Rdp
+                && self.gfx_disabled_for_tab
+                && !matches!(
+                    self.phase,
+                    Phase::Down(Reason::RdpGraphicsUnsupported { .. })
+                )
+            {
+                more.push("Reconnecting keeps the graphics pipeline off in this tab.".into());
             }
         }
         let cert = match &self.phase {
@@ -3290,6 +3390,8 @@ impl RemoteDesktopView {
     fn cycle_vnc_quality(&mut self, cx: &mut Context<Self>) {
         let next = next_vnc_quality(self.vnc_quality);
         self.vnc_quality = next;
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT rd_quality={}", next.as_str());
         // Deliver whenever a session exists (including during `Phase::Connecting`) so the core
         // cannot stay stuck on the initial preset; retry if the command channel is full.
         if let Some(s) = &self.session {
@@ -4356,19 +4458,43 @@ impl RemoteDesktopView {
                 ))
             })
             .when(!is_rdp, |d| {
-                d.child(
-                    chip(
-                        "rd-vnc-quality",
-                        format!("Quality: {}", self.vnc_quality.label()),
-                        false,
-                        true,
-                        Box::new(|this, _w, cx| this.cycle_vnc_quality(cx)),
-                    )
-                    .tooltip(crate::ui::tooltip::tooltip(
-                        "Picture quality (click to change: Lossless, High, Medium, Low)",
-                        *p,
-                    )),
+                let quality_chip = chip(
+                    "rd-vnc-quality",
+                    format!("Quality: {}", self.vnc_quality.label()),
+                    false,
+                    true,
+                    Box::new(|this, _w, cx| this.cycle_vnc_quality(cx)),
                 )
+                .tooltip(crate::ui::tooltip::tooltip(
+                    "Picture quality (click to change: Lossless, High, Medium, Low)",
+                    *p,
+                ));
+                #[cfg(feature = "test-hooks")]
+                let quality_chip = {
+                    let last = Rc::clone(&self.last_rd_btn_pos);
+                    quality_chip.relative().child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, _, _| {
+                                let w = f32::from(bounds.size.width);
+                                let h = f32::from(bounds.size.height);
+                                if w > 0.0 && h > 0.0 {
+                                    let cx = (f32::from(bounds.origin.x) + w * 0.5).round() as i32;
+                                    let cy = (f32::from(bounds.origin.y) + h * 0.5).round() as i32;
+                                    if last.get() != Some((cx, cy)) {
+                                        last.set(Some((cx, cy)));
+                                        eprintln!(
+                                            "E2E_EVENT rd_btn id=rd-vnc-quality x={cx} y={cy}"
+                                        );
+                                    }
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                };
+                d.child(quality_chip)
             })
             .child(
                 chip(
@@ -6628,6 +6754,38 @@ mod tests {
     }
 
     #[test]
+    fn from_rdp_resolves_gfx_option_using_app_default() {
+        const {
+            assert!(
+                !DEFAULT_RDP_GFX,
+                "RDP graphics pipeline stays off by default"
+            );
+        }
+
+        let default_rdp = RdpSession::default();
+        assert_eq!(default_rdp.gfx, None);
+        assert_eq!(
+            RemoteDesktopPlan::from_rdp("w".into(), None, &default_rdp, None).gfx,
+            DEFAULT_RDP_GFX
+        );
+
+        let gfx_on = RdpSession {
+            gfx: Some(true),
+            ..Default::default()
+        };
+        assert!(RemoteDesktopPlan::from_rdp("w".into(), None, &gfx_on, None).gfx);
+
+        let gfx_off = RdpSession {
+            gfx: Some(false),
+            ..Default::default()
+        };
+        assert!(!RemoteDesktopPlan::from_rdp("w".into(), None, &gfx_off, None).gfx);
+
+        let vnc = VncSession::default();
+        assert!(!RemoteDesktopPlan::from_vnc("v".into(), None, &vnc, None).gfx);
+    }
+
+    #[test]
     fn a_vnc_bookmark_carries_its_tls_choice_into_the_plan() {
         let off = VncSession::default();
         assert!(!RemoteDesktopPlan::from_vnc("v".into(), None, &off, None).tls_accept_self_signed);
@@ -6694,6 +6852,7 @@ mod gpui_tests {
             tls_accept_self_signed: false,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
+            gfx: false,
             vnc_quality: VncQuality::High,
             start_toggles: SessionToggles {
                 auto_resize: protocol == RemoteDesktopProtocol::Rdp,
@@ -9616,5 +9775,259 @@ mod gpui_tests {
         cx.update(|cx| {
             assert_eq!(view.read(cx).owed_vnc_quality, None);
         });
+    }
+
+    #[gpui::test]
+    fn graphics_unsupported_shows_banner_and_reconnects_without_gfx(cx: &mut gpui::TestAppContext) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-rdp"));
+        plan.gfx = true;
+        let (view, win) = open_test_view(cx, plan);
+        let reconnect_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_c = reconnect_requests.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if matches!(ev, RemoteDesktopViewEvent::ReconnectRequested) {
+                    req_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                // Establish a live session with clipboard, resize and typed password active.
+                let _rx = connect_loopback(v, (800, 600));
+                v.session_password = Some(Zeroizing::new("secret".into()));
+                v.plan.clipboard_mode = RdpClipboardMode::Manual;
+                let _ = v.handle_core_event(
+                    CoreEvent::Connected {
+                        desktop_name: "Win".into(),
+                        width: 800,
+                        height: 600,
+                        security: None,
+                    },
+                    cx,
+                );
+                let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                let _ = v.handle_core_event(CoreEvent::ServerClipboard("hello".into()), cx);
+                assert!(v.session.is_some());
+                assert!(v.remote_clipboard.is_some());
+                assert!(v.resize.is_supported());
+
+                // Terminal GraphicsUnsupported event tears down state and enters Phase::Down.
+                let (keep_going, need_pw) =
+                    v.handle_core_event(CoreEvent::GraphicsUnsupported { codec: 0x000B }, cx);
+                assert!(!keep_going);
+                assert!(!need_pw);
+                assert!(matches!(
+                    v.phase,
+                    Phase::Down(Reason::RdpGraphicsUnsupported { codec: 0x000B })
+                ));
+                assert!(v.session.is_none());
+                assert!(v.remote_clipboard.is_none());
+                assert!(!v.resize.is_supported());
+                assert_eq!(v.resize.phase(), ResizePhase::Unsupported);
+                assert!(v.plan.gfx, "gfx stays true until the user clicks fallback");
+
+                // Banner shows the exact headline and fallback button flag.
+                let (headline, fallback) = v
+                    .with_banner(Reason::RdpGraphicsUnsupported { codec: 0x000B }, |b| {
+                        (b.shown.headline.clone(), b.shown.reconnect_without_gfx)
+                    });
+                assert_eq!(
+                    headline,
+                    "This server uses a picture format NekoTerm cannot show"
+                );
+                assert!(fallback);
+
+                // Clicking the primary action on a bookmark tab turns off gfx for this tab and
+                // routes through ask_reconnect -> ReconnectRequested so bookmark/vault/external
+                // secrets are reloaded.
+                v.on_banner_click(Click::Act(Action::Reconnect), window, cx);
+                assert!(!v.plan.gfx);
+                assert!(v.gfx_disabled_for_tab);
+                assert!(v.reconnecting());
+                assert!(matches!(
+                    v.phase,
+                    Phase::Down(Reason::RdpGraphicsUnsupported { codec: 0x000B })
+                ));
+            });
+        })
+        .unwrap();
+
+        assert_eq!(
+            reconnect_requests.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                // Root reloads the bookmark (with gfx = true) and calls restart(): for the same
+                // host and port, plan.gfx stays false and the tab connects.
+                let mut same_host = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-rdp"));
+                same_host.gfx = true;
+                v.restart(same_host, window, cx);
+                assert!(!v.plan.gfx);
+                assert!(v.gfx_disabled_for_tab);
+                assert!(matches!(v.phase, Phase::Connecting));
+
+                // A later bookmark reconnect to the same host still keeps gfx off in this tab.
+                v.phase = Phase::Down(Reason::ConnectionLost("drop".into()));
+                let mut same_host_again = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-rdp"));
+                same_host_again.gfx = true;
+                v.restart(same_host_again, window, cx);
+                assert!(!v.plan.gfx);
+                assert!(v.gfx_disabled_for_tab);
+
+                // Moving the bookmark to a different host clears the per-tab override.
+                v.phase = Phase::Down(Reason::ConnectionLost("drop".into()));
+                let mut other_host = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-rdp"));
+                other_host.host = "127.0.0.2".into();
+                other_host.gfx = true;
+                v.restart(other_host, window, cx);
+                assert!(v.plan.gfx);
+                assert!(!v.gfx_disabled_for_tab);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn graphics_unsupported_quick_connect_reconnects_directly_without_gfx(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.gfx = true;
+        let (view, win) = open_test_view(cx, plan);
+        let reconnect_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_c = reconnect_requests.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if matches!(ev, RemoteDesktopViewEvent::ReconnectRequested) {
+                    req_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let _rx = connect_loopback(v, (800, 600));
+                v.session_password = Some(Zeroizing::new("secret".into()));
+                let _ = v.handle_core_event(CoreEvent::GraphicsUnsupported { codec: 0x000B }, cx);
+                assert!(matches!(
+                    v.phase,
+                    Phase::Down(Reason::RdpGraphicsUnsupported { codec: 0x000B })
+                ));
+
+                v.on_banner_click(Click::Act(Action::Reconnect), window, cx);
+                assert!(!v.plan.gfx);
+                assert!(v.gfx_disabled_for_tab);
+                assert!(matches!(v.phase, Phase::Connecting));
+            });
+        })
+        .unwrap();
+        assert_eq!(
+            reconnect_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[gpui::test]
+    fn submit_edit_clears_gfx_disabled_for_tab_only_on_target_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, None);
+        plan.gfx = true;
+        let (view, win) = open_test_view(cx, plan);
+
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let _rx = connect_loopback(v, (800, 600));
+                v.session_password = Some(Zeroizing::new("secret".into()));
+                let _ = v.handle_core_event(CoreEvent::GraphicsUnsupported { codec: 0x000B }, cx);
+                v.on_banner_click(Click::Act(Action::Reconnect), window, cx);
+                assert!(!v.plan.gfx);
+                assert!(v.gfx_disabled_for_tab);
+
+                // Editing only username/domain on the same host and port keeps gfx off.
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["127.0.0.1".into(), "1".into(), r"OTHER\bob".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert!(!v.plan.gfx);
+                assert!(v.gfx_disabled_for_tab);
+
+                // Changing the port clears the per-tab fallback and restores plan.gfx = true.
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["127.0.0.1".into(), "3390".into(), r"OTHER\bob".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert!(v.plan.gfx);
+                assert!(!v.gfx_disabled_for_tab);
+
+                // Re-trigger fallback, then change host: also clears fallback and restores gfx.
+                let _rx2 = connect_loopback(v, (800, 600));
+                v.session_password = Some(Zeroizing::new("secret".into()));
+                let _ = v.handle_core_event(CoreEvent::GraphicsUnsupported { codec: 0x000B }, cx);
+                v.on_banner_click(Click::Act(Action::Reconnect), window, cx);
+                assert!(!v.plan.gfx);
+                assert!(v.gfx_disabled_for_tab);
+
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["127.0.0.2".into(), "3390".into(), r"OTHER\bob".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert!(v.plan.gfx);
+                assert!(!v.gfx_disabled_for_tab);
+
+                // Explicitly disabled gfx (not via fallback) stays false across host edits.
+                v.plan.gfx = false;
+                assert!(!v.gfx_disabled_for_tab);
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Rdp,
+                    &["127.0.0.3".into(), "3390".into(), r"OTHER\bob".into()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert!(!v.plan.gfx);
+                assert!(!v.gfx_disabled_for_tab);
+            });
+        })
+        .unwrap();
     }
 }

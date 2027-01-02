@@ -80,6 +80,7 @@ pub fn is_retryable_reason(reason: &Reason) -> bool {
         | Reason::Session { .. }
         | Reason::SerialBusy
         | Reason::RdpNlaRequired
+        | Reason::RdpGraphicsUnsupported { .. }
         | Reason::PasswordRejected
         | Reason::CertUntrusted { .. }
         | Reason::CertRefused { .. }
@@ -527,6 +528,7 @@ mod tests {
             Reason::SerialNotFound,
             Reason::SerialBusy,
             Reason::RdpNlaRequired,
+            Reason::RdpGraphicsUnsupported { codec: 0x000B },
             Reason::ProgramEnded("exited with status 0".into()),
             Reason::ProgramEnded("exited with status 1".into()),
             Reason::Cancelled,

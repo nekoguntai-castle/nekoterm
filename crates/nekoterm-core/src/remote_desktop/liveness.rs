@@ -123,6 +123,12 @@ impl HeardClock {
         self.since_base_ns.fetch_max(ms, Ordering::Relaxed);
     }
 
+    /// Record local work that kept the reader paused (e.g. a full graphics decode queue) so
+    /// the session is treated as busy rather than silent.
+    pub(crate) fn note_activity(&self, now: Instant) {
+        self.touch(now);
+    }
+
     /// When the last byte arrived (the start of the session before the first one).
     pub(crate) fn last(&self) -> Instant {
         self.base + Duration::from_nanos(self.since_base_ns.load(Ordering::Relaxed))
@@ -199,6 +205,15 @@ impl<R: AsyncRead + Unpin> AsyncRead for LiveReader<R> {
                     Poll::Ready(()) if !this.clock.limit_on.load(Ordering::Relaxed) => {
                         // No limit for this server: look again a limit from now.
                         this.timer.as_mut().reset(Instant::now() + this.dead_after);
+                    }
+                    Poll::Ready(())
+                        if this.clock.last() + this.dead_after > this.timer.deadline() =>
+                    {
+                        // Activity (e.g. graphics decode back-pressure) moved the clock forward
+                        // while the reader was paused.
+                        this.timer
+                            .as_mut()
+                            .reset(this.clock.last() + this.dead_after);
                     }
                     Poll::Ready(()) if !this.clock.probe_unanswered() => {
                         // The limit is past but nobody has asked yet (the machine slept, so

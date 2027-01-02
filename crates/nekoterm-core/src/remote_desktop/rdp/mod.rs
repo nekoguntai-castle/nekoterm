@@ -6,6 +6,8 @@
 pub mod cliprdr;
 pub mod credssp;
 pub mod display_control;
+pub mod dvc;
+pub mod gfx;
 pub mod license;
 pub mod ntlm;
 
@@ -19,13 +21,17 @@ use super::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use cliprdr::{CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS, CliprdrState};
-use display_control::{DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS, DisplayControlState};
+use display_control::{DISPLAY_CONTROL_DVC_NAME, DisplayControl, DisplayControlDvc};
+use dvc::{DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS, DvcActions, DvcHandler, DvcMux, DvcOut};
+use gfx::{GFX_DVC_NAME, GfxError, GfxEvent, GfxPipeline, MAX_GFX_DVC_MESSAGE};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -35,6 +41,8 @@ use zeroize::Zeroizing;
 pub const MAX_TPKT_LEN: usize = 65_535;
 /// Maximum Fast-Path Output PDU size (4 MiB).
 pub const MAX_FASTPATH_LEN: usize = 4 * 1024 * 1024;
+/// Maximum reassembled Fast-Path multifragment update size advertised in `0x001A` (256 KiB).
+pub const MAX_FASTPATH_REASSEMBLY_LEN: usize = 262_144;
 /// Maximum number of bitmap rectangles in a single update PDU.
 const MAX_BITMAP_RECTS: usize = 4096;
 /// Maximum PDUs consumed on the IO channel while waiting for Demand Active during handshake or reactivation.
@@ -43,6 +51,15 @@ const MAX_HANDSHAKE_PDUS: usize = 64;
 const MAX_REACTIVATION_NON_IO_PDUS: usize = 2048;
 /// Fast-Path output update header compression flag (`FASTPATH_OUTPUT_COMPRESSION_USED`).
 const FASTPATH_OUTPUT_COMPRESSION_USED: u8 = 0x02;
+const FASTPATH_FRAGMENT_SINGLE: u8 = 0x00;
+const FASTPATH_FRAGMENT_LAST: u8 = 0x01;
+const FASTPATH_FRAGMENT_FIRST: u8 = 0x02;
+const FASTPATH_FRAGMENT_NEXT: u8 = 0x03;
+
+/// Maximum queued messages on the dedicated RDPGFX decode thread.
+const MAX_GFX_QUEUE_MESSAGES: usize = 8;
+/// Maximum total queued bytes on the dedicated RDPGFX decode thread (32 MiB).
+const MAX_GFX_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 // RDP Negotiation constants (MS-RDPBCGR §2.2.1.1 / §2.2.1.2)
 pub const PROTOCOL_RDP: u32 = 0x0000_0000;
@@ -566,6 +583,24 @@ pub fn encode_mcs_connect_initial_with_channels(
     selected_protocol_bits: u32,
     channels: &[([u8; 8], u32)],
 ) -> Vec<u8> {
+    encode_mcs_connect_initial_with_channels_and_gfx(
+        width,
+        height,
+        selected_protocol_bits,
+        channels,
+        false,
+    )
+}
+
+/// Build GCC Conference Create Request + MCS Connect-Initial with optional `MS-RDPEGFX`
+/// early capability flags (`SUPPORT_DYNVC_GFX_PROTOCOL | VALID_CONNECTION_TYPE` and LAN type).
+pub fn encode_mcs_connect_initial_with_channels_and_gfx(
+    width: u16,
+    height: u16,
+    selected_protocol_bits: u32,
+    channels: &[([u8; 8], u32)],
+    gfx: bool,
+) -> Vec<u8> {
     // Client Core Data (CS_CORE, 212 bytes body -> 216 bytes with header)
     let mut core = Vec::with_capacity(212);
     core.extend_from_slice(&0x0008_0004u32.to_le_bytes()); // [0..4] version RDP 5.0+
@@ -584,11 +619,19 @@ pub fn encode_mcs_connect_initial_with_channels(
     core.extend_from_slice(&1u16.to_le_bytes()); // [130..132] clientProductId
     core.extend_from_slice(&0u32.to_le_bytes()); // [132..136] serialNumber
     core.extend_from_slice(&24u16.to_le_bytes()); // [136..138] highColorDepth: 24bpp
-    // No 32 bpp: compressed 32 bpp bitmaps are RDP 6.0 planar, which the decoder does not read.
-    core.extend_from_slice(&0x0007u16.to_le_bytes()); // [138..140] supportedColorDepths: 24/16/15
-    core.extend_from_slice(&0x0001u16.to_le_bytes()); // [140..142] earlyCapabilityFlags: ERRINFO
+    // MS-RDPEGFX §1.5 requires 32bpp negotiation (RNS_UD_32BPP_SUPPORT | RNS_UD_CS_WANT_32BPP_SESSION).
+    // Outside GFX, keep 24bpp so servers use classic interleaved RLE rather than RDP 6.0 planar.
+    let (supported_color_depths, early_caps): (u16, u16) = if gfx {
+        // ERRINFO (0x0001) | WANT_32BPP_SESSION (0x0002) | VALID_CONNECTION_TYPE (0x0020) |
+        // SUPPORT_DYNVC_GFX_PROTOCOL (0x0100)
+        (0x000F, 0x0001 | 0x0002 | 0x0020 | 0x0100)
+    } else {
+        (0x0007, 0x0001)
+    };
+    core.extend_from_slice(&supported_color_depths.to_le_bytes()); // [138..140] supportedColorDepths
+    core.extend_from_slice(&early_caps.to_le_bytes()); // [140..142] earlyCapabilityFlags
     core.extend_from_slice(&[0u8; 64]); // [142..206] clientDigProductId
-    core.push(0); // [206] connectionType
+    core.push(if gfx { 0x06 } else { 0 }); // [206] connectionType: LAN (0x06) when GFX is on
     core.push(0); // [207] pad1octet
     core.extend_from_slice(&selected_protocol_bits.to_le_bytes()); // [208..212] serverSelectedProtocol
 
@@ -925,11 +968,23 @@ fn utf16le_bytes(s: &str, max_chars: usize) -> Zeroizing<Vec<u8>> {
     out
 }
 
-/// Build Client Info PDU (`TS_SECURITY_HEADER` + `TS_INFO_PACKET`).
+/// Build Client Info PDU (`TS_SECURITY_HEADER` + `TS_INFO_PACKET` + `TS_EXTENDED_INFO_PACKET`),
+/// defaulting to audio playback disabled (`INFO_NOAUDIOPLAYBACK`).
 pub fn encode_client_info_pdu(
     domain: Option<&str>,
     username: Option<&str>,
     password: Option<&Zeroizing<String>>,
+) -> Zeroizing<Vec<u8>> {
+    encode_client_info_pdu_with_audio(domain, username, password, false)
+}
+
+/// Build Client Info PDU with explicit audio playback flag (`INFO_NOAUDIOPLAYBACK` is set when
+/// `play_sound` is `false`).
+pub fn encode_client_info_pdu_with_audio(
+    domain: Option<&str>,
+    username: Option<&str>,
+    password: Option<&Zeroizing<String>>,
+    play_sound: bool,
 ) -> Zeroizing<Vec<u8>> {
     let dom = utf16le_bytes(domain.unwrap_or(""), 128);
     let usr = utf16le_bytes(username.unwrap_or(""), 128);
@@ -942,14 +997,15 @@ pub fn encode_client_info_pdu(
         | 0x0000_0010 // INFO_UNICODE
         | 0x0000_0020 // INFO_MAXIMIZESHELL
         | 0x0000_0040 // INFO_LOGONNOTIFY
-        // Meant as INFO_ENABLEWINDOWSKEY, which is 0x100; 0x200 is a bit of CompressionTypeMask,
-        // ignored while INFO_COMPRESSION is off. Kept as sent so far (tracker follow-up).
-        | 0x0000_0200;
+        | 0x0000_0100; // INFO_ENABLEWINDOWSKEY
+    if !play_sound {
+        flags |= 0x0008_0000; // INFO_NOAUDIOPLAYBACK
+    }
     if !pw.is_empty() {
         flags |= 0x0000_0008; // INFO_AUTOLOGON
     }
 
-    let mut pkt = Zeroizing::new(Vec::with_capacity(64 + dom.len() + usr.len() + pw.len()));
+    let mut pkt = Zeroizing::new(Vec::with_capacity(256 + dom.len() + usr.len() + pw.len()));
     // TS_SECURITY_HEADER (4 bytes)
     pkt.extend_from_slice(&u32::from(SEC_INFO_PKT).to_le_bytes());
     // TS_INFO_PACKET
@@ -969,6 +1025,17 @@ pub fn encode_client_info_pdu(
     pkt.extend_from_slice(&[0, 0]);
     pkt.extend_from_slice(&[0, 0]); // AlternateShell null
     pkt.extend_from_slice(&[0, 0]); // WorkingDir null
+
+    // TS_EXTENDED_INFO_PACKET (MS-RDPBCGR §2.2.1.11.1.1.1, 192 bytes)
+    pkt.extend_from_slice(&2u16.to_le_bytes()); // clientAddressFamily: AF_INET
+    pkt.extend_from_slice(&2u16.to_le_bytes()); // cbClientAddress (mandatory null terminator)
+    pkt.extend_from_slice(&[0, 0]); // clientAddress
+    pkt.extend_from_slice(&2u16.to_le_bytes()); // cbClientDir (mandatory null terminator)
+    pkt.extend_from_slice(&[0, 0]); // clientDir
+    pkt.extend_from_slice(&[0u8; 172]); // clientTimeZone
+    pkt.extend_from_slice(&0u32.to_le_bytes()); // clientSessionId
+    pkt.extend_from_slice(&0u32.to_le_bytes()); // performanceFlags
+    pkt.extend_from_slice(&0u16.to_le_bytes()); // cbAutoReconnectCookie
     pkt
 }
 
@@ -978,7 +1045,13 @@ fn push_cap(out: &mut Vec<u8>, cap_type: u16, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u16) -> Vec<u8> {
+fn encode_confirm_active_pdu(
+    share_id: u32,
+    user_id: u16,
+    width: u16,
+    height: u16,
+    gfx: bool,
+) -> Vec<u8> {
     let mut caps = Vec::new();
     let mut cap_count = 0u16;
 
@@ -987,16 +1060,17 @@ fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u1
     gen_cap[0..2].copy_from_slice(&1u16.to_le_bytes()); // osMajorType: Windows
     gen_cap[2..4].copy_from_slice(&3u16.to_le_bytes()); // osMinorType: Windows NT
     gen_cap[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // protocolVersion
-    // extraFlags is at body offset 10 (MS-RDPBCGR 2.2.7.1.1); updateCapabilityFlag at 12 must be 0.
-    // Both stay 0 as before the offset fix: no fast-path output and no auto-reconnect (0x0008)
-    // is advertised, because the client does not implement auto-reconnect.
-    gen_cap[10..12].copy_from_slice(&0u16.to_le_bytes());
+    // extraFlags at body offset 10 (MS-RDPBCGR §2.2.7.1.1):
+    // FASTPATH_OUTPUT_SUPPORTED (0x0001) | LONG_CREDENTIALS_SUPPORTED (0x0004) |
+    // NO_BITMAP_COMPRESSION_HDR (0x0400). Auto-reconnect (0x0008) stays off.
+    gen_cap[10..12].copy_from_slice(&0x0405u16.to_le_bytes());
     push_cap(&mut caps, 0x0001, &gen_cap);
     cap_count += 1;
 
     // 2. Bitmap (0x0002)
     let mut bmp = [0u8; 24];
-    bmp[0..2].copy_from_slice(&24u16.to_le_bytes()); // preferredBitsPerPixel
+    let preferred_bpp: u16 = if gfx { 32 } else { 24 };
+    bmp[0..2].copy_from_slice(&preferred_bpp.to_le_bytes()); // preferredBitsPerPixel
     bmp[2..4].copy_from_slice(&1u16.to_le_bytes()); // receive1BitPerPixel
     bmp[4..6].copy_from_slice(&1u16.to_le_bytes()); // receive4BitsPerPixel
     bmp[6..8].copy_from_slice(&1u16.to_le_bytes()); // receive8BitsPerPixel
@@ -1060,6 +1134,14 @@ fn encode_confirm_active_pdu(share_id: u32, user_id: u16, width: u16, height: u1
 
     // 11. Virtual Channel (0x0014)
     push_cap(&mut caps, 0x0014, &[0u8; 4]);
+    cap_count += 1;
+
+    // 12. Multifragment Update (0x001A, MS-RDPBCGR §2.2.7.2.6)
+    push_cap(
+        &mut caps,
+        0x001A,
+        &(MAX_FASTPATH_REASSEMBLY_LEN as u32).to_le_bytes(),
+    );
     cap_count += 1;
 
     let src_desc = b"RDP\0";
@@ -1776,9 +1858,22 @@ fn uncompressed_to_bgra(
 }
 
 /// Decode a `TS_UPDATE_BITMAP_DATA` payload (shared by Fast-Path and Slow-Path) into `fb`.
+///
+/// Refuses compressed 32bpp (RDP 6.0 planar) bitmaps for classic non-GFX sessions; use
+/// [`apply_bitmap_update_with_planar`] with `allow_planar = true` when 32bpp was negotiated.
 pub fn apply_bitmap_update(
     data: &[u8],
     fb: &Arc<Mutex<Framebuffer>>,
+) -> Result<Option<DirtyRect>, RemoteDesktopError> {
+    apply_bitmap_update_with_planar(data, fb, false)
+}
+
+/// Decode a `TS_UPDATE_BITMAP_DATA` payload (shared by Fast-Path and Slow-Path) into `fb`,
+/// optionally allowing RDP 6.0 planar compressed 32bpp bitmaps (`allow_planar = true`).
+pub fn apply_bitmap_update_with_planar(
+    data: &[u8],
+    fb: &Arc<Mutex<Framebuffer>>,
+    allow_planar: bool,
 ) -> Result<Option<DirtyRect>, RemoteDesktopError> {
     if data.len() < 2 {
         return Err(RemoteDesktopError::Protocol(
@@ -1869,13 +1964,28 @@ pub fn apply_bitmap_update(
             })?;
 
         let decoded_full = if (flags & BITMAP_COMPRESSION) != 0 {
-            rle_decode_bgra(
-                pixels_raw,
-                usize::from(width),
-                usize::from(height),
-                bpp,
-                (flags & NO_BITMAP_COMPRESSION_HDR) == 0,
-            )?
+            if allow_planar && bpp == 32 {
+                let payload = if (flags & NO_BITMAP_COMPRESSION_HDR) == 0 {
+                    if pixels_raw.len() < 8 {
+                        return Err(RemoteDesktopError::Protocol(
+                            "truncated RDP 32bpp planar TS_CD_HEADER".into(),
+                        ));
+                    }
+                    &pixels_raw[8..]
+                } else {
+                    pixels_raw
+                };
+                gfx::codec::decode_planar_standalone(payload, width, height)
+                    .map_err(|e| RemoteDesktopError::Protocol(e.to_string()))?
+            } else {
+                rle_decode_bgra(
+                    pixels_raw,
+                    usize::from(width),
+                    usize::from(height),
+                    bpp,
+                    (flags & NO_BITMAP_COMPRESSION_HDR) == 0,
+                )?
+            }
         } else {
             uncompressed_to_bgra(pixels_raw, usize::from(width), usize::from(height), bpp)?
         };
@@ -2444,55 +2554,175 @@ pub(crate) async fn run_session(
     .await
 }
 
-fn handle_fastpath_payload(
-    payload: &[u8],
+/// Stateful Fast-Path Output fragment reassembler enforcing the 262,144-byte multifragment limit
+/// advertised in capability `0x001A`.
+#[derive(Debug, Default)]
+pub(crate) struct FastPathReassembler {
+    active_code: Option<u8>,
+    buf: Vec<u8>,
+    allow_planar: bool,
+}
+
+impl FastPathReassembler {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_planar(allow_planar: bool) -> Self {
+        Self {
+            allow_planar,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.active_code = None;
+        self.buf.clear();
+    }
+
+    pub(crate) fn process_payload(
+        &mut self,
+        payload: &[u8],
+        fb: &Arc<Mutex<Framebuffer>>,
+        ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+    ) -> Result<(), RemoteDesktopError> {
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            let hdr = payload[pos];
+            pos += 1;
+            let update_code = hdr & 0x0F;
+            let frag = (hdr >> 4) & 0x03;
+            let compression = (hdr >> 6) & 0x03;
+            if (compression & FASTPATH_OUTPUT_COMPRESSION_USED) != 0 {
+                return Err(RemoteDesktopError::Protocol(
+                    "MPPC-compressed Fast-Path RDP updates are not supported".into(),
+                ));
+            }
+            let len_end = pos
+                .checked_add(2)
+                .filter(|&e| e <= payload.len())
+                .ok_or_else(|| {
+                    RemoteDesktopError::Protocol("truncated Fast-Path update length".into())
+                })?;
+            let ulen = usize::from(u16::from_le_bytes([payload[pos], payload[pos + 1]]));
+            pos = len_end;
+            let ubody_end = pos
+                .checked_add(ulen)
+                .filter(|&e| e <= payload.len())
+                .ok_or_else(|| {
+                    RemoteDesktopError::Protocol("truncated Fast-Path update payload".into())
+                })?;
+            let ubody = &payload[pos..ubody_end];
+            pos = ubody_end;
+
+            match frag {
+                FASTPATH_FRAGMENT_SINGLE => {
+                    if self.active_code.is_some() {
+                        self.reset();
+                        return Err(RemoteDesktopError::Protocol(
+                            "Fast-Path SINGLE update received while fragment reassembly is active"
+                                .into(),
+                        ));
+                    }
+                    dispatch_fastpath_update(update_code, ubody, fb, ev_tx, self.allow_planar)?;
+                }
+                FASTPATH_FRAGMENT_FIRST => {
+                    if self.active_code.is_some() {
+                        self.reset();
+                        return Err(RemoteDesktopError::Protocol(
+                            "Fast-Path FIRST fragment received while reassembly is already active"
+                                .into(),
+                        ));
+                    }
+                    if ubody.len() > MAX_FASTPATH_REASSEMBLY_LEN {
+                        return Err(RemoteDesktopError::Protocol(format!(
+                            "Fast-Path fragment exceeds {MAX_FASTPATH_REASSEMBLY_LEN}-byte multifragment limit"
+                        )));
+                    }
+                    self.active_code = Some(update_code);
+                    self.buf.clear();
+                    self.buf.extend_from_slice(ubody);
+                }
+                FASTPATH_FRAGMENT_NEXT => {
+                    let Some(active) = self.active_code else {
+                        return Err(RemoteDesktopError::Protocol(
+                            "Fast-Path NEXT fragment without active FIRST fragment".into(),
+                        ));
+                    };
+                    if active != update_code {
+                        self.reset();
+                        return Err(RemoteDesktopError::Protocol(
+                            "Fast-Path NEXT fragment update code mismatch".into(),
+                        ));
+                    }
+                    if self
+                        .buf
+                        .len()
+                        .checked_add(ubody.len())
+                        .is_none_or(|n| n > MAX_FASTPATH_REASSEMBLY_LEN)
+                    {
+                        self.reset();
+                        return Err(RemoteDesktopError::Protocol(format!(
+                            "Fast-Path reassembled update exceeds {MAX_FASTPATH_REASSEMBLY_LEN}-byte limit"
+                        )));
+                    }
+                    self.buf.extend_from_slice(ubody);
+                }
+                FASTPATH_FRAGMENT_LAST => {
+                    let Some(active) = self.active_code.take() else {
+                        return Err(RemoteDesktopError::Protocol(
+                            "Fast-Path LAST fragment without active FIRST fragment".into(),
+                        ));
+                    };
+                    if active != update_code {
+                        self.buf.clear();
+                        return Err(RemoteDesktopError::Protocol(
+                            "Fast-Path LAST fragment update code mismatch".into(),
+                        ));
+                    }
+                    if self
+                        .buf
+                        .len()
+                        .checked_add(ubody.len())
+                        .is_none_or(|n| n > MAX_FASTPATH_REASSEMBLY_LEN)
+                    {
+                        self.buf.clear();
+                        return Err(RemoteDesktopError::Protocol(format!(
+                            "Fast-Path reassembled update exceeds {MAX_FASTPATH_REASSEMBLY_LEN}-byte limit"
+                        )));
+                    }
+                    self.buf.extend_from_slice(ubody);
+                    let complete = std::mem::take(&mut self.buf);
+                    dispatch_fastpath_update(active, &complete, fb, ev_tx, self.allow_planar)?;
+                }
+                _ => unreachable!("2-bit fragment field"),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dispatch_fastpath_update(
+    update_code: u8,
+    ubody: &[u8],
     fb: &Arc<Mutex<Framebuffer>>,
     ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+    allow_planar: bool,
 ) -> Result<(), RemoteDesktopError> {
-    let mut pos = 0usize;
-    while pos < payload.len() {
-        let hdr = payload[pos];
-        pos += 1;
-        let update_code = hdr & 0x0F;
-        let frag = (hdr >> 4) & 0x03;
-        let compression = (hdr >> 6) & 0x03;
-        if (compression & FASTPATH_OUTPUT_COMPRESSION_USED) != 0 {
-            return Err(RemoteDesktopError::Protocol(
-                "MPPC-compressed Fast-Path RDP updates are not supported".into(),
-            ));
-        }
-        let len_end = pos
-            .checked_add(2)
-            .filter(|&e| e <= payload.len())
-            .ok_or_else(|| {
-                RemoteDesktopError::Protocol("truncated Fast-Path update length".into())
-            })?;
-        let ulen = usize::from(u16::from_le_bytes([payload[pos], payload[pos + 1]]));
-        pos = len_end;
-        let ubody_end = pos
-            .checked_add(ulen)
-            .filter(|&e| e <= payload.len())
-            .ok_or_else(|| {
-                RemoteDesktopError::Protocol("truncated Fast-Path update payload".into())
-            })?;
-        let ubody = &payload[pos..ubody_end];
-        pos = ubody_end;
-
-        if frag == 0 && update_code == FASTPATH_UPDATETYPE_BITMAP {
-            // MS-RDPBCGR §2.2.9.1.2.1: TS_FP_UPDATE_BITMAP has 2-byte updateType (0x0001) + TS_UPDATE_BITMAP_DATA.
-            let bmp_slice = if ubody.len() >= 4
-                && u16::from_le_bytes([ubody[0], ubody[1]]) == UPDATETYPE_BITMAP
-            {
+    if update_code == FASTPATH_UPDATETYPE_BITMAP {
+        // MS-RDPBCGR §2.2.9.1.2.1: TS_FP_UPDATE_BITMAP has 2-byte updateType (0x0001) + TS_UPDATE_BITMAP_DATA.
+        let bmp_slice =
+            if ubody.len() >= 4 && u16::from_le_bytes([ubody[0], ubody[1]]) == UPDATETYPE_BITMAP {
                 &ubody[2..]
             } else {
                 ubody
             };
-            if let Some(dirty) = apply_bitmap_update(bmp_slice, fb)? {
-                send_frame_updated(ev_tx, dirty);
-            }
-        } else if update_code == FASTPATH_UPDATETYPE_SYNCHRONIZE {
-            // No-op sync
+        if let Some(dirty) = apply_bitmap_update_with_planar(bmp_slice, fb, allow_planar)? {
+            send_frame_updated(ev_tx, dirty);
         }
+    } else if update_code == FASTPATH_UPDATETYPE_SYNCHRONIZE {
+        // No-op sync
     }
     Ok(())
 }
@@ -2604,9 +2834,10 @@ async fn send_activation_sequence<W: AsyncWrite + Unpin>(
     share_id: u32,
     width: u16,
     height: u16,
+    gfx: bool,
 ) -> Result<(), RemoteDesktopError> {
     for pdu_bytes in [
-        encode_confirm_active_pdu(share_id, user_id, width, height),
+        encode_confirm_active_pdu(share_id, user_id, width, height, gfx),
         encode_synchronize_pdu(share_id, user_id),
         encode_control_pdu(share_id, user_id, 4), // CTRLACTION_COOPERATE
         encode_control_pdu(share_id, user_id, 1), // CTRLACTION_REQUEST_CONTROL
@@ -2718,11 +2949,12 @@ where
     } = requested_channels(config);
 
     // 2. MCS Connect-Initial / Connect-Response
-    let mcs_init = encode_mcs_connect_initial_with_channels(
+    let mcs_init = encode_mcs_connect_initial_with_channels_and_gfx(
         req_w,
         req_h,
         selected_protocol_bits,
         &requested_svcs,
+        config.gfx,
     );
     let tpkt_init = wrap_x224_data(&mcs_init)?;
     writer
@@ -2818,10 +3050,11 @@ where
         } else {
             config.password.take()
         };
-        let info_pdu = encode_client_info_pdu(
+        let info_pdu = encode_client_info_pdu_with_audio(
             config.domain.as_deref(),
             config.username.as_deref(),
             pw.as_ref(),
+            config.audio.is_some(),
         );
         let mcs_data = Zeroizing::new(encode_mcs_send_data_request(
             user_id,
@@ -2901,6 +3134,7 @@ where
         share_id,
         active_w,
         active_h,
+        config.gfx,
     )
     .await?;
 
@@ -2917,19 +3151,598 @@ where
     })
 }
 
-/// Forward what the Display Control state machine reports to the UI.
-async fn send_display_control_events(
+/// Static Virtual Channel dispatch table entry (extensible for `rdpsnd` and `rdpdr`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaticChannel {
+    Cliprdr,
+    Drdynvc,
+}
+
+enum GfxWorkItem {
+    Message { generation: u64, payload: Vec<u8> },
+    Reset,
+    ResizeOutput { width: u16, height: u16 },
+}
+
+impl GfxWorkItem {
+    fn byte_len(&self) -> usize {
+        match self {
+            GfxWorkItem::Message { payload, .. } => payload.len(),
+            GfxWorkItem::Reset | GfxWorkItem::ResizeOutput { .. } => 0,
+        }
+    }
+}
+
+struct GfxQueueInner {
+    items: VecDeque<GfxWorkItem>,
+    queued_bytes: usize,
+    in_flight: bool,
+    closed: bool,
+}
+
+/// Strictly bounded queue feeding the dedicated `nekoterm-rdp-gfx` decode thread
+/// (max [`MAX_GFX_QUEUE_MESSAGES`] messages and [`MAX_GFX_QUEUE_BYTES`] bytes).
+struct GfxDecodeQueue {
+    state: Mutex<GfxQueueInner>,
+    not_empty: Condvar,
+    /// Byte length of the single item currently held in `GfxDecodeWorker::pending_overflow`,
+    /// included in [`Self::queued_bytes_for_ack`] so `FrameAcknowledge` reflects all buffered bytes.
+    overflow_bytes: AtomicUsize,
+}
+
+impl GfxDecodeQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(GfxQueueInner {
+                items: VecDeque::new(),
+                queued_bytes: 0,
+                in_flight: false,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            overflow_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    fn try_push(&self, item: GfxWorkItem) -> Result<(), GfxWorkItem> {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.closed {
+            return Err(item);
+        }
+        let len = item.byte_len();
+        if g.items.len() >= MAX_GFX_QUEUE_MESSAGES {
+            return Err(item);
+        }
+        if !g.items.is_empty() && g.queued_bytes.saturating_add(len) > MAX_GFX_QUEUE_BYTES {
+            return Err(item);
+        }
+        g.queued_bytes = g.queued_bytes.saturating_add(len);
+        g.items.push_back(item);
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    /// Promote the item held in `pending_overflow` into the bounded queue while atomically
+    /// clearing `overflow_bytes` under the queue mutex so [`Self::queued_bytes_for_ack`] never
+    /// double-counts or transiently under-counts.
+    fn try_push_overflow(&self, item: GfxWorkItem) -> Result<(), GfxWorkItem> {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.closed {
+            return Err(item);
+        }
+        let len = item.byte_len();
+        if g.items.len() >= MAX_GFX_QUEUE_MESSAGES {
+            return Err(item);
+        }
+        if !g.items.is_empty() && g.queued_bytes.saturating_add(len) > MAX_GFX_QUEUE_BYTES {
+            return Err(item);
+        }
+        g.queued_bytes = g.queued_bytes.saturating_add(len);
+        g.items.push_back(item);
+        self.overflow_bytes.store(0, Ordering::Release);
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    fn set_overflow_bytes(&self, bytes: usize) {
+        self.overflow_bytes.store(bytes, Ordering::Release);
+    }
+
+    fn is_full(&self) -> bool {
+        let g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.items.len() >= MAX_GFX_QUEUE_MESSAGES || g.queued_bytes >= MAX_GFX_QUEUE_BYTES
+    }
+
+    fn is_busy(&self) -> bool {
+        let g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !g.items.is_empty() || g.in_flight
+    }
+
+    /// Current unprocessed bytes queued in the decode thread (including any item held in
+    /// `pending_overflow`), clamped below `SUSPEND_FRAME_ACKNOWLEDGEMENT` (`0xFFFF_FFFF`).
+    fn queued_bytes_for_ack(&self) -> u32 {
+        let g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = g
+            .queued_bytes
+            .saturating_add(self.overflow_bytes.load(Ordering::Acquire));
+        total.min(0xFFFF_FFFE) as u32
+    }
+
+    fn pop_blocking(&self) -> Option<GfxWorkItem> {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if g.closed {
+                return None;
+            }
+            if let Some(item) = g.items.pop_front() {
+                g.queued_bytes = g.queued_bytes.saturating_sub(item.byte_len());
+                g.in_flight = true;
+                return Some(item);
+            }
+            g = self
+                .not_empty
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn finish_item(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.in_flight = false;
+    }
+
+    fn close(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.closed = true;
+        g.items.clear();
+        g.queued_bytes = 0;
+        self.overflow_bytes.store(0, Ordering::Release);
+        self.not_empty.notify_all();
+    }
+}
+
+enum GfxReply {
+    SendPdu { generation: u64, payload: Vec<u8> },
+    Resized { width: u16, height: u16 },
+    FrameUpdated { dirty: DirtyRect },
+    Drained,
+    UnsupportedCodec(u16),
+    Error(RemoteDesktopError),
+}
+
+/// DVC handler for `"Microsoft::Windows::RDS::Graphics"` registered with [`DvcMux`].
+struct GfxDvcHandler {
+    inbox: Arc<Mutex<VecDeque<GfxWorkItem>>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl DvcHandler for GfxDvcHandler {
+    fn name(&self) -> &'static str {
+        GFX_DVC_NAME
+    }
+
+    fn max_message(&self) -> usize {
+        MAX_GFX_DVC_MESSAGE
+    }
+
+    fn on_open(&mut self) -> Vec<Vec<u8>> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut g = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.push_back(GfxWorkItem::Reset);
+        vec![GfxPipeline::encode_caps_advertise()]
+    }
+
+    fn on_message(&mut self, msg: &[u8]) -> Result<DvcActions, RemoteDesktopError> {
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut g = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.push_back(GfxWorkItem::Message {
+            generation,
+            payload: msg.to_vec(),
+        });
+        Ok(DvcActions::default())
+    }
+
+    fn on_close(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let mut g = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.push_back(GfxWorkItem::Reset);
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GfxGateState {
+    Run,
+    Pause,
+    Exit,
+}
+
+#[cfg(test)]
+type GfxDecodeGate = Arc<(Mutex<GfxGateState>, Condvar)>;
+
+/// Handle to the dedicated `nekoterm-rdp-gfx` decode thread. Dropping it closes the queue so the
+/// worker exits promptly.
+struct GfxDecodeWorker {
+    queue: Arc<GfxDecodeQueue>,
+    inbox: Arc<Mutex<VecDeque<GfxWorkItem>>>,
+    generation: Arc<AtomicU64>,
+    pending_overflow: Option<GfxWorkItem>,
+    reply_rx: mpsc::UnboundedReceiver<GfxReply>,
+    #[cfg(test)]
+    gate: Option<GfxDecodeGate>,
+}
+
+impl GfxDecodeWorker {
+    fn spawn(
+        initial_w: u16,
+        initial_h: u16,
+        fb: Arc<Mutex<Framebuffer>>,
+        #[cfg(test)] gate: Option<GfxDecodeGate>,
+    ) -> Result<(Self, GfxDvcHandler), RemoteDesktopError> {
+        let queue = Arc::new(GfxDecodeQueue::new());
+        let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let generation = Arc::new(AtomicU64::new(0));
+        let (reply_tx, reply_rx) = mpsc::unbounded_channel();
+
+        let worker_queue = Arc::clone(&queue);
+        #[cfg(test)]
+        let worker_gate = gate.clone();
+
+        std::thread::Builder::new()
+            .name("nekoterm-rdp-gfx".into())
+            .spawn(move || {
+                let mut pipeline = GfxPipeline::new(initial_w, initial_h);
+                while let Some(item) = worker_queue.pop_blocking() {
+                    #[cfg(test)]
+                    if let Some(ref g) = worker_gate {
+                        let (lock, cv) = &**g;
+                        let mut state = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while *state == GfxGateState::Pause {
+                            state = cv
+                                .wait(state)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        if *state == GfxGateState::Exit {
+                            worker_queue.finish_item();
+                            return;
+                        }
+                    }
+
+                    match item {
+                        GfxWorkItem::Reset => {
+                            let (w, h) = {
+                                let guard =
+                                    fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                (guard.width(), guard.height())
+                            };
+                            pipeline = GfxPipeline::new(w, h);
+                        }
+                        GfxWorkItem::ResizeOutput { width, height } => {
+                            pipeline.set_output_dimensions(width, height);
+                        }
+                        GfxWorkItem::Message {
+                            generation,
+                            payload,
+                        } => match pipeline.on_message(&payload, &fb) {
+                            Ok(events) => {
+                                for ev in events {
+                                    match ev {
+                                        GfxEvent::Send(pdu) => {
+                                            let _ = reply_tx.send(GfxReply::SendPdu {
+                                                generation,
+                                                payload: pdu,
+                                            });
+                                        }
+                                        GfxEvent::Resized { width, height } => {
+                                            let _ =
+                                                reply_tx.send(GfxReply::Resized { width, height });
+                                        }
+                                        GfxEvent::Frame { id, dirty } => {
+                                            let depth = worker_queue.queued_bytes_for_ack();
+                                            let ack = pipeline.encode_frame_ack(depth, id);
+                                            let _ = reply_tx.send(GfxReply::FrameUpdated { dirty });
+                                            let _ = reply_tx.send(GfxReply::SendPdu {
+                                                generation,
+                                                payload: ack,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Err(GfxError::UnsupportedCodec(codec)) => {
+                                worker_queue.finish_item();
+                                let _ = reply_tx.send(GfxReply::UnsupportedCodec(codec));
+                                return;
+                            }
+                            Err(GfxError::Protocol(m)) => {
+                                worker_queue.finish_item();
+                                let _ =
+                                    reply_tx.send(GfxReply::Error(RemoteDesktopError::Protocol(m)));
+                                return;
+                            }
+                            Err(GfxError::Limit(m)) => {
+                                worker_queue.finish_item();
+                                let _ =
+                                    reply_tx.send(GfxReply::Error(RemoteDesktopError::Protocol(
+                                        format!("RDPGFX limit exceeded: {m}"),
+                                    )));
+                                return;
+                            }
+                        },
+                    }
+
+                    worker_queue.finish_item();
+                    let _ = reply_tx.send(GfxReply::Drained);
+                }
+            })
+            .map_err(|e| RemoteDesktopError::Io(format!("could not spawn RDPGFX thread: {e}")))?;
+
+        let handler = GfxDvcHandler {
+            inbox: Arc::clone(&inbox),
+            generation: Arc::clone(&generation),
+        };
+        Ok((
+            Self {
+                queue,
+                inbox,
+                generation,
+                pending_overflow: None,
+                reply_rx,
+                #[cfg(test)]
+                gate,
+            },
+            handler,
+        ))
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn enqueue_resize_output(&mut self, width: u16, height: u16) {
+        {
+            let mut g = self
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.push_back(GfxWorkItem::ResizeOutput { width, height });
+        }
+        self.flush_pending();
+    }
+
+    fn flush_pending(&mut self) {
+        if let Some(item) = self.pending_overflow.take()
+            && let Err(back) = self.queue.try_push_overflow(item)
+        {
+            self.queue.set_overflow_bytes(back.byte_len());
+            self.pending_overflow = Some(back);
+            return;
+        }
+        loop {
+            let next = {
+                let mut g = self
+                    .inbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.pop_front()
+            };
+            let Some(item) = next else {
+                break;
+            };
+            if let Err(back) = self.queue.try_push(item) {
+                self.queue.set_overflow_bytes(back.byte_len());
+                self.pending_overflow = Some(back);
+                break;
+            }
+        }
+    }
+
+    /// True when the decode queue cannot accept another message without exceeding its bounds.
+    /// While true, the I/O loop pauses reading from the socket (back-pressure).
+    fn is_stalled(&self) -> bool {
+        self.pending_overflow.is_some() || self.queue.is_full()
+    }
+
+    /// True while any GFX work is queued or actively decoding (treated as "busy" by liveness).
+    fn is_busy(&self) -> bool {
+        self.pending_overflow.is_some() || self.queue.is_busy()
+    }
+}
+
+impl Drop for GfxDecodeWorker {
+    fn drop(&mut self) {
+        self.queue.close();
+        #[cfg(test)]
+        if let Some(ref g) = self.gate {
+            let (lock, cv) = &**g;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = GfxGateState::Run;
+            cv.notify_all();
+        }
+    }
+}
+
+/// Forward pending Display Control UI events produced by `DvcMux` callbacks.
+async fn flush_display_control_events(
     ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
-    act: &display_control::DisplayControlActions,
+    display_control: &Arc<Mutex<DisplayControl>>,
 ) {
-    if let Some(o) = act.resize_outcome {
+    let (support_changed, resize_outcome) = display_control
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_events();
+    if let Some(o) = resize_outcome {
         let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
     }
-    if let Some(sup) = act.support_changed {
+    if let Some(sup) = support_changed {
         let _ = ev_tx
             .send(RemoteDesktopEvent::DynamicResizeSupported(sup))
             .await;
     }
+}
+
+/// Process one incoming `drdynvc` SVC PDU through `DvcMux`, transmit outbound DVC responses,
+/// flush Display Control events, and push any arrived GFX messages onto the decode worker.
+#[allow(clippy::too_many_arguments)]
+async fn handle_drdynvc_pdu<W: AsyncWrite + Unpin>(
+    body: &[u8],
+    user_id: u16,
+    chan: u16,
+    dvc_mux: &mut DvcMux,
+    display_control: &Arc<Mutex<DisplayControl>>,
+    gfx_worker: &mut Option<GfxDecodeWorker>,
+    writer: &mut W,
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<(), RemoteDesktopError> {
+    let outs = dvc_mux.on_svc_pdu(body)?;
+    if !outs.is_empty() {
+        let chunks: Vec<Vec<u8>> = outs.into_iter().map(|DvcOut::SvcChunk(c)| c).collect();
+        write_svc_chunks(writer, user_id, chan, &chunks).await?;
+    }
+    flush_display_control_events(ev_tx, display_control).await;
+    if let Some(worker) = gfx_worker.as_mut() {
+        worker.flush_pending();
+    }
+    Ok(())
+}
+
+/// Send a raw Display Control PDU over `drdynvc` if the DisplayControl DVC is open.
+async fn send_display_control_pdu<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    user_id: u16,
+    drdynvc_channel: Option<u16>,
+    disp_dvc_id: Option<u32>,
+    pdu: Option<Vec<u8>>,
+) -> Result<(), RemoteDesktopError> {
+    if let (Some(body), Some(svc_chan), Some(dvc_id)) = (pdu, drdynvc_channel, disp_dvc_id) {
+        let chunks = DvcMux::encode_send(dvc_id, &body);
+        write_svc_chunks(writer, user_id, svc_chan, &chunks).await?;
+    }
+    Ok(())
+}
+
+enum GfxReplyAction {
+    Continue,
+    Exit,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_gfx_reply<W: AsyncWrite + Unpin>(
+    reply: GfxReply,
+    user_id: u16,
+    drdynvc_channel: Option<u16>,
+    gfx_dvc_id: Option<u32>,
+    disp_dvc_id: Option<u32>,
+    display_control: &Arc<Mutex<DisplayControl>>,
+    gfx_worker: &mut Option<GfxDecodeWorker>,
+    cur_w: &mut u16,
+    cur_h: &mut u16,
+    last_reported_size: &mut (u16, u16),
+    view_only: bool,
+    reactivating: bool,
+    heard: &super::liveness::HeardClock,
+    writer: &mut W,
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<GfxReplyAction, RemoteDesktopError> {
+    heard.note_activity(tokio::time::Instant::now());
+    match reply {
+        GfxReply::SendPdu {
+            generation,
+            payload,
+        } => {
+            let current_gen = gfx_worker
+                .as_ref()
+                .map_or(0, GfxDecodeWorker::current_generation);
+            if generation == current_gen
+                && let (Some(svc_chan), Some(dvc_id)) = (drdynvc_channel, gfx_dvc_id)
+            {
+                let chunks = DvcMux::encode_send(dvc_id, &payload);
+                write_svc_chunks(writer, user_id, svc_chan, &chunks).await?;
+            }
+        }
+        GfxReply::FrameUpdated { dirty } => {
+            send_frame_updated(ev_tx, dirty);
+        }
+        GfxReply::Resized { width, height } => {
+            if (width, height) != *last_reported_size {
+                *last_reported_size = (width, height);
+                *cur_w = width;
+                *cur_h = height;
+                let _ = ev_tx
+                    .send(RemoteDesktopEvent::Resized { width, height })
+                    .await;
+                if !reactivating {
+                    let (follow_pdu, follow) = display_control
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .on_resized(width, height, view_only, std::time::Instant::now());
+                    send_display_control_pdu(
+                        writer,
+                        user_id,
+                        drdynvc_channel,
+                        disp_dvc_id,
+                        follow_pdu,
+                    )
+                    .await?;
+                    if let Some(o) = follow {
+                        let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                    }
+                }
+            }
+        }
+        GfxReply::Drained => {
+            if let Some(worker) = gfx_worker.as_mut() {
+                worker.flush_pending();
+            }
+        }
+        GfxReply::UnsupportedCodec(codec) => {
+            let _ = ev_tx
+                .send(RemoteDesktopEvent::GraphicsUnsupported { codec })
+                .await;
+            return Ok(GfxReplyAction::Exit);
+        }
+        GfxReply::Error(err) => {
+            return Err(err);
+        }
+    }
+    Ok(GfxReplyAction::Continue)
 }
 
 enum ReactivateOutcome {
@@ -2948,13 +3761,17 @@ async fn handle_deactivation_reactivation<R, W>(
     timeout_dur: std::time::Duration,
     user_id: u16,
     io_channel: u16,
-    cliprdr_channel: Option<u16>,
+    static_channels: &HashMap<u16, StaticChannel>,
     drdynvc_channel: Option<u16>,
-    cur_w: u16,
-    cur_h: u16,
+    cur_w: &mut u16,
+    cur_h: &mut u16,
+    last_reported_size: &mut (u16, u16),
     view_only: &mut bool,
     cliprdr: &mut CliprdrState,
-    display_control: &mut DisplayControlState,
+    dvc_mux: &mut DvcMux,
+    display_control: &Arc<Mutex<DisplayControl>>,
+    gfx_worker: &mut Option<GfxDecodeWorker>,
+    heard: &super::liveness::HeardClock,
     pdu_reader: &mut PduReader,
     reader: &mut R,
     writer: &mut W,
@@ -2975,7 +3792,44 @@ where
                     "RDP server did not send Demand Active PDU during reactivation".into(),
                 ));
             }
+            let socket_stalled = gfx_worker.as_ref().is_some_and(|w| w.is_stalled());
             tokio::select! {
+                reply_opt = async {
+                    match gfx_worker.as_mut() {
+                        Some(w) => w.reply_rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(reply) = reply_opt else {
+                        *gfx_worker = None;
+                        return Err(RemoteDesktopError::Protocol(
+                            "RDPGFX decode worker terminated unexpectedly".into(),
+                        ));
+                    };
+                    if matches!(
+                        handle_gfx_reply(
+                            reply,
+                            user_id,
+                            drdynvc_channel,
+                            dvc_mux.channel_id(GFX_DVC_NAME),
+                            dvc_mux.channel_id(DISPLAY_CONTROL_DVC_NAME),
+                            display_control,
+                            gfx_worker,
+                            cur_w,
+                            cur_h,
+                            last_reported_size,
+                            *view_only,
+                            true,
+                            heard,
+                            writer,
+                            ev_tx,
+                        )
+                        .await?,
+                        GfxReplyAction::Exit
+                    ) {
+                        return Ok(ReactivateOutcome::Exit);
+                    }
+                }
                 cmd_opt = cmd_rx.recv() => {
                     match cmd_opt {
                         None | Some(RemoteDesktopCommand::Disconnect) => {
@@ -2987,14 +3841,20 @@ where
                             return Ok(ReactivateOutcome::Exit);
                         }
                         Some(RemoteDesktopCommand::RequestResize { width, height, id }) => {
-                            if let Some(o) =
-                                display_control.queue_pending_resize(width, height, id)
-                            {
+                            let superseded = display_control
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .queue_pending_resize(width, height, id);
+                            if let Some(o) = superseded {
                                 let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                             }
                         }
                         Some(RemoteDesktopCommand::CancelResize) => {
-                            if let Some(o) = display_control.cancel_resize() {
+                            let cancelled = display_control
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .cancel_resize();
+                            if let Some(o) = cancelled {
                                 let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                             }
                         }
@@ -3017,7 +3877,7 @@ where
                         ) => {}
                     }
                 }
-                pdu_res = pdu_reader.next_pdu(reader) => {
+                pdu_res = pdu_reader.next_pdu(reader), if !socket_stalled => {
                     let pdu = match pdu_res {
                         Ok(p) => p,
                         Err(RemoteDesktopError::Io(_)) => {
@@ -3040,20 +3900,33 @@ where
                         other_seen += 1;
                         continue;
                     };
-                    if Some(chan) == cliprdr_channel {
+                    if let Some(&svc) = static_channels.get(&chan) {
                         other_seen += 1;
-                        let act = cliprdr.on_svc_pdu(body, *view_only);
-                        write_svc_chunks(writer, user_id, chan, &act.outbound_chunks).await?;
-                        if let Some(text) = act.server_clipboard {
-                            let _ = ev_tx.send(RemoteDesktopEvent::ServerClipboard(text)).await;
+                        match svc {
+                            StaticChannel::Cliprdr => {
+                                let act = cliprdr.on_svc_pdu(body, *view_only);
+                                write_svc_chunks(writer, user_id, chan, &act.outbound_chunks)
+                                    .await?;
+                                if let Some(text) = act.server_clipboard {
+                                    let _ = ev_tx
+                                        .send(RemoteDesktopEvent::ServerClipboard(text))
+                                        .await;
+                                }
+                            }
+                            StaticChannel::Drdynvc => {
+                                handle_drdynvc_pdu(
+                                    body,
+                                    user_id,
+                                    chan,
+                                    dvc_mux,
+                                    display_control,
+                                    gfx_worker,
+                                    writer,
+                                    ev_tx,
+                                )
+                                .await?;
+                            }
                         }
-                        continue;
-                    }
-                    if Some(chan) == drdynvc_channel {
-                        other_seen += 1;
-                        let act = display_control.on_svc_pdu(body);
-                        write_svc_chunks(writer, user_id, chan, &act.outbound_chunks).await?;
-                        send_display_control_events(ev_tx, &act).await;
                         continue;
                     }
                     if chan != io_channel {
@@ -3083,11 +3956,17 @@ where
                     }
                     if let Some(da) = parse_demand_active(body) {
                         let new_share_id = da.share_id;
-                        let (new_w, new_h) = da.dims.unwrap_or((cur_w, cur_h));
+                        let (new_w, new_h) = da.dims.unwrap_or((*cur_w, *cur_h));
+                        let size_changed = (new_w, new_h) != *last_reported_size;
                         {
                             let mut guard =
                                 fb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.resize(new_w, new_h)?;
+                            if (guard.width(), guard.height()) != (new_w, new_h) {
+                                guard.resize(new_w, new_h)?;
+                            }
+                        }
+                        if size_changed && let Some(worker) = gfx_worker.as_mut() {
+                            worker.enqueue_resize_output(new_w, new_h);
                         }
                         send_activation_sequence(
                             writer,
@@ -3096,23 +3975,30 @@ where
                             new_share_id,
                             new_w,
                             new_h,
+                            gfx_worker.is_some(),
                         )
                         .await?;
-                        let _ = ev_tx
-                            .send(RemoteDesktopEvent::Resized {
-                                width: new_w,
-                                height: new_h,
-                            })
-                            .await;
-                        let (follow_chunks, follow) = display_control.on_resized(
-                            new_w,
-                            new_h,
-                            *view_only,
-                            std::time::Instant::now(),
-                        );
-                        if let Some(dvc_chan) = drdynvc_channel {
-                            write_svc_chunks(writer, user_id, dvc_chan, &follow_chunks).await?;
+                        if size_changed {
+                            *last_reported_size = (new_w, new_h);
+                            let _ = ev_tx
+                                .send(RemoteDesktopEvent::Resized {
+                                    width: new_w,
+                                    height: new_h,
+                                })
+                                .await;
                         }
+                        let (follow_pdu, follow) = display_control
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .on_resized(new_w, new_h, *view_only, std::time::Instant::now());
+                        send_display_control_pdu(
+                            writer,
+                            user_id,
+                            drdynvc_channel,
+                            dvc_mux.channel_id(DISPLAY_CONTROL_DVC_NAME),
+                            follow_pdu,
+                        )
+                        .await?;
                         if let Some(o) = follow {
                             let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                         }
@@ -3158,6 +4044,34 @@ where
 /// Drive RDP session from MCS Connect-Initial onwards with an explicit `serverSelectedProtocol`
 /// bitmask (`PROTOCOL_SSL` or `PROTOCOL_HYBRID`).
 pub async fn run_after_transport_with_protocol<R, W>(
+    config: RemoteDesktopConfig,
+    selected_protocol_bits: u32,
+    reader: R,
+    writer: W,
+    fb: Arc<Mutex<Framebuffer>>,
+    cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
+    ev_tx: mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<(), RemoteDesktopError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_after_transport_inner(
+        config,
+        selected_protocol_bits,
+        reader,
+        writer,
+        fb,
+        cmd_rx,
+        ev_tx,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_after_transport_inner<R, W>(
     mut config: RemoteDesktopConfig,
     selected_protocol_bits: u32,
     mut reader: R,
@@ -3165,6 +4079,7 @@ pub async fn run_after_transport_with_protocol<R, W>(
     fb: Arc<Mutex<Framebuffer>>,
     mut cmd_rx: mpsc::Receiver<RemoteDesktopCommand>,
     ev_tx: mpsc::Sender<RemoteDesktopEvent>,
+    #[cfg(test)] gfx_gate: Option<GfxDecodeGate>,
 ) -> Result<(), RemoteDesktopError>
 where
     R: AsyncRead + Unpin,
@@ -3216,6 +4131,7 @@ where
     let desktop_name = sanitize_text(&config.host, MAX_DESKTOP_NAME_LEN);
     let mut cur_w = hs.width;
     let mut cur_h = hs.height;
+    let mut last_reported_size = (cur_w, cur_h);
     let _ = ev_tx
         .send(RemoteDesktopEvent::Connected {
             desktop_name,
@@ -3229,6 +4145,15 @@ where
         })
         .await;
 
+    // Static-channel dispatch table for negotiated SVCs.
+    let mut static_channels = HashMap::new();
+    if let Some(ch) = hs.cliprdr_channel {
+        static_channels.insert(ch, StaticChannel::Cliprdr);
+    }
+    if let Some(ch) = hs.drdynvc_channel {
+        static_channels.insert(ch, StaticChannel::Drdynvc);
+    }
+
     // A failed read that the liveness reader marked as a lost link is reported as such.
     let result: Result<(), RemoteDesktopError> = async {
         let mut view_only = config.view_only;
@@ -3236,14 +4161,35 @@ where
         let mut last_x = 0u16;
         let mut last_y = 0u16;
         let mut cliprdr = CliprdrState::new(config.clipboard_mode != RdpClipboardMode::Off);
-        let mut display_control = DisplayControlState::new(cur_w, cur_h);
+        let display_control = Arc::new(Mutex::new(DisplayControl::new(cur_w, cur_h)));
+        let mut dvc_mux = DvcMux::new();
+        dvc_mux.register(Box::new(DisplayControlDvc(Arc::clone(&display_control))));
+        let mut gfx_worker = if config.gfx && hs.drdynvc_channel.is_some() {
+            let (worker, handler) = GfxDecodeWorker::spawn(
+                cur_w,
+                cur_h,
+                Arc::clone(&fb),
+                #[cfg(test)]
+                gfx_gate,
+            )?;
+            dvc_mux.register(Box::new(handler));
+            Some(worker)
+        } else {
+            None
+        };
+        let mut fastpath = FastPathReassembler::with_planar(config.gfx);
         let mut unicode_input = hs.unicode_input;
         // Said once per session when a key could not be sent (`RemoteDesktopEvent::UnicodeInputUnavailable`).
         let mut unicode_unavailable_told = false;
 
         loop {
             // A layout the server has not answered stops being waited for (`ResizeResult::NoAnswer`).
-            let answer_deadline = display_control.answer_deadline();
+            let answer_deadline = display_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .answer_deadline();
+            let socket_stalled = gfx_worker.as_ref().is_some_and(|w| w.is_stalled());
+            let gfx_busy = gfx_worker.as_ref().is_some_and(|w| w.is_busy());
             tokio::select! {
                 () = async {
                     match answer_deadline {
@@ -3251,14 +4197,20 @@ where
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Some(o) = display_control.expire_in_flight(std::time::Instant::now()) {
+                    let expired = display_control
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .expire_in_flight(std::time::Instant::now());
+                    if let Some(o) = expired {
                         let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                     }
                 }
                 // A quiet desktop sends nothing at all: ask a question the server must answer, so a
                 // dead link shows (`liveness`). Not input, so it is sent in view-only too.
+                // While the graphics decode thread is busy or back-pressured, the session is busy,
+                // not silent, so never probe or declare connection lost.
                 () = async {
-                    if probing {
+                    if probing && !gfx_busy {
                         tokio::time::sleep_until(
                             prober.next_wake(heard.last(), tokio::time::Instant::now()),
                         )
@@ -3270,6 +4222,42 @@ where
                     if prober.due(heard.last(), tokio::time::Instant::now()) {
                         let pdu = encode_refresh_rect_pdu(share_id, hs.user_id);
                         write_svc_chunks(&mut writer, hs.user_id, hs.io_channel, &[pdu]).await?;
+                    }
+                }
+                reply_opt = async {
+                    match gfx_worker.as_mut() {
+                        Some(w) => w.reply_rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(reply) = reply_opt else {
+                        drop(gfx_worker.take());
+                        return Err(RemoteDesktopError::Protocol(
+                            "RDPGFX decode worker terminated unexpectedly".into(),
+                        ));
+                    };
+                    if matches!(
+                        handle_gfx_reply(
+                            reply,
+                            hs.user_id,
+                            hs.drdynvc_channel,
+                            dvc_mux.channel_id(GFX_DVC_NAME),
+                            dvc_mux.channel_id(DISPLAY_CONTROL_DVC_NAME),
+                            &display_control,
+                            &mut gfx_worker,
+                            &mut cur_w,
+                            &mut cur_h,
+                            &mut last_reported_size,
+                            view_only,
+                            false,
+                            &heard,
+                            &mut writer,
+                            &ev_tx,
+                        )
+                        .await?,
+                        GfxReplyAction::Exit
+                    ) {
+                        return Ok(());
                     }
                 }
                 cmd_opt = cmd_rx.recv() => {
@@ -3371,20 +4359,32 @@ where
                         RemoteDesktopCommand::RequestResize { width, height, id } => {
                             // Without the channel `display_control` is never supported, so the
                             // outcome is `Unsupported`.
-                            let (chunks, outcome) = display_control.request_resize(
-                                width,
-                                height,
-                                id,
-                                view_only,
-                                std::time::Instant::now(),
-                            );
-                            if let Some(chan) = hs.drdynvc_channel {
-                                write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
-                            }
+                            let (pdu, outcome) = display_control
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .build_resize_pdu(
+                                    width,
+                                    height,
+                                    id,
+                                    view_only,
+                                    std::time::Instant::now(),
+                                );
+                            send_display_control_pdu(
+                                &mut writer,
+                                hs.user_id,
+                                hs.drdynvc_channel,
+                                dvc_mux.channel_id(DISPLAY_CONTROL_DVC_NAME),
+                                pdu,
+                            )
+                            .await?;
                             let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(outcome)).await;
                         }
                         RemoteDesktopCommand::CancelResize => {
-                            if let Some(o) = display_control.cancel_resize() {
+                            let cancelled = display_control
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .cancel_resize();
+                            if let Some(o) = cancelled {
                                 let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                             }
                         }
@@ -3395,30 +4395,47 @@ where
                         | RemoteDesktopCommand::SetVncQuality(_) => {}
                     }
                 }
-                pdu_res = pdu_reader.next_pdu(&mut reader) => {
+                pdu_res = pdu_reader.next_pdu(&mut reader), if !socket_stalled => {
                     let pdu = pdu_res?;
                     match pdu {
                         IncomingPdu::FastPath { payload, .. } => {
-                            handle_fastpath_payload(&payload, &fb, &ev_tx)?;
+                            fastpath.process_payload(&payload, &fb, &ev_tx)?;
                         }
                         IncomingPdu::Tpkt(tpkt) => {
                             let Ok((chan, body)) = decode_mcs_send_data_indication(&tpkt) else {
                                 continue;
                             };
-                            if Some(chan) == hs.cliprdr_channel {
-                                let act = cliprdr.on_svc_pdu(body, view_only);
-                                write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
-                                    .await?;
-                                if let Some(text) = act.server_clipboard {
-                                    let _ = ev_tx.send(RemoteDesktopEvent::ServerClipboard(text)).await;
+                            if let Some(&svc) = static_channels.get(&chan) {
+                                match svc {
+                                    StaticChannel::Cliprdr => {
+                                        let act = cliprdr.on_svc_pdu(body, view_only);
+                                        write_svc_chunks(
+                                            &mut writer,
+                                            hs.user_id,
+                                            chan,
+                                            &act.outbound_chunks,
+                                        )
+                                        .await?;
+                                        if let Some(text) = act.server_clipboard {
+                                            let _ = ev_tx
+                                                .send(RemoteDesktopEvent::ServerClipboard(text))
+                                                .await;
+                                        }
+                                    }
+                                    StaticChannel::Drdynvc => {
+                                        handle_drdynvc_pdu(
+                                            body,
+                                            hs.user_id,
+                                            chan,
+                                            &mut dvc_mux,
+                                            &display_control,
+                                            &mut gfx_worker,
+                                            &mut writer,
+                                            &ev_tx,
+                                        )
+                                        .await?;
+                                    }
                                 }
-                                continue;
-                            }
-                            if Some(chan) == hs.drdynvc_channel {
-                                let act = display_control.on_svc_pdu(body);
-                                write_svc_chunks(&mut writer, hs.user_id, chan, &act.outbound_chunks)
-                                    .await?;
-                                send_display_control_events(&ev_tx, &act).await;
                                 continue;
                             }
                             if chan != hs.io_channel || body.len() < 6 {
@@ -3429,17 +4446,22 @@ where
                             if (pdu_type_raw & 0xFFF0) == 0x0010
                                 && pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F)
                             {
+                                fastpath.reset();
                                 match handle_deactivation_reactivation(
                                     timeout_dur,
                                     hs.user_id,
                                     hs.io_channel,
-                                    hs.cliprdr_channel,
+                                    &static_channels,
                                     hs.drdynvc_channel,
-                                    cur_w,
-                                    cur_h,
+                                    &mut cur_w,
+                                    &mut cur_h,
+                                    &mut last_reported_size,
                                     &mut view_only,
                                     &mut cliprdr,
-                                    &mut display_control,
+                                    &mut dvc_mux,
+                                    &display_control,
+                                    &mut gfx_worker,
+                                    &heard,
                                     &mut pdu_reader,
                                     &mut reader,
                                     &mut writer,
@@ -3475,8 +4497,11 @@ where
                                     PDUTYPE2_UPDATE if data_body.len() >= 2 => {
                                         let upd_type = u16::from_le_bytes([data_body[0], data_body[1]]);
                                         if upd_type == UPDATETYPE_BITMAP
-                                            && let Some(dirty) =
-                                                apply_bitmap_update(&data_body[2..], &fb)?
+                                            && let Some(dirty) = apply_bitmap_update_with_planar(
+                                                &data_body[2..],
+                                                &fb,
+                                                config.gfx,
+                                            )?
                                         {
                                             send_frame_updated(&ev_tx, dirty);
                                         }
@@ -3539,12 +4564,50 @@ mod tests {
             assert_eq!(&pdu[0..4], &u32::from(SEC_INFO_PKT).to_le_bytes());
             let flags = u32::from_le_bytes([pdu[8], pdu[9], pdu[10], pdu[11]]);
             assert_eq!(flags & 0x33, 0x33, "flags {flags:#x}");
+            assert_ne!(
+                flags & 0x0100,
+                0,
+                "INFO_ENABLEWINDOWSKEY (0x100) must be set"
+            );
+            assert_eq!(
+                flags & 0x0200,
+                0,
+                "bogus 0x200 compression bit must be clear"
+            );
+            assert_ne!(
+                flags & 0x0008_0000,
+                0,
+                "INFO_NOAUDIOPLAYBACK must be set when audio is off"
+            );
             assert_eq!(
                 flags & 0x8 != 0,
                 pw.is_some(),
                 "INFO_AUTOLOGON only with a password"
             );
+
+            // Verify Extended Info Packet (192 bytes) starts right after WorkingDir NUL.
+            let dom_len = usize::from(u16::from_le_bytes([pdu[12], pdu[13]]));
+            let usr_len = usize::from(u16::from_le_bytes([pdu[14], pdu[15]]));
+            let pw_len = usize::from(u16::from_le_bytes([pdu[16], pdu[17]]));
+            let ext_off = 4 + 18 + dom_len + 2 + usr_len + 2 + pw_len + 2 + 2 + 2;
+            let ext = &pdu[ext_off..];
+            assert_eq!(ext.len(), 192, "TS_EXTENDED_INFO_PACKET must be 192 bytes");
+            assert_eq!(u16::from_le_bytes([ext[0], ext[1]]), 2, "AF_INET");
+            assert_eq!(u16::from_le_bytes([ext[2], ext[3]]), 2, "cbClientAddress");
+            assert_eq!(&ext[4..6], &[0, 0], "empty clientAddress NUL");
+            assert_eq!(u16::from_le_bytes([ext[6], ext[7]]), 2, "cbClientDir");
+            assert_eq!(&ext[8..10], &[0, 0], "empty clientDir NUL");
+            assert!(ext[10..182].iter().all(|&b| b == 0), "172-byte timeZone");
+            assert_eq!(&ext[182..186], &[0; 4], "clientSessionId");
+            assert_eq!(&ext[186..190], &[0; 4], "performanceFlags");
+            assert_eq!(&ext[190..192], &[0; 2], "cbAutoReconnectCookie");
         }
+
+        // With audio enabled, INFO_NOAUDIOPLAYBACK is cleared.
+        let pdu_audio = encode_client_info_pdu_with_audio(Some("D"), Some("u"), None, true);
+        let flags_audio =
+            u32::from_le_bytes([pdu_audio[8], pdu_audio[9], pdu_audio[10], pdu_audio[11]]);
+        assert_eq!(flags_audio & 0x0008_0000, 0);
     }
 
     /// On-screen check before v0.2.0: after the logon, xrdp dropped the connection at the Confirm
@@ -3554,7 +4617,7 @@ mod tests {
     #[test]
     fn share_pdus_total_length_is_the_whole_pdu() {
         let pdus = [
-            encode_confirm_active_pdu(0x1234, 1007, 1280, 720),
+            encode_confirm_active_pdu(0x1234, 1007, 1280, 720, false),
             encode_synchronize_pdu(0x1234, 1007),
             encode_control_pdu(0x1234, 1007, 4),
             encode_font_list_pdu(0x1234, 1007),
@@ -4743,7 +5806,8 @@ mod tests {
             0x00,
             0x00,
         ];
-        let err = handle_fastpath_payload(&fp_payload, &fb, &ev_tx).unwrap_err();
+        let mut fp = FastPathReassembler::new();
+        let err = fp.process_payload(&fp_payload, &fb, &ev_tx).unwrap_err();
         assert!(err.to_string().contains("MPPC"), "{err}");
 
         let tpkt = [0x02, 0xF0, 0x80, MCS_ATTACH_USER_CFM, 0x00, 0xFF, 0xFF];
@@ -6114,7 +7178,7 @@ mod tests {
         assert!(!parse_demand_active(&none).unwrap().unicode_input);
         assert_eq!(parse_demand_active(&with).unwrap().share_id, 7);
         // What this client says about itself in its Confirm Active.
-        let confirm = encode_confirm_active_pdu(7, 1007, 8, 8);
+        let confirm = encode_confirm_active_pdu(7, 1007, 8, 8, false);
         let pos = confirm
             .windows(4)
             .position(|w| w == [0x0D, 0x00, 88, 0x00])
@@ -6396,12 +7460,13 @@ mod tests {
         m.finish().await;
     }
 
-    /// F2 (pre-existing): the client's General capability set follows MS-RDPBCGR 2.2.7.1.1:
-    /// extraFlags at body offset 10, the update, unshare and level fields 0, and the two
-    /// server-only support bytes 0.
+    /// F2: the client's General capability set follows MS-RDPBCGR 2.2.7.1.1:
+    /// extraFlags at body offset 10 = 0x0405 (FASTPATH_OUTPUT_SUPPORTED |
+    /// LONG_CREDENTIALS_SUPPORTED | NO_BITMAP_COMPRESSION_HDR), and Multifragment Update (0x001A)
+    /// announces 262,144 bytes.
     #[test]
     fn the_client_general_capability_set_has_its_fields_at_the_spec_offsets() {
-        let confirm = encode_confirm_active_pdu(7, 1007, 8, 8);
+        let confirm = encode_confirm_active_pdu(7, 1007, 8, 8, false);
         let pos = confirm
             .windows(4)
             .position(|w| w == [0x01, 0x00, 24, 0x00])
@@ -6414,8 +7479,8 @@ mod tests {
         assert_eq!(u16_at(8), 0, "generalCompressionTypes");
         assert_eq!(
             u16_at(10),
-            0,
-            "extraFlags: nothing advertised, as servers have always seen"
+            0x0405,
+            "extraFlags: FASTPATH_OUTPUT | LONG_CREDENTIALS | NO_BITMAP_COMPRESSION_HDR"
         );
         assert_eq!(u16_at(12), 0, "updateCapabilityFlag");
         assert_eq!(u16_at(14), 0, "remoteUnshareFlag");
@@ -6424,6 +7489,1459 @@ mod tests {
             &body[18..20],
             [0, 0],
             "refreshRectSupport, suppressOutputSupport"
+        );
+
+        // Multifragment Update capability (0x001A, length 8, maxRequestSize = 262,144).
+        let mf_pos = confirm
+            .windows(4)
+            .position(|w| w == [0x1A, 0x00, 8, 0x00])
+            .expect("multifragment capability set");
+        let max_req = u32::from_le_bytes([
+            confirm[mf_pos + 4],
+            confirm[mf_pos + 5],
+            confirm[mf_pos + 6],
+            confirm[mf_pos + 7],
+        ]);
+        assert_eq!(max_req, MAX_FASTPATH_REASSEMBLY_LEN as u32);
+    }
+
+    #[test]
+    fn cs_core_sets_gfx_early_caps_and_lan_only_when_gfx_is_enabled() {
+        let with_gfx =
+            encode_mcs_connect_initial_with_channels_and_gfx(1280, 720, PROTOCOL_SSL, &[], true);
+        let core_off = with_gfx
+            .windows(4)
+            .position(|w| w == [0x01, 0xC0, 0xD8, 0x00])
+            .expect("CS_CORE")
+            + 4;
+        let supported = u16::from_le_bytes([with_gfx[core_off + 138], with_gfx[core_off + 139]]);
+        let early = u16::from_le_bytes([with_gfx[core_off + 140], with_gfx[core_off + 141]]);
+        assert_eq!(supported, 0x000F, "GFX requires 32bpp support");
+        assert_eq!(early, 0x0001 | 0x0002 | 0x0020 | 0x0100);
+        assert_eq!(with_gfx[core_off + 206], 0x06, "CONNECTION_TYPE_LAN");
+
+        let without_gfx =
+            encode_mcs_connect_initial_with_channels_and_gfx(1280, 720, PROTOCOL_SSL, &[], false);
+        let core_off2 = without_gfx
+            .windows(4)
+            .position(|w| w == [0x01, 0xC0, 0xD8, 0x00])
+            .expect("CS_CORE")
+            + 4;
+        let supported2 =
+            u16::from_le_bytes([without_gfx[core_off2 + 138], without_gfx[core_off2 + 139]]);
+        let early2 =
+            u16::from_le_bytes([without_gfx[core_off2 + 140], without_gfx[core_off2 + 141]]);
+        assert_eq!(supported2, 0x0007, "classic stays at 24bpp");
+        assert_eq!(early2, 0x0001);
+        assert_eq!(without_gfx[core_off2 + 206], 0x00);
+
+        // Confirm Active PDU advertises 32bpp when GFX is enabled and 24bpp otherwise.
+        let confirm_gfx = encode_confirm_active_pdu(7, 1007, 1280, 720, true);
+        let bmp_pos = confirm_gfx
+            .windows(4)
+            .position(|w| w == [0x02, 0x00, 0x1C, 0x00])
+            .expect("Bitmap capability set");
+        assert_eq!(
+            u16::from_le_bytes([confirm_gfx[bmp_pos + 4], confirm_gfx[bmp_pos + 5]]),
+            32
+        );
+        let confirm_classic = encode_confirm_active_pdu(7, 1007, 1280, 720, false);
+        let bmp_pos2 = confirm_classic
+            .windows(4)
+            .position(|w| w == [0x02, 0x00, 0x1C, 0x00])
+            .expect("Bitmap capability set");
+        assert_eq!(
+            u16::from_le_bytes([confirm_classic[bmp_pos2 + 4], confirm_classic[bmp_pos2 + 5]]),
+            24
+        );
+    }
+
+    #[test]
+    fn fastpath_reassembler_handles_fragments_and_rejects_violations() {
+        fn fp_chunk(code: u8, frag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(3 + body.len());
+            out.push((frag << 4) | (code & 0x0F));
+            out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        // Valid 1x1 uncompressed 24bpp bitmap split across FIRST + NEXT + LAST.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(&UPDATETYPE_BITMAP.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        for v in [0u16, 0, 0, 0, 1, 1, 24, 0, 3] {
+            bmp.extend_from_slice(&v.to_le_bytes());
+        }
+        bmp.extend_from_slice(&[0x11, 0x22, 0x33]);
+
+        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let mut reasm = FastPathReassembler::new();
+        reasm
+            .process_payload(
+                &fp_chunk(
+                    FASTPATH_UPDATETYPE_BITMAP,
+                    FASTPATH_FRAGMENT_FIRST,
+                    &bmp[..8],
+                ),
+                &fb,
+                &ev_tx,
+            )
+            .unwrap();
+        reasm
+            .process_payload(
+                &fp_chunk(
+                    FASTPATH_UPDATETYPE_BITMAP,
+                    FASTPATH_FRAGMENT_NEXT,
+                    &bmp[8..16],
+                ),
+                &fb,
+                &ev_tx,
+            )
+            .unwrap();
+        reasm
+            .process_payload(
+                &fp_chunk(
+                    FASTPATH_UPDATETYPE_BITMAP,
+                    FASTPATH_FRAGMENT_LAST,
+                    &bmp[16..],
+                ),
+                &fb,
+                &ev_tx,
+            )
+            .unwrap();
+        assert_eq!(
+            fb.lock().unwrap().pixel_bgra(0, 0),
+            Some([0x11, 0x22, 0x33, 0xFF])
+        );
+        assert!(matches!(
+            ev_rx.try_recv().ok(),
+            Some(RemoteDesktopEvent::FrameUpdated { .. })
+        ));
+
+        // NEXT without FIRST -> Protocol error.
+        let mut r1 = FastPathReassembler::new();
+        assert!(matches!(
+            r1.process_payload(
+                &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_NEXT, &[1, 2]),
+                &fb,
+                &ev_tx
+            ),
+            Err(RemoteDesktopError::Protocol(_))
+        ));
+
+        // LAST without FIRST -> Protocol error.
+        let mut r2 = FastPathReassembler::new();
+        assert!(matches!(
+            r2.process_payload(
+                &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_LAST, &[1, 2]),
+                &fb,
+                &ev_tx
+            ),
+            Err(RemoteDesktopError::Protocol(_))
+        ));
+
+        // FIRST while already active -> Protocol error.
+        let mut r3 = FastPathReassembler::new();
+        r3.process_payload(
+            &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_FIRST, &[1]),
+            &fb,
+            &ev_tx,
+        )
+        .unwrap();
+        assert!(matches!(
+            r3.process_payload(
+                &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_FIRST, &[2]),
+                &fb,
+                &ev_tx
+            ),
+            Err(RemoteDesktopError::Protocol(_))
+        ));
+
+        // Mismatched update_code mid-sequence -> Protocol error.
+        let mut r4 = FastPathReassembler::new();
+        r4.process_payload(
+            &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_FIRST, &[1]),
+            &fb,
+            &ev_tx,
+        )
+        .unwrap();
+        assert!(matches!(
+            r4.process_payload(
+                &fp_chunk(
+                    FASTPATH_UPDATETYPE_SYNCHRONIZE,
+                    FASTPATH_FRAGMENT_LAST,
+                    &[2]
+                ),
+                &fb,
+                &ev_tx
+            ),
+            Err(RemoteDesktopError::Protocol(_))
+        ));
+
+        // Exceeding 262,144-byte multifragment limit -> Protocol error.
+        let mut r5 = FastPathReassembler::new();
+        let big = vec![0u8; 65_535];
+        r5.process_payload(
+            &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_FIRST, &big),
+            &fb,
+            &ev_tx,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            r5.process_payload(
+                &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_NEXT, &big),
+                &fb,
+                &ev_tx,
+            )
+            .unwrap();
+        }
+        // 4 * 65535 = 262140; adding 5 bytes = 262145 > 262144 -> error!
+        assert!(matches!(
+            r5.process_payload(
+                &fp_chunk(FASTPATH_UPDATETYPE_BITMAP, FASTPATH_FRAGMENT_LAST, &[0; 5]),
+                &fb,
+                &ev_tx
+            ),
+            Err(RemoteDesktopError::Protocol(_))
+        ));
+    }
+
+    /// Build a raw MS-RDPEGFX PDU with header.
+    fn gfx_pdu(cmd_id: u16, body: &[u8]) -> Vec<u8> {
+        let len = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&cmd_id.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Wrap raw GFX PDUs inside an uncompressed ZGFX SINGLE segment, then DVC DATA + SVC chunks,
+    /// and transmit over `drdynvc` MCS channel `dvc_chan`.
+    async fn send_gfx_dvc_msg<W: AsyncWrite + Unpin>(
+        w: &mut W,
+        dvc_svc_chan: u16,
+        gfx_dvc_id: u32,
+        raw_gfx_pdus: &[u8],
+    ) {
+        let mut zgfx = Vec::with_capacity(2 + raw_gfx_pdus.len());
+        zgfx.push(0xE0); // SINGLE
+        zgfx.push(0x04); // RDP8 uncompressed
+        zgfx.extend_from_slice(raw_gfx_pdus);
+        for chunk in DvcMux::encode_send(gfx_dvc_id, &zgfx) {
+            w.write_all(&wrap_mcs_send_data_ind_on(dvc_svc_chan, &chunk))
+                .await
+                .unwrap();
+        }
+        w.flush().await.unwrap();
+    }
+
+    /// Send `DYNVC_CREATE_REQ` on `dvc_svc_chan` to open a dynamic channel.
+    async fn send_dvc_create<W: AsyncWrite + Unpin>(
+        w: &mut W,
+        dvc_svc_chan: u16,
+        dvc_id: u8,
+        name: &str,
+    ) {
+        let mut req = vec![dvc::DYNVC_CMD_CREATE << 4, dvc_id];
+        req.extend_from_slice(name.as_bytes());
+        req.push(0);
+        for chunk in cliprdr::chunk_svc_pdu(&req, 0) {
+            w.write_all(&wrap_mcs_send_data_ind_on(dvc_svc_chan, &chunk))
+                .await
+                .unwrap();
+        }
+        w.flush().await.unwrap();
+    }
+
+    /// Read the next DVC message sent by the client on `dvc_svc_chan` (returns `(cmd, dvc_id, payload)`).
+    async fn read_client_dvc<R: AsyncRead + Unpin>(
+        r: &mut R,
+        expected_svc_chan: u16,
+    ) -> (u8, u8, Vec<u8>) {
+        let pdu = tokio::time::timeout(Duration::from_secs(3), read_pdu(r))
+            .await
+            .expect("client DVC PDU in time")
+            .unwrap();
+        let IncomingPdu::Tpkt(tpkt) = pdu else {
+            panic!("expected TPKT DVC PDU");
+        };
+        let (chan, body) = decode_client_mcs_send_data_req(&tpkt);
+        assert_eq!(chan, expected_svc_chan);
+        let dvc_bytes = &body[8..]; // skip 8-byte CHANNEL_PDU_HEADER
+        let cmd = (dvc_bytes[0] >> 4) & 0x0F;
+        let dvc_id = dvc_bytes[1];
+        (cmd, dvc_id, dvc_bytes[2..].to_vec())
+    }
+
+    fn build_gfx_reset_pdu(w: u32, h: u32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(332);
+        body.extend_from_slice(&w.to_le_bytes());
+        body.extend_from_slice(&h.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&0i32.to_le_bytes());
+        body.extend_from_slice(&0i32.to_le_bytes());
+        body.extend_from_slice(&((w as i32) - 1).to_le_bytes());
+        body.extend_from_slice(&((h as i32) - 1).to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.resize(332, 0);
+        gfx_pdu(gfx::wire::CMDID_RESETGRAPHICS, &body)
+    }
+
+    fn build_gfx_setup_and_solid_frame(
+        frame_id: u32,
+        w: u16,
+        h: u16,
+        bgra: [u8; 4],
+        include_setup: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        if include_setup {
+            let mut cs = Vec::new();
+            cs.extend_from_slice(&1u16.to_le_bytes());
+            cs.extend_from_slice(&w.to_le_bytes());
+            cs.extend_from_slice(&h.to_le_bytes());
+            cs.push(gfx::wire::PIXEL_FORMAT_XRGB_8888);
+            out.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_CREATESURFACE, &cs));
+
+            let mut map = Vec::new();
+            map.extend_from_slice(&1u16.to_le_bytes());
+            map.extend_from_slice(&0u16.to_le_bytes());
+            map.extend_from_slice(&0u32.to_le_bytes());
+            map.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_MAPSURFACETOOUTPUT, &map));
+        }
+
+        let mut sf = Vec::new();
+        sf.extend_from_slice(&0u32.to_le_bytes());
+        sf.extend_from_slice(&frame_id.to_le_bytes());
+        out.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_STARTFRAME, &sf));
+
+        let mut fill = Vec::new();
+        fill.extend_from_slice(&1u16.to_le_bytes());
+        fill.extend_from_slice(&bgra);
+        fill.extend_from_slice(&1u16.to_le_bytes());
+        for v in [0u16, 0, w, h] {
+            fill.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_SOLIDFILL, &fill));
+        out.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_ENDFRAME, &frame_id.to_le_bytes()));
+        out
+    }
+
+    #[tokio::test]
+    async fn gfx_mock_server_handshake_frame_decode_and_ack() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let fb_check = Arc::clone(&fb);
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev, RemoteDesktopEvent::Connected { .. }));
+
+        // Open Graphics DVC on channel 7 -> client sends CREATE_RSP(SUCCESS) + CapsAdvertise.
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let (c1, id1, body1) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c1, id1), (dvc::DYNVC_CMD_CREATE, 7));
+        assert_eq!(
+            u32::from_le_bytes(body1[..4].try_into().unwrap()),
+            dvc::STATUS_SUCCESS
+        );
+
+        let (c2, id2, caps_adv) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c2, id2), (dvc::DYNVC_CMD_DATA, 7));
+        assert_eq!(
+            u16::from_le_bytes([caps_adv[0], caps_adv[1]]),
+            gfx::wire::CMDID_CAPSADVERTISE
+        );
+
+        // Server sends CapsConfirm + surface + StartFrame + SolidFill + EndFrame.
+        let mut msg = Vec::new();
+        let mut cc = Vec::new();
+        cc.extend_from_slice(&gfx::wire::CAPVERSION_104.to_le_bytes());
+        cc.extend_from_slice(&4u32.to_le_bytes());
+        cc.extend_from_slice(
+            &(gfx::wire::CAPS_FLAG_SMALL_CACHE | gfx::wire::CAPS_FLAG_AVC_DISABLED).to_le_bytes(),
+        );
+        msg.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_CAPSCONFIRM, &cc));
+        msg.extend_from_slice(&build_gfx_setup_and_solid_frame(
+            42,
+            16,
+            16,
+            [0xAA, 0xBB, 0xCC, 0xFF],
+            true,
+        ));
+        send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &msg).await;
+
+        // Expect FrameUpdated and FrameAcknowledge(frameId = 42, totalFramesDecoded = 1).
+        let ev_frame = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev_frame, RemoteDesktopEvent::FrameUpdated { .. }));
+        assert_eq!(
+            fb_check.lock().unwrap().pixel_bgra(5, 5),
+            Some([0xAA, 0xBB, 0xCC, 0xFF])
+        );
+
+        let (c3, id3, ack) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c3, id3), (dvc::DYNVC_CMD_DATA, 7));
+        assert_eq!(
+            u16::from_le_bytes([ack[0], ack[1]]),
+            gfx::wire::CMDID_FRAMEACKNOWLEDGE
+        );
+        let ack_frame_id = u32::from_le_bytes(ack[12..16].try_into().unwrap());
+        let ack_total = u32::from_le_bytes(ack[16..20].try_into().unwrap());
+        assert_eq!((ack_frame_id, ack_total), (42, 1));
+
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+    }
+
+    #[tokio::test]
+    async fn gfx_reset_graphics_plus_reactivation_produces_one_resized_and_keeps_pipeline() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let fb_check = Arc::clone(&fb);
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CREATE_RSP
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CapsAdvertise
+
+        // 1. Server sends ResetGraphics(32, 24) + surface(32x24) + frame 1.
+        let mut msg1 = build_gfx_reset_pdu(32, 24);
+        msg1.extend_from_slice(&build_gfx_setup_and_solid_frame(
+            1,
+            32,
+            24,
+            [0x10, 0x20, 0x30, 0xFF],
+            true,
+        ));
+        send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &msg1).await;
+
+        let mut resizes = Vec::new();
+        while resizes.is_empty() {
+            if let RemoteDesktopEvent::Resized { width, height } =
+                tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            {
+                resizes.push((width, height));
+            }
+        }
+        assert_eq!(resizes, vec![(32, 24)]);
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // FrameAck(1)
+
+        // 2. Server ALSO triggers Deactivate-Reactivate to the SAME 32x24 size (like xrdp).
+        let mut deact = Vec::new();
+        deact.extend_from_slice(&14u16.to_le_bytes());
+        deact.extend_from_slice(&(PDUTYPE_DEACTIVATEALLPDU | 0x0010).to_le_bytes());
+        deact.extend_from_slice(&1002u16.to_le_bytes());
+        deact.extend_from_slice(&1u32.to_le_bytes());
+        deact.extend_from_slice(&4u16.to_le_bytes());
+        deact.extend_from_slice(&[0u8; 2]);
+        srv_w
+            .write_all(&wrap_mcs_send_data_ind(&deact))
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        // Build DemandActive with Bitmap capability dims = 32x24.
+        let mut bmp_cap = [0u8; 24];
+        bmp_cap[8..10].copy_from_slice(&32u16.to_le_bytes());
+        bmp_cap[10..12].copy_from_slice(&24u16.to_le_bytes());
+        let mut caps = Vec::new();
+        push_cap(&mut caps, 0x0002, &bmp_cap);
+        let da_len = 26 + caps.len();
+        let mut da32 = Vec::with_capacity(da_len);
+        da32.extend_from_slice(&(da_len as u16).to_le_bytes());
+        da32.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+        da32.extend_from_slice(&1002u16.to_le_bytes());
+        da32.extend_from_slice(&2u32.to_le_bytes());
+        da32.extend_from_slice(&4u16.to_le_bytes());
+        da32.extend_from_slice(&((4 + caps.len()) as u16).to_le_bytes());
+        da32.extend_from_slice(b"RDP\0");
+        da32.extend_from_slice(&1u16.to_le_bytes());
+        da32.extend_from_slice(&0u16.to_le_bytes());
+        da32.extend_from_slice(&caps);
+        da32.extend_from_slice(&0u32.to_le_bytes());
+        serve_activation(&mut srv_r, &mut srv_w, &da32)
+            .await
+            .unwrap();
+
+        // 3. Send frame 2 WITHOUT recreating surface 1 -> proves Deactivate-Reactivate did NOT clear GfxPipeline!
+        let msg2 = build_gfx_setup_and_solid_frame(2, 32, 24, [0x44, 0x55, 0x66, 0xFF], false);
+        send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &msg2).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // FrameAck(2)
+
+        // Drain events: MUST NOT have a second Resized event!
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(100), ev_rx.recv()).await
+        {
+            if let RemoteDesktopEvent::Resized { width, height } = ev {
+                resizes.push((width, height));
+            }
+        }
+        assert_eq!(
+            resizes,
+            vec![(32, 24)],
+            "duplicate Resized must be suppressed"
+        );
+        assert_eq!(
+            fb_check.lock().unwrap().pixel_bgra(10, 10),
+            Some([0x44, 0x55, 0x66, 0xFF])
+        );
+
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+    }
+
+    #[tokio::test]
+    async fn gfx_unsupported_codec_emits_terminal_event_with_no_separate_disconnected() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await;
+
+        // Send CreateSurface + WireToSurface1 with AVC420 (0x000B).
+        let mut bad = Vec::new();
+        let mut cs = Vec::new();
+        cs.extend_from_slice(&1u16.to_le_bytes());
+        cs.extend_from_slice(&16u16.to_le_bytes());
+        cs.extend_from_slice(&16u16.to_le_bytes());
+        cs.push(gfx::wire::PIXEL_FORMAT_XRGB_8888);
+        bad.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_CREATESURFACE, &cs));
+
+        let mut w1 = Vec::new();
+        w1.extend_from_slice(&1u16.to_le_bytes());
+        w1.extend_from_slice(&gfx::wire::CODEC_AVC420.to_le_bytes());
+        w1.push(gfx::wire::PIXEL_FORMAT_XRGB_8888);
+        for v in [0u16, 0, 16, 16] {
+            w1.extend_from_slice(&v.to_le_bytes());
+        }
+        w1.extend_from_slice(&4u32.to_le_bytes());
+        w1.extend_from_slice(&[0u8; 4]);
+        bad.extend_from_slice(&gfx_pdu(gfx::wire::CMDID_WIRETOSURFACE_1, &w1));
+        send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &bad).await;
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            RemoteDesktopEvent::GraphicsUnsupported {
+                codec: gfx::wire::CODEC_AVC420
+            }
+        );
+
+        // Session exits cleanly (`Ok(())`) and closes ev_tx without emitting `Disconnected`.
+        let res = tokio::time::timeout(Duration::from_secs(3), cli_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            ev_rx.recv().await,
+            None,
+            "no Disconnected event after GraphicsUnsupported"
+        );
+    }
+
+    #[tokio::test]
+    async fn gfx_full_decode_queue_stalls_socket_while_input_flows_and_liveness_stays_alive() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(256 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let (ev_tx, mut ev_rx) = mpsc::channel(64);
+        let gate: GfxDecodeGate = Arc::new((Mutex::new(GfxGateState::Run), Condvar::new()));
+        let gate_ctl = Arc::clone(&gate);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport_inner(
+                cfg,
+                PROTOCOL_SSL,
+                BufReader::new(cli_r),
+                cli_w,
+                fb,
+                cmd_rx,
+                ev_tx,
+                Some(gate),
+            )
+            .await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        // Server supports Refresh Rect so liveness probing is active.
+        serve_activation(
+            &mut srv_r,
+            &mut srv_w,
+            &build_demand_active_with_refresh_rect(1, true),
+        )
+        .await
+        .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CREATE_RSP
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CapsAdvertise
+
+        // Create surface before pausing the decode worker.
+        let init_msg = build_gfx_setup_and_solid_frame(1, 16, 16, [1, 2, 3, 255], true);
+        send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &init_msg).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // FrameAck(1)
+
+        // Pause the decode worker, then send 10 frames (1 popped into worker + 8 fill queue + 1 stays on socket).
+        *gate_ctl.0.lock().unwrap() = GfxGateState::Pause;
+        for fid in 2..=11u32 {
+            let f = build_gfx_setup_and_solid_frame(fid, 16, 16, [fid as u8, 2, 3, 255], false);
+            send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &f).await;
+        }
+        // Let the I/O task pull until the decode queue is full.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Even while the socket read is stalled by full decode queue, keyboard & pointer input still flow!
+        cmd_tx
+            .send(RemoteDesktopCommand::Key {
+                keysym: 0x61,
+                scancode: 0x1E,
+                down: true,
+            })
+            .await
+            .unwrap();
+        cmd_tx
+            .send(RemoteDesktopCommand::Pointer {
+                x: 4,
+                y: 5,
+                buttons: 0,
+            })
+            .await
+            .unwrap();
+
+        let mut key_buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), srv_r.read_exact(&mut key_buf))
+            .await
+            .expect("key arrived while decode queue was full")
+            .unwrap();
+        assert_eq!(key_buf, [0x04, 4, 0x00, 0x1E]);
+
+        let mut ptr_buf = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(2), srv_r.read_exact(&mut ptr_buf))
+            .await
+            .expect("pointer arrived while decode queue was full")
+            .unwrap();
+        assert_eq!(ptr_buf[0], 0x04);
+        assert_eq!(ptr_buf[1], 9);
+
+        // Advance virtual time well past DEAD_AFTER (90s > 60s): liveness MUST treat busy queue as busy!
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !cli_task.is_finished(),
+            "busy decode queue must never trigger ConnectionLost"
+        );
+        tokio::time::resume();
+
+        // Release decode worker gate -> all 10 queued frames drain and get acknowledged with non-zero queue depth first!
+        {
+            let mut paused = gate_ctl.0.lock().unwrap();
+            *paused = GfxGateState::Run;
+            gate_ctl.1.notify_all();
+        }
+        let mut saw_nonzero_depth = false;
+        let mut acked_ids = Vec::new();
+        for _ in 0..10 {
+            let (cmd, id, ack) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+            assert_eq!((cmd, id), (dvc::DYNVC_CMD_DATA, 7));
+            assert_eq!(
+                u16::from_le_bytes([ack[0], ack[1]]),
+                gfx::wire::CMDID_FRAMEACKNOWLEDGE
+            );
+            let qdepth = u32::from_le_bytes(ack[8..12].try_into().unwrap());
+            let fid = u32::from_le_bytes(ack[12..16].try_into().unwrap());
+            if qdepth > 0 {
+                saw_nonzero_depth = true;
+            }
+            acked_ids.push(fid);
+        }
+        assert!(
+            saw_nonzero_depth,
+            "FrameAcknowledge must report real non-zero queue depth while backlog drains"
+        );
+        assert_eq!(acked_ids, (2..=11u32).collect::<Vec<_>>());
+
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let res = tokio::time::timeout(Duration::from_secs(2), cli_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(res.is_ok(), "{res:?}");
+    }
+
+    fn build_deactivate_all_pdu(share_id: u32) -> Vec<u8> {
+        let mut deact = Vec::new();
+        deact.extend_from_slice(&14u16.to_le_bytes());
+        deact.extend_from_slice(&(PDUTYPE_DEACTIVATEALLPDU | 0x0010).to_le_bytes());
+        deact.extend_from_slice(&1002u16.to_le_bytes());
+        deact.extend_from_slice(&share_id.to_le_bytes());
+        deact.extend_from_slice(&4u16.to_le_bytes());
+        deact.extend_from_slice(&[0u8; 2]);
+        deact
+    }
+
+    fn build_demand_active_with_dims(share_id: u32, width: u16, height: u16) -> Vec<u8> {
+        let mut bmp_cap = [0u8; 24];
+        bmp_cap[8..10].copy_from_slice(&width.to_le_bytes());
+        bmp_cap[10..12].copy_from_slice(&height.to_le_bytes());
+        let mut caps = Vec::new();
+        push_cap(&mut caps, 0x0002, &bmp_cap);
+        let da_len = 26 + caps.len();
+        let mut da = Vec::with_capacity(da_len);
+        da.extend_from_slice(&(da_len as u16).to_le_bytes());
+        da.extend_from_slice(&(PDUTYPE_DEMANDACTIVEPDU | 0x0010).to_le_bytes());
+        da.extend_from_slice(&1002u16.to_le_bytes());
+        da.extend_from_slice(&share_id.to_le_bytes());
+        da.extend_from_slice(&4u16.to_le_bytes());
+        da.extend_from_slice(&((4 + caps.len()) as u16).to_le_bytes());
+        da.extend_from_slice(b"RDP\0");
+        da.extend_from_slice(&1u16.to_le_bytes());
+        da.extend_from_slice(&0u16.to_le_bytes());
+        da.extend_from_slice(&caps);
+        da.extend_from_slice(&0u32.to_le_bytes());
+        da
+    }
+
+    #[tokio::test]
+    async fn gfx_worker_exit_in_main_loop_returns_protocol_error_promptly() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let gate: GfxDecodeGate = Arc::new((Mutex::new(GfxGateState::Run), Condvar::new()));
+        let gate_ctl = Arc::clone(&gate);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport_inner(
+                cfg,
+                PROTOCOL_SSL,
+                BufReader::new(cli_r),
+                cli_w,
+                fb,
+                cmd_rx,
+                ev_tx,
+                Some(gate),
+            )
+            .await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        // Force the worker thread to exit without sending a reply once woken.
+        *gate_ctl.0.lock().unwrap() = GfxGateState::Exit;
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+
+        let res = tokio::time::timeout(Duration::from_secs(2), cli_task)
+            .await
+            .expect("main loop must exit promptly when worker terminates instead of busy-spinning")
+            .unwrap();
+        match res {
+            Err(RemoteDesktopError::Protocol(msg)) => {
+                assert!(msg.contains("terminated unexpectedly"), "unexpected: {msg}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn gfx_worker_exit_during_reactivation_returns_protocol_error_promptly() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let gate: GfxDecodeGate = Arc::new((Mutex::new(GfxGateState::Run), Condvar::new()));
+        let gate_ctl = Arc::clone(&gate);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport_inner(
+                cfg,
+                PROTOCOL_SSL,
+                BufReader::new(cli_r),
+                cli_w,
+                fb,
+                cmd_rx,
+                ev_tx,
+                Some(gate),
+            )
+            .await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CREATE_RSP
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CapsAdvertise
+
+        // Enter Deactivation-Reactivation loop, then trigger unexpected worker termination.
+        srv_w
+            .write_all(&wrap_mcs_send_data_ind(&build_deactivate_all_pdu(1)))
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        *gate_ctl.0.lock().unwrap() = GfxGateState::Exit;
+        let msg = build_gfx_reset_pdu(32, 24);
+        send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &msg).await;
+
+        let res = tokio::time::timeout(Duration::from_secs(2), cli_task)
+            .await
+            .expect(
+                "reactivation loop must exit promptly when worker terminates instead of busy-spinning",
+            )
+            .unwrap();
+        match res {
+            Err(RemoteDesktopError::Protocol(msg)) => {
+                assert!(msg.contains("terminated unexpectedly"), "unexpected: {msg}");
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn gfx_resized_during_reactivation_defers_display_control_layout_until_demand_active() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        // 1. Open DisplayControl DVC (chan 4) and send DISPLAYCONTROL_CAPS_PDU.
+        send_dvc_create(&mut srv_w, DVC_SVC, 4, DISPLAY_CONTROL_DVC_NAME).await;
+        let (c_dc, id_dc, _) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c_dc, id_dc), (dvc::DYNVC_CMD_CREATE, 4));
+        let mut caps_pdu = Vec::with_capacity(20);
+        caps_pdu.extend_from_slice(&5u32.to_le_bytes()); // DISPLAYCONTROL_PDU_TYPE_CAPS
+        caps_pdu.extend_from_slice(&20u32.to_le_bytes());
+        caps_pdu.extend_from_slice(&1u32.to_le_bytes()); // maxNumMonitors
+        caps_pdu.extend_from_slice(&4096u32.to_le_bytes());
+        caps_pdu.extend_from_slice(&4096u32.to_le_bytes());
+        for chunk in DvcMux::encode_send(4, &caps_pdu) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(DVC_SVC, &chunk))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+        let sup_ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sup_ev, RemoteDesktopEvent::DynamicResizeSupported(true));
+
+        // 2. Open Graphics DVC (chan 7).
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CREATE_RSP
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CapsAdvertise
+
+        // 3. Server sends DeactivateAll -> client enters handle_deactivation_reactivation.
+        srv_w
+            .write_all(&wrap_mcs_send_data_ind(&build_deactivate_all_pdu(1)))
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 4. User queues a resize request while deactivated.
+        cmd_tx
+            .send(RemoteDesktopCommand::RequestResize {
+                width: 800,
+                height: 600,
+                id: 99,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 5. Server sends ResetGraphics(640, 480) over Graphics DVC while still deactivated.
+        send_gfx_dvc_msg(&mut srv_w, DVC_SVC, 7, &build_gfx_reset_pdu(640, 480)).await;
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            RemoteDesktopEvent::Resized {
+                width: 640,
+                height: 480
+            }
+        );
+
+        // Must NOT send DISPLAYCONTROL_MONITOR_LAYOUT_PDU while deactivated!
+        let mid_pdu = tokio::time::timeout(Duration::from_millis(120), read_pdu(&mut srv_r)).await;
+        assert!(
+            mid_pdu.is_err(),
+            "must not send DISPLAYCONTROL_MONITOR_LAYOUT_PDU mid-reactivation: {mid_pdu:?}"
+        );
+
+        // 6. Now complete DemandActive(640, 480) -> queued pending_resize (800x600) must fire NOW!
+        serve_activation(
+            &mut srv_r,
+            &mut srv_w,
+            &build_demand_active_with_dims(2, 640, 480),
+        )
+        .await
+        .unwrap();
+
+        let (cmd, dvc_id, body) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((cmd, dvc_id), (dvc::DYNVC_CMD_DATA, 4));
+        assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 2); // MONITOR_LAYOUT
+        assert_eq!(u32::from_le_bytes(body[28..32].try_into().unwrap()), 800);
+        assert_eq!(u32::from_le_bytes(body[32..36].try_into().unwrap()), 600);
+
+        let outcome_ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome_ev,
+            RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                id: 99,
+                asked: (800, 600),
+                result: ResizeResult::Sent { size: (800, 600) },
+            })
+        );
+
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+    }
+
+    #[tokio::test]
+    async fn demand_active_preserves_already_composited_gfx_frame_at_new_size() {
+        let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, mut cli_w) = tokio::io::split(cli_stream);
+
+        // Simulate the exact race: GFX worker already resized `fb` to (32, 24) and composited
+        // non-black pixels, while `last_reported_size` is still (16, 16) when DemandActive arrives.
+        let fb = Arc::new(Mutex::new(Framebuffer::new(32, 24).unwrap()));
+        {
+            let mut g = fb.lock().unwrap();
+            let rect = g.validate_rect(0, 0, 32, 24).unwrap();
+            let fill: Vec<u8> = (0..32 * 24)
+                .flat_map(|_| [0x11u8, 0x22, 0x33, 0xFF])
+                .collect();
+            g.write_bgra_rect(rect, &fill).unwrap();
+        }
+        let fb_check = Arc::clone(&fb);
+
+        let static_channels = HashMap::new();
+        let mut cur_w = 16u16;
+        let mut cur_h = 16u16;
+        let mut last_reported_size = (16u16, 16u16);
+        let mut view_only = false;
+        let mut cliprdr = CliprdrState::new(false);
+        let mut dvc_mux = DvcMux::new();
+        let display_control = Arc::new(Mutex::new(DisplayControl::new(16, 16)));
+        let mut gfx_worker: Option<GfxDecodeWorker> = None;
+        let (mut cli_r, heard) = super::super::liveness::LiveReader::new(BufReader::new(cli_r));
+        let mut pdu_reader = PduReader::new();
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+
+        let srv_task = tokio::spawn(async move {
+            let mut srv_r = BufReader::new(srv_r);
+            serve_activation(
+                &mut srv_r,
+                &mut srv_w,
+                &build_demand_active_with_dims(2, 32, 24),
+            )
+            .await
+            .unwrap();
+        });
+
+        let outcome = handle_deactivation_reactivation(
+            Duration::from_secs(3),
+            1006,
+            1003,
+            &static_channels,
+            None,
+            &mut cur_w,
+            &mut cur_h,
+            &mut last_reported_size,
+            &mut view_only,
+            &mut cliprdr,
+            &mut dvc_mux,
+            &display_control,
+            &mut gfx_worker,
+            &heard,
+            &mut pdu_reader,
+            &mut cli_r,
+            &mut cli_w,
+            &fb,
+            &mut cmd_rx,
+            &ev_tx,
+        )
+        .await
+        .unwrap();
+        srv_task.await.unwrap();
+
+        assert!(matches!(
+            outcome,
+            ReactivateOutcome::Active {
+                width: 32,
+                height: 24,
+                ..
+            }
+        ));
+        assert_eq!(last_reported_size, (32, 24));
+        assert_eq!(
+            ev_rx.recv().await,
+            Some(RemoteDesktopEvent::Resized {
+                width: 32,
+                height: 24
+            })
+        );
+        // Composited GFX pixels MUST NOT have been wiped to black!
+        assert_eq!(
+            fb_check.lock().unwrap().pixel_bgra(10, 10),
+            Some([0x11, 0x22, 0x33, 0xFF])
+        );
+    }
+
+    #[test]
+    fn classic_compressed_32bpp_planar_bitmap_refused_unless_allow_planar() {
+        // Encode a 4x4 solid RGB (R=0xEE, G=0x55, B=0x22) bitmap in RDP 6.0 planar format.
+        let mut enc = ironrdp_graphics::rdp6::BitmapStreamEncoder::new(4, 4);
+        let src_rgb: Vec<u8> = (0..16).flat_map(|_| [0xEEu8, 0x55, 0x22]).collect();
+        let mut planar_stream = vec![0u8; 512];
+        let planar_len = enc
+            .encode_bitmap::<ironrdp_graphics::rdp6::RgbChannels>(
+                &src_rgb,
+                &mut planar_stream,
+                true,
+            )
+            .unwrap();
+        planar_stream.truncate(planar_len);
+
+        let build_ts_update_bitmap = |left: u16, top: u16, flags: u16, payload: &[u8]| {
+            let mut upd = Vec::new();
+            upd.extend_from_slice(&1u16.to_le_bytes()); // numberRectangles = 1
+            upd.extend_from_slice(&left.to_le_bytes());
+            upd.extend_from_slice(&top.to_le_bytes());
+            upd.extend_from_slice(&(left + 3).to_le_bytes()); // right (inclusive)
+            upd.extend_from_slice(&(top + 3).to_le_bytes()); // bottom (inclusive)
+            upd.extend_from_slice(&4u16.to_le_bytes()); // width
+            upd.extend_from_slice(&4u16.to_le_bytes()); // height
+            upd.extend_from_slice(&32u16.to_le_bytes()); // bitsPerPixel = 32
+            upd.extend_from_slice(&flags.to_le_bytes());
+            upd.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            upd.extend_from_slice(payload);
+            upd
+        };
+
+        // Case A: NO_BITMAP_COMPRESSION_HDR set (raw planar payload).
+        let upd_no_hdr = build_ts_update_bitmap(
+            0,
+            0,
+            BITMAP_COMPRESSION | NO_BITMAP_COMPRESSION_HDR,
+            &planar_stream,
+        );
+        // Case B: NO_BITMAP_COMPRESSION_HDR clear (8-byte TS_CD_HEADER prefix + planar payload).
+        let mut with_cd_hdr = Vec::with_capacity(8 + planar_stream.len());
+        with_cd_hdr.extend_from_slice(&0u16.to_le_bytes()); // cbCompFirstRowSize
+        with_cd_hdr.extend_from_slice(&(planar_stream.len() as u16).to_le_bytes()); // cbCompMainBodySize
+        with_cd_hdr.extend_from_slice(&16u16.to_le_bytes()); // cbScanWidth
+        with_cd_hdr.extend_from_slice(&64u16.to_le_bytes()); // cbUncompressedSize
+        with_cd_hdr.extend_from_slice(&planar_stream);
+        let upd_with_hdr = build_ts_update_bitmap(4, 4, BITMAP_COMPRESSION, &with_cd_hdr);
+
+        // Case C: truncated TS_CD_HEADER (< 8 bytes).
+        let upd_short_hdr = build_ts_update_bitmap(0, 0, BITMAP_COMPRESSION, &[0u8; 4]);
+
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+
+        // With allow_planar = false (default `apply_bitmap_update`), compressed 32bpp is refused.
+        let err_a = apply_bitmap_update(&upd_no_hdr, &fb).unwrap_err();
+        assert!(err_a.to_string().contains("planar"), "{err_a}");
+        let err_b = apply_bitmap_update(&upd_with_hdr, &fb).unwrap_err();
+        assert!(err_b.to_string().contains("planar"), "{err_b}");
+
+        // With allow_planar = true, both variants decode accurately to BGRA [0x22, 0x55, 0xEE, 0xFF].
+        apply_bitmap_update_with_planar(&upd_no_hdr, &fb, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fb.lock().unwrap().pixel_bgra(1, 1),
+            Some([0x22, 0x55, 0xEE, 0xFF])
+        );
+
+        apply_bitmap_update_with_planar(&upd_with_hdr, &fb, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fb.lock().unwrap().pixel_bgra(5, 5),
+            Some([0x22, 0x55, 0xEE, 0xFF])
+        );
+
+        // Truncated TS_CD_HEADER is rejected cleanly.
+        assert!(apply_bitmap_update_with_planar(&upd_short_hdr, &fb, true).is_err());
+
+        // FastPathReassembler respects allow_planar flag too.
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let mut fp_body = Vec::new();
+        fp_body.extend_from_slice(&UPDATETYPE_BITMAP.to_le_bytes());
+        fp_body.extend_from_slice(&upd_no_hdr);
+        let mut fp_pkt = Vec::new();
+        fp_pkt.push(FASTPATH_UPDATETYPE_BITMAP); // SINGLE, uncompressed
+        fp_pkt.extend_from_slice(&(fp_body.len() as u16).to_le_bytes());
+        fp_pkt.extend_from_slice(&fp_body);
+
+        let fb2 = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let mut fp_off = FastPathReassembler::new();
+        assert!(fp_off.process_payload(&fp_pkt, &fb2, &ev_tx).is_err());
+        let mut fp_on = FastPathReassembler::with_planar(true);
+        fp_on.process_payload(&fp_pkt, &fb2, &ev_tx).unwrap();
+        assert_eq!(
+            fb2.lock().unwrap().pixel_bgra(2, 2),
+            Some([0x22, 0x55, 0xEE, 0xFF])
+        );
+    }
+
+    #[tokio::test]
+    async fn gfx_stale_generation_send_pdu_is_dropped_after_channel_reopen() {
+        const DVC_SVC: u16 = 1005;
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let gate: GfxDecodeGate = Arc::new((Mutex::new(GfxGateState::Run), Condvar::new()));
+        let gate_ctl = Arc::clone(&gate);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            gfx: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport_inner(
+                cfg,
+                PROTOCOL_SSL,
+                BufReader::new(cli_r),
+                cli_w,
+                fb,
+                cmd_rx,
+                ev_tx,
+                Some(gate),
+            )
+            .await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(&mut srv_r, &mut srv_w, &[DVC_SVC], &[1006, 1003, DVC_SVC])
+            .await
+            .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        // Open Graphics DVC on channel 7 (generation 1) and process frame 1.
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CREATE_RSP
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // CapsAdvertise
+        send_gfx_dvc_msg(
+            &mut srv_w,
+            DVC_SVC,
+            7,
+            &build_gfx_setup_and_solid_frame(1, 16, 16, [1, 2, 3, 255], true),
+        )
+        .await;
+        let _ = read_client_dvc(&mut srv_r, DVC_SVC).await; // FrameAck(1)
+
+        // Pause worker, send frame 2 on generation 1.
+        *gate_ctl.0.lock().unwrap() = GfxGateState::Pause;
+        send_gfx_dvc_msg(
+            &mut srv_w,
+            DVC_SVC,
+            7,
+            &build_gfx_setup_and_solid_frame(2, 16, 16, [4, 5, 6, 255], false),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Close channel 7 (generation 2) and reopen channel 7 with the SAME id (generation 3).
+        let close_req = [dvc::DYNVC_CMD_CLOSE << 4, 7];
+        for chunk in cliprdr::chunk_svc_pdu(&close_req, 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(DVC_SVC, &chunk))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+        let (c_close, id_close, _) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c_close, id_close), (dvc::DYNVC_CMD_CLOSE, 7));
+
+        send_dvc_create(&mut srv_w, DVC_SVC, 7, GFX_DVC_NAME).await;
+        let (c_open, id_open, _) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c_open, id_open), (dvc::DYNVC_CMD_CREATE, 7));
+        let (c_caps, id_caps, caps_adv) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c_caps, id_caps), (dvc::DYNVC_CMD_DATA, 7));
+        assert_eq!(
+            u16::from_le_bytes([caps_adv[0], caps_adv[1]]),
+            gfx::wire::CMDID_CAPSADVERTISE
+        );
+
+        // Unpause worker: stale frame 2 (gen 1) finishes decoding, then Reset runs, then frame 3 (gen 3).
+        {
+            let mut st = gate_ctl.0.lock().unwrap();
+            *st = GfxGateState::Run;
+            gate_ctl.1.notify_all();
+        }
+        send_gfx_dvc_msg(
+            &mut srv_w,
+            DVC_SVC,
+            7,
+            &build_gfx_setup_and_solid_frame(3, 16, 16, [7, 8, 9, 255], true),
+        )
+        .await;
+
+        // Next DVC DATA PDU from the client MUST be FrameAck(3) — stale FrameAck(2) was dropped!
+        let (c_ack, id_ack, ack) = read_client_dvc(&mut srv_r, DVC_SVC).await;
+        assert_eq!((c_ack, id_ack), (dvc::DYNVC_CMD_DATA, 7));
+        assert_eq!(
+            u16::from_le_bytes([ack[0], ack[1]]),
+            gfx::wire::CMDID_FRAMEACKNOWLEDGE
+        );
+        let ack_fid = u32::from_le_bytes(ack[12..16].try_into().unwrap());
+        assert_eq!(
+            ack_fid, 3,
+            "stale FrameAck from closed generation must be dropped"
+        );
+
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+    }
+
+    #[test]
+    fn gfx_queue_queued_bytes_for_ack_includes_pending_overflow() {
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let gate: GfxDecodeGate = Arc::new((Mutex::new(GfxGateState::Pause), Condvar::new()));
+        let (mut worker, mut handler) =
+            GfxDecodeWorker::spawn(16, 16, fb, Some(Arc::clone(&gate))).expect("spawn gfx worker");
+
+        // Push first item and wait for worker thread to pop it and pause at gate.
+        handler.on_message(&[0u8; 100]).unwrap();
+        worker.flush_pending();
+        for _ in 0..50 {
+            if worker.queue.queued_bytes_for_ack() == 0 && worker.is_busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(worker.queue.queued_bytes_for_ack(), 0);
+
+        // Fill the 8 bounded queue slots with 100-byte messages (800 bytes queued).
+        for _ in 0..MAX_GFX_QUEUE_MESSAGES {
+            handler.on_message(&[0u8; 100]).unwrap();
+        }
+        // Push one more 500-byte message that spills into `pending_overflow`.
+        handler.on_message(&[0u8; 500]).unwrap();
+        worker.flush_pending();
+
+        assert!(worker.pending_overflow.is_some());
+        assert_eq!(
+            worker.queue.queued_bytes_for_ack(),
+            (MAX_GFX_QUEUE_MESSAGES * 100 + 500) as u32
         );
     }
 }

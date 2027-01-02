@@ -132,6 +132,7 @@ pub struct FormModel {
     pub rdp_security_mode: RdpSecurityMode,
     pub rdp_clipboard_mode: RdpClipboardMode,
     pub rdp_dynamic_resize: bool,
+    pub rdp_gfx: Option<bool>,
     pub vnc_quality: nekoterm_core::remote_desktop::VncQuality,
     pub vnc_dynamic_resize: bool,
     pub rd_view_only: bool,
@@ -421,6 +422,7 @@ impl FormModel {
             rdp_security_mode: RdpSecurityMode::Auto,
             rdp_clipboard_mode: RdpClipboardMode::Off,
             rdp_dynamic_resize: true,
+            rdp_gfx: None,
             vnc_quality: nekoterm_core::remote_desktop::VncQuality::High,
             vnc_dynamic_resize: false,
             rd_view_only: false,
@@ -603,6 +605,7 @@ impl FormModel {
                 m.rdp_security_mode = r.security_mode;
                 m.rdp_clipboard_mode = r.clipboard_mode;
                 m.rdp_dynamic_resize = r.dynamic_resize;
+                m.rdp_gfx = r.gfx;
                 m.rd_view_only = r.view_only;
                 m.rd_scale_to_fit = r.scale_to_fit;
             }
@@ -799,6 +802,7 @@ impl FormModel {
                 r.security_mode = self.rdp_security_mode;
                 r.clipboard_mode = self.rdp_clipboard_mode;
                 r.dynamic_resize = self.rdp_dynamic_resize;
+                r.gfx = self.rdp_gfx;
                 r.view_only = self.rd_view_only;
                 r.scale_to_fit = self.rd_scale_to_fit;
                 b.session = Session::Rdp(r);
@@ -2771,6 +2775,47 @@ mod tests {
             }
             assert_eq!(FormModel::from_bookmark(&b).vnc_quality, VncQuality::High);
         }
+    }
+
+    #[test]
+    fn rdp_form_round_trips_gfx_option_and_tracks_dirty() {
+        use crate::remote_desktop_view::DEFAULT_RDP_GFX;
+
+        let rdp = Bookmark::rdp("win", "win.example", "alice");
+        let orig = FormModel::from_bookmark(&rdp);
+        assert_eq!(orig.rdp_gfx, None);
+
+        // Saving untouched keeps gfx as None and omits the key from JSON.
+        let mut saved = rdp.clone();
+        orig.apply_to(&mut saved);
+        assert!(matches!(&saved.session, Session::Rdp(r) if r.gfx.is_none()));
+        let json = serde_json::to_value(&saved.session).unwrap();
+        assert!(json.get("gfx").is_none(), "{json}");
+        assert!(!orig.differs_from(&FormModel::from_bookmark(&saved)));
+
+        // First toggle from None sets Some(!DEFAULT_RDP_GFX) (Some(true)) and marks dirty.
+        let mut m = orig.clone();
+        m.rdp_gfx = Some(!m.rdp_gfx.unwrap_or(DEFAULT_RDP_GFX));
+        assert_eq!(m.rdp_gfx, Some(!DEFAULT_RDP_GFX));
+        assert!(m.differs_from(&orig));
+        let mut b_on = rdp.clone();
+        m.apply_to(&mut b_on);
+        assert!(matches!(&b_on.session, Session::Rdp(r) if r.gfx == Some(!DEFAULT_RDP_GFX)));
+        let reloaded_on = FormModel::from_bookmark(&b_on);
+        assert_eq!(reloaded_on.rdp_gfx, Some(!DEFAULT_RDP_GFX));
+
+        // Second toggle explicitly persists Some(DEFAULT_RDP_GFX) (Some(false)), still differing
+        // from an untouched None bookmark so a future default change does not override the choice.
+        m.rdp_gfx = Some(!m.rdp_gfx.unwrap_or(DEFAULT_RDP_GFX));
+        assert_eq!(m.rdp_gfx, Some(DEFAULT_RDP_GFX));
+        assert!(m.differs_from(&orig));
+        assert!(m.differs_from(&reloaded_on));
+        let mut b_off = rdp.clone();
+        m.apply_to(&mut b_off);
+        assert!(matches!(&b_off.session, Session::Rdp(r) if r.gfx == Some(DEFAULT_RDP_GFX)));
+        let reloaded_off = FormModel::from_bookmark(&b_off);
+        assert_eq!(reloaded_off.rdp_gfx, Some(DEFAULT_RDP_GFX));
+        assert!(!m.differs_from(&reloaded_off));
     }
 
     #[test]
