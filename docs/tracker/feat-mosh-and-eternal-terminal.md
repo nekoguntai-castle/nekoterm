@@ -6,7 +6,7 @@
 - Started: 2027-01-02
 - Replaces: new
 - Follows: none
-- PR: pending
+- PR: #498
 
 Terminal sessions that survive sleep, a changed network and a lost connection, with the unmodified
 `mosh-server` and Eternal Terminal server. Both clients are built in, so that they work on Windows.
