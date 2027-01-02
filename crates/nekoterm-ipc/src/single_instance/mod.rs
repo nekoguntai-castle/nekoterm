@@ -761,6 +761,7 @@ mod tests {
     #[test]
     fn requests_round_trip_through_ssh_args() {
         let a = SshArgs {
+            transport: Default::default(),
             target: "h".into(),
             port: Some(2),
             user: Some("u".into()),
