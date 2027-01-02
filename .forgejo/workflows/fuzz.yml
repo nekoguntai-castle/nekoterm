@@ -48,6 +48,8 @@ jobs:
           - vnc_session
           - rdp_decoders
           - rdp_gfx
+          - rdp_rdpsnd
+          - clipboard_dib
           - inband_machine
           - remote_names
           - files_names

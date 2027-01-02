@@ -131,6 +131,8 @@ pub struct FormModel {
     pub rdp_tls_accept_self_signed: bool,
     pub rdp_security_mode: RdpSecurityMode,
     pub rdp_clipboard_mode: RdpClipboardMode,
+    pub rdp_clipboard_images: bool,
+    pub rdp_play_sound: bool,
     pub rdp_dynamic_resize: bool,
     pub rdp_gfx: Option<bool>,
     pub vnc_quality: nekoterm_core::remote_desktop::VncQuality,
@@ -421,6 +423,8 @@ impl FormModel {
             rdp_tls_accept_self_signed: false,
             rdp_security_mode: RdpSecurityMode::Auto,
             rdp_clipboard_mode: RdpClipboardMode::Off,
+            rdp_clipboard_images: false,
+            rdp_play_sound: false,
             rdp_dynamic_resize: true,
             rdp_gfx: None,
             vnc_quality: nekoterm_core::remote_desktop::VncQuality::High,
@@ -604,6 +608,9 @@ impl FormModel {
                 m.rdp_tls_accept_self_signed = r.tls_accept_self_signed;
                 m.rdp_security_mode = r.security_mode;
                 m.rdp_clipboard_mode = r.clipboard_mode;
+                m.rdp_clipboard_images =
+                    r.clipboard_mode != RdpClipboardMode::Off && r.clipboard_images;
+                m.rdp_play_sound = r.play_sound;
                 m.rdp_dynamic_resize = r.dynamic_resize;
                 m.rdp_gfx = r.gfx;
                 m.rd_view_only = r.view_only;
@@ -801,6 +808,9 @@ impl FormModel {
                 r.tls_accept_self_signed = self.rdp_tls_accept_self_signed;
                 r.security_mode = self.rdp_security_mode;
                 r.clipboard_mode = self.rdp_clipboard_mode;
+                r.clipboard_images =
+                    self.rdp_clipboard_mode != RdpClipboardMode::Off && self.rdp_clipboard_images;
+                r.play_sound = self.rdp_play_sound;
                 r.dynamic_resize = self.rdp_dynamic_resize;
                 r.gfx = self.rdp_gfx;
                 r.view_only = self.rd_view_only;
@@ -2816,6 +2826,56 @@ mod tests {
         let reloaded_off = FormModel::from_bookmark(&b_off);
         assert_eq!(reloaded_off.rdp_gfx, Some(DEFAULT_RDP_GFX));
         assert!(!m.differs_from(&reloaded_off));
+    }
+
+    #[test]
+    fn rdp_form_round_trips_play_sound_and_clipboard_images_and_tracks_dirty() {
+        let rdp = Bookmark::rdp("win", "win.example", "alice");
+        let orig = FormModel::from_bookmark(&rdp);
+        assert!(!orig.rdp_play_sound);
+        assert!(!orig.rdp_clipboard_images);
+
+        // Untouched bookmark omits both false defaults from JSON.
+        let mut untouched = rdp.clone();
+        orig.apply_to(&mut untouched);
+        let json = serde_json::to_value(&untouched.session).unwrap();
+        assert!(json.get("play_sound").is_none(), "{json}");
+        assert!(json.get("clipboard_images").is_none(), "{json}");
+        assert!(!orig.differs_from(&FormModel::from_bookmark(&untouched)));
+
+        // Enabling play_sound marks dirty and round-trips cleanly.
+        let mut m = orig.clone();
+        m.rdp_play_sound = true;
+        assert!(m.differs_from(&orig));
+        let mut b_sound = rdp.clone();
+        m.apply_to(&mut b_sound);
+        assert!(matches!(&b_sound.session, Session::Rdp(r) if r.play_sound));
+        let reloaded_sound = FormModel::from_bookmark(&b_sound);
+        assert!(reloaded_sound.rdp_play_sound);
+        assert!(!m.differs_from(&reloaded_sound));
+
+        // Enabling clipboard_images with Manual mode marks dirty and round-trips cleanly.
+        m.rdp_clipboard_mode = RdpClipboardMode::Manual;
+        m.rdp_clipboard_images = true;
+        assert!(m.differs_from(&reloaded_sound));
+        let mut b_img = rdp.clone();
+        m.apply_to(&mut b_img);
+        assert!(matches!(
+            &b_img.session,
+            Session::Rdp(r) if r.clipboard_mode == RdpClipboardMode::Manual && r.clipboard_images
+        ));
+        let reloaded_img = FormModel::from_bookmark(&b_img);
+        assert!(reloaded_img.rdp_clipboard_images);
+        assert!(!m.differs_from(&reloaded_img));
+
+        // Switching clipboard mode back to Off never persists a hidden clipboard_images: true.
+        m.rdp_clipboard_mode = RdpClipboardMode::Off;
+        let mut b_off = rdp.clone();
+        m.apply_to(&mut b_off);
+        assert!(matches!(
+            &b_off.session,
+            Session::Rdp(r) if r.clipboard_mode == RdpClipboardMode::Off && !r.clipboard_images
+        ));
     }
 
     #[test]

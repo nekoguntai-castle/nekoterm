@@ -1815,7 +1815,9 @@ mod tests {
                 | RemoteDesktopEvent::ResizeOutcome(_)
                 | RemoteDesktopEvent::UnicodeInputUnavailable
                 | RemoteDesktopEvent::ServerClipboardImageOffered
+                | RemoteDesktopEvent::ServerClipboardImageCleared
                 | RemoteDesktopEvent::ServerClipboardImage(_)
+                | RemoteDesktopEvent::ServerClipboardImageFailed
                 | RemoteDesktopEvent::GraphicsUnsupported { .. }
                 | RemoteDesktopEvent::FolderActivity { .. }
                 | RemoteDesktopEvent::FolderSharingStopped

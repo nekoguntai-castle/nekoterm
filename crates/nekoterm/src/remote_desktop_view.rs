@@ -64,6 +64,8 @@ pub struct RemoteDesktopPlan {
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
     pub gfx: bool,
+    pub play_sound: bool,
+    pub clipboard_images: bool,
     pub vnc_quality: VncQuality,
     /// What the control strip shows when a tab opens with this plan (the bookmark's settings).
     /// Read once, by `RemoteDesktopView::new`; a running tab keeps its own (`SessionToggles`).
@@ -89,6 +91,8 @@ impl std::fmt::Debug for RemoteDesktopPlan {
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
             .field("gfx", &self.gfx)
+            .field("play_sound", &self.play_sound)
+            .field("clipboard_images", &self.clipboard_images)
             .field("vnc_quality", &self.vnc_quality)
             .field("start_toggles", &self.start_toggles)
             .field("private", &self.private)
@@ -124,6 +128,8 @@ impl RemoteDesktopPlan {
                 StoreClipboardMode::Bidirectional => RdpClipboardMode::Bidirectional,
             },
             gfx: r.gfx.unwrap_or(DEFAULT_RDP_GFX),
+            play_sound: r.play_sound,
+            clipboard_images: r.clipboard_images,
             vnc_quality: VncQuality::High,
             start_toggles: SessionToggles {
                 auto_resize: r.dynamic_resize,
@@ -159,6 +165,8 @@ impl RemoteDesktopPlan {
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
             gfx: false,
+            play_sound: false,
+            clipboard_images: false,
             vnc_quality: VncQuality::parse_lenient(&v.quality),
             // VNC supports ExtendedDesktopSize auto-resize, off by default because resizing
             // changes the remote desktop for everyone connected.
@@ -581,6 +589,8 @@ fn rdp_target_changed(
         || prev.security_mode != next.security_mode
         || prev.clipboard_mode != next.clipboard_mode
         || prev.gfx != next.gfx
+        || prev.play_sound != next.play_sound
+        || prev.clipboard_images != next.clipboard_images
 }
 
 /// Where the password for the next start comes from. One value per tab, so Reconnect and Edit and
@@ -652,6 +662,7 @@ struct EditCarry {
     domain: Option<String>,
     tls_accept_self_signed: bool,
     clipboard_mode: RdpClipboardMode,
+    clipboard_images: bool,
 }
 
 impl EditCarry {
@@ -689,6 +700,8 @@ impl EditCarry {
             // It accepts ANY certificate, so it is bound to the host and port it was chosen for.
             tls_accept_self_signed: old.tls_accept_self_signed && !target_changed,
             clipboard_mode,
+            // Image sharing is dropped when redirecting a tab to a different host or port.
+            clipboard_images: old.clipboard_images && !target_changed,
         }
     }
 }
@@ -1100,6 +1113,12 @@ fn clip_sha256(text: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn clip_bytes_sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().into()
+}
+
 fn aligned_resize_target(vw: f32, vh: f32) -> Option<(u16, u16)> {
     if !vw.is_finite() || !vh.is_finite() || vw < 200.0 || vh < 200.0 {
         return None;
@@ -1176,6 +1195,8 @@ pub struct RemoteDesktopView {
     desktop_name: String,
     phase: Phase,
     session: Option<RemoteDesktopSession>,
+    /// Monotonic generation incremented whenever `session` is replaced or cleared.
+    session_gen: u64,
     session_password: Option<Zeroizing<String>>,
     /// The password is being looked up in an external password manager; dropping this cancels.
     ext_wait: Option<ExtWait>,
@@ -1197,6 +1218,29 @@ pub struct RemoteDesktopView {
     image_task: Option<Task<()>>,
     remote_clipboard: Option<String>,
     last_synced_clip_hash: Option<[u8; 32]>,
+    /// True once the remote RDP server announced an image on its clipboard (`ServerClipboardImageOffered`).
+    remote_image_offered: bool,
+    /// True while a user-initiated `RequestClipboardImage` is waiting for `ServerClipboardImage`.
+    remote_image_pending: bool,
+    /// Remote PNG held for "Save image as..." when Wayland data-control is unavailable.
+    remote_image_saveable: Option<Arc<[u8]>>,
+    /// SHA-256 of the last clipboard image synced to or from the remote clipboard (outbound dedup).
+    last_synced_image_hash: Option<[u8; 32]>,
+    /// Generation counter cancelling stale background inbound clipboard image writes.
+    clip_image_gen: u64,
+    _clip_image_task: Option<Task<()>>,
+    /// Generation counter cancelling stale background outbound clipboard image encodes.
+    clip_send_gen: u64,
+    _clip_send_task: Option<Task<()>>,
+    /// Tab-owned audio mute toggle (default unmuted; survives reconnects like `toggles`).
+    audio_muted: bool,
+    /// An audio mute change refused by a full command channel; retried until delivered or session end.
+    owed_audio_muted: Option<bool>,
+    _owed_audio_mute_task: Option<Task<()>>,
+    /// Listens for a one-time "audio unavailable" report from the session's audio sink.
+    _audio_notice_task: Option<Task<()>>,
+    #[cfg(test)]
+    test_image_clip_result: Option<Result<(), crate::image_clipboard::ImageClipboardError>>,
     /// The VNC paste hint was shown in this session (`vnc_paste_hint_due`).
     vnc_paste_told: bool,
     /// The control strip's toggles; owned by the tab, kept across restarts (`SessionToggles`).
@@ -1324,6 +1368,7 @@ impl RemoteDesktopView {
             desktop_name,
             phase: Phase::Connecting,
             session: None,
+            session_gen: 0,
             session_password: None,
             ext_wait: None,
             sent_from_manager: false,
@@ -1341,6 +1386,20 @@ impl RemoteDesktopView {
             image_task: None,
             remote_clipboard: None,
             last_synced_clip_hash: None,
+            remote_image_offered: false,
+            remote_image_pending: false,
+            remote_image_saveable: None,
+            last_synced_image_hash: None,
+            clip_image_gen: 0,
+            _clip_image_task: None,
+            clip_send_gen: 0,
+            _clip_send_task: None,
+            audio_muted: false,
+            owed_audio_muted: None,
+            _owed_audio_mute_task: None,
+            _audio_notice_task: None,
+            #[cfg(test)]
+            test_image_clip_result: None,
             vnc_paste_told: false,
             toggles,
             vnc_quality,
@@ -1486,7 +1545,8 @@ impl RemoteDesktopView {
     fn probe_then_prompt(&mut self, cx: &mut Context<Self>) {
         self.restart_guard.new_attempt();
         self.release_held_inputs();
-        self.session = None;
+        self.clear_session();
+        self.clear_clipboard_state();
         self.pending_pw_prompt = None;
         self.phase = Phase::Connecting;
         let (host, port) = (self.plan.host.clone(), self.plan.port);
@@ -1539,8 +1599,9 @@ impl RemoteDesktopView {
         };
         self.restart_guard.new_attempt();
         self.release_held_inputs();
-        self.session = None;
+        self.clear_session();
         self._poll_task = None;
+        self.clear_clipboard_state();
         self.pending_pw_prompt = None;
         self.down_state.reset_for(StartKind::RestartSame, None);
         self.phase = Phase::Connecting;
@@ -1713,10 +1774,37 @@ impl RemoteDesktopView {
         }
     }
 
+    /// Effective RDP clipboard image sharing: requires RDP, bookmark opt-in, and clipboard not Off.
+    /// Private tabs clamp `effective_clipboard_mode()` to Manual, keeping image sync manual-only.
+    fn effective_clipboard_images(&self) -> bool {
+        self.plan.protocol == RemoteDesktopProtocol::Rdp
+            && self.plan.clipboard_images
+            && self.effective_clipboard_mode() != RdpClipboardMode::Off
+    }
+
+    fn clear_session(&mut self) {
+        self.session = None;
+        self.session_gen = self.session_gen.wrapping_add(1);
+    }
+
     fn clear_clipboard_state(&mut self) {
         self.remote_clipboard = None;
         self.last_synced_clip_hash = None;
+        self.remote_image_offered = false;
+        self.remote_image_pending = false;
+        self.remote_image_saveable = None;
+        self.last_synced_image_hash = None;
+        self.clip_image_gen = self.clip_image_gen.wrapping_add(1);
+        self._clip_image_task = None;
+        self.clip_send_gen = self.clip_send_gen.wrapping_add(1);
+        self._clip_send_task = None;
         self.vnc_paste_told = false;
+    }
+
+    fn clear_audio_session_tasks(&mut self) {
+        self.owed_audio_muted = None;
+        self._owed_audio_mute_task = None;
+        self._audio_notice_task = None;
     }
 
     fn reset_resize_state(&mut self) {
@@ -1730,7 +1818,7 @@ impl RemoteDesktopView {
         self.toggles.auto_resize && !self.toggles.view_only && self.is_connected()
     }
 
-    fn on_pane_focus_in(&mut self, cx: &App) {
+    fn on_pane_focus_in(&mut self, cx: &mut Context<Self>) {
         if self.plan.protocol == RemoteDesktopProtocol::Rdp
             && self.effective_clipboard_mode() == RdpClipboardMode::Bidirectional
             && !self.plan.private
@@ -1742,7 +1830,7 @@ impl RemoteDesktopView {
     }
 
     /// True when the text went to a VNC server and holds characters Latin-1 cannot carry.
-    fn send_os_clipboard_to_remote(&mut self, cx: &App, force: bool) -> bool {
+    fn send_os_clipboard_to_remote(&mut self, cx: &mut Context<Self>, force: bool) -> bool {
         if !self.is_connected() || self.toggles.view_only {
             return false;
         }
@@ -1751,11 +1839,52 @@ impl RemoteDesktopView {
         {
             return false;
         }
-        let Some(text) = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .filter(|t| !t.is_empty())
-        else {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        if self.effective_clipboard_images()
+            && let Some(raw_hash) = crate::image_clipboard::gpui_clipboard_image_raw_hash(&item)
+        {
+            if !force && self.last_synced_image_hash == Some(raw_hash) {
+                return false;
+            }
+            self.last_synced_image_hash = Some(raw_hash);
+            self.remote_image_offered = false;
+            self.remote_image_pending = false;
+            self.clip_send_gen = self.clip_send_gen.wrapping_add(1);
+            let send_gen = self.clip_send_gen;
+            let session_gen = self.session_gen;
+            cx.notify();
+            self._clip_send_task = Some(cx.spawn(async move |this, cx| {
+                let encoded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::image_clipboard::read_gpui_clipboard_image_as_png(&item)
+                    })
+                    .await;
+                let Some(png) = encoded else {
+                    return;
+                };
+                let _ = this.update(cx, |view, cx| {
+                    if view.clip_send_gen != send_gen
+                        || view.session_gen != session_gen
+                        || !view.is_connected()
+                        || view.toggles.view_only
+                        || !view.effective_clipboard_images()
+                    {
+                        return;
+                    }
+                    if let Some(sess) = &view.session {
+                        view.remote_image_offered = false;
+                        view.remote_image_pending = false;
+                        sess.try_send(RemoteDesktopCommand::ClientClipboardImage(png));
+                        cx.notify();
+                    }
+                });
+            }));
+            return false;
+        }
+        let Some(text) = item.text().filter(|t| !t.is_empty()) else {
             return false;
         };
         let hash = clip_sha256(&text);
@@ -1765,6 +1894,13 @@ impl RemoteDesktopView {
         self.last_synced_clip_hash = Some(hash);
         let lossy = self.plan.protocol == RemoteDesktopProtocol::Vnc && vnc_clipboard_lossy(&text);
         if let Some(sess) = &self.session {
+            if self.plan.protocol == RemoteDesktopProtocol::Rdp {
+                self.remote_image_offered = false;
+                self.remote_image_pending = false;
+                self.clip_send_gen = self.clip_send_gen.wrapping_add(1);
+                self._clip_send_task = None;
+                cx.notify();
+            }
             sess.try_send(RemoteDesktopCommand::ClientClipboard(text));
         }
         lossy
@@ -1918,11 +2054,12 @@ impl RemoteDesktopView {
     /// Release GPU texture handles cleanly when closing or detaching this pane.
     pub fn teardown(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.release_held_inputs();
-        self.session = None;
+        self.clear_session();
         self.ext_wait = None;
         self._poll_task = None;
         self.owed_vnc_quality = None;
         self._owed_quality_task = None;
+        self.clear_audio_session_tasks();
         self.reset_resize_state();
         self.cancel_image_pipeline();
         self.buttons_held = 0;
@@ -2045,10 +2182,11 @@ impl RemoteDesktopView {
     ) {
         self.restart_guard.new_attempt();
         self.release_held_inputs();
-        self.session = None;
+        self.clear_session();
         self._poll_task = None;
         self.owed_vnc_quality = None;
         self._owed_quality_task = None;
+        self.clear_audio_session_tasks();
         self.reset_resize_state();
         self.clear_clipboard_state();
         self.pending_pw_prompt = None;
@@ -2210,10 +2348,11 @@ impl RemoteDesktopView {
         self.pin_status = None;
         self.security = None;
         self.release_held_inputs();
-        self.session = None;
+        self.clear_session();
         self._poll_task = None;
         self.owed_vnc_quality = None;
         self._owed_quality_task = None;
+        self.clear_audio_session_tasks();
         self.reset_resize_state();
         self.clear_clipboard_state();
         self.pending_pw_prompt = None;
@@ -2243,6 +2382,27 @@ impl RemoteDesktopView {
                 .and_then(|l| l.with(|s| Zeroizing::new(s.as_str().to_string())))
         });
 
+        let want_audio = self.plan.protocol == RemoteDesktopProtocol::Rdp && self.plan.play_sound;
+        let (audio_sink, audio_unavail_rx): (
+            Option<Arc<dyn nekoterm_core::remote_desktop::AudioSink>>,
+            Option<futures::channel::oneshot::Receiver<String>>,
+        ) = if want_audio {
+            #[cfg(test)]
+            {
+                (Some(crate::audio::open_noop_sink()), None)
+            }
+            #[cfg(not(test))]
+            {
+                let (tx, rx) = futures::channel::oneshot::channel::<String>();
+                let sink = crate::audio::open_sink(move |reason| {
+                    let _ = tx.send(reason);
+                });
+                (Some(sink), Some(rx))
+            }
+        } else {
+            (None, None)
+        };
+
         let cfg = RemoteDesktopConfig {
             protocol: self.plan.protocol,
             host: self.plan.host.clone(),
@@ -2260,8 +2420,8 @@ impl RemoteDesktopView {
             security_mode: self.plan.security_mode,
             clipboard_mode: self.effective_clipboard_mode(),
             gfx: self.plan.gfx,
-            audio: None,
-            clipboard_images: false,
+            audio: audio_sink,
+            clipboard_images: self.effective_clipboard_images(),
             vnc_quality: self.vnc_quality,
         };
 
@@ -2276,6 +2436,21 @@ impl RemoteDesktopView {
         };
 
         self.session = Some(session);
+        self.session_gen = self.session_gen.wrapping_add(1);
+        if want_audio && self.audio_muted {
+            self.send_or_owe_audio_mute(true, cx);
+        }
+        if let Some(rx) = audio_unavail_rx {
+            self._audio_notice_task = Some(cx.spawn(async move |this, cx| {
+                if let Ok(reason) = rx.await {
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                            "Remote audio unavailable: {reason}"
+                        )));
+                    });
+                }
+            }));
+        }
         #[cfg(feature = "test-hooks")]
         {
             self.rd_frame_logged = false;
@@ -2362,6 +2537,12 @@ impl RemoteDesktopView {
                         crate::ui::display::title_text(&desktop_name, self.plan.protocol.label());
                 }
                 self.phase = Phase::Connected;
+                if self.plan.protocol == RemoteDesktopProtocol::Rdp
+                    && self.plan.play_sound
+                    && self.audio_muted
+                {
+                    self.send_or_owe_audio_mute(true, cx);
+                }
                 #[cfg(feature = "test-hooks")]
                 {
                     self.rd_frame_logged = false;
@@ -2488,6 +2669,7 @@ impl RemoteDesktopView {
                 {
                     return (true, false);
                 }
+                let was_image_pending = std::mem::replace(&mut self.remote_image_pending, false);
                 let clean = nekoterm_core::remote_desktop::sanitize_clipboard(&text);
                 if !clean.is_empty() {
                     let hash = clip_sha256(&clean);
@@ -2501,14 +2683,17 @@ impl RemoteDesktopView {
                         cx.write_to_clipboard(ClipboardItem::new_string(clean));
                     }
                     cx.notify();
+                } else if was_image_pending {
+                    cx.notify();
                 }
                 (true, false)
             }
             CoreEvent::GraphicsUnsupported { codec } => {
-                self.session = None;
+                self.clear_session();
                 self.pending_save = None;
                 self.owed_vnc_quality = None;
                 self._owed_quality_task = None;
+                self.clear_audio_session_tasks();
                 self.reset_resize_state();
                 self.clear_clipboard_state();
                 self.cancel_image_pipeline();
@@ -2523,16 +2708,41 @@ impl RemoteDesktopView {
                 cx.notify();
                 (false, false)
             }
-            CoreEvent::ServerClipboardImageOffered
-            | CoreEvent::ServerClipboardImage(_)
-            | CoreEvent::FolderActivity { .. }
-            | CoreEvent::FolderSharingStopped => (true, false),
+            CoreEvent::ServerClipboardImageOffered => {
+                if self.effective_clipboard_images() {
+                    self.remote_image_offered = true;
+                    self.remote_image_pending = false;
+                    self.remote_image_saveable = None;
+                    cx.notify();
+                }
+                (true, false)
+            }
+            CoreEvent::ServerClipboardImageCleared => {
+                self.remote_image_offered = false;
+                self.remote_image_pending = false;
+                cx.notify();
+                (true, false)
+            }
+            CoreEvent::ServerClipboardImage(png) => {
+                self.on_server_clipboard_image(png, cx);
+                (true, false)
+            }
+            CoreEvent::ServerClipboardImageFailed => {
+                self.remote_image_pending = false;
+                cx.emit(RemoteDesktopViewEvent::Notice(
+                    "Could not copy remote image.".into(),
+                ));
+                cx.notify();
+                (true, false)
+            }
+            CoreEvent::FolderActivity { .. } | CoreEvent::FolderSharingStopped => (true, false),
             CoreEvent::Disconnected(reason) => {
                 let was_connected = self.is_connected();
-                self.session = None;
+                self.clear_session();
                 self.pending_save = None;
                 self.owed_vnc_quality = None;
                 self._owed_quality_task = None;
+                self.clear_audio_session_tasks();
                 self.reset_resize_state();
                 self.clear_clipboard_state();
                 self.cancel_image_pipeline();
@@ -3072,6 +3282,7 @@ impl RemoteDesktopView {
                 self.plan.domain = carry.domain;
                 self.plan.tls_accept_self_signed = carry.tls_accept_self_signed;
                 self.plan.clipboard_mode = carry.clipboard_mode;
+                self.plan.clipboard_images = carry.clipboard_images;
                 if carry.target_changed && self.gfx_disabled_for_tab {
                     self.gfx_disabled_for_tab = false;
                     self.plan.gfx = true;
@@ -3441,16 +3652,197 @@ impl RemoteDesktopView {
         }));
     }
 
+    fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
+        self.audio_muted = !self.audio_muted;
+        self.send_or_owe_audio_mute(self.audio_muted, cx);
+        cx.notify();
+    }
+
+    fn send_or_owe_audio_mute(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if let Some(s) = &self.session {
+            if s.try_send(RemoteDesktopCommand::SetAudioMuted(muted)) {
+                self.owed_audio_muted = None;
+                self._owed_audio_mute_task = None;
+            } else {
+                self.owed_audio_muted = Some(muted);
+                self.retry_owed_audio_mute(cx);
+            }
+        }
+    }
+
+    fn deliver_owed_audio_mute(&mut self) {
+        if let Some(muted) = self.owed_audio_muted
+            && let Some(s) = &self.session
+            && s.try_send(RemoteDesktopCommand::SetAudioMuted(muted))
+        {
+            self.owed_audio_muted = None;
+        }
+    }
+
+    fn retry_owed_audio_mute(&mut self, cx: &mut Context<Self>) {
+        if self._owed_audio_mute_task.is_some() {
+            return;
+        }
+        self._owed_audio_mute_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let more = this
+                    .update(cx, |view, _| {
+                        view.deliver_owed_audio_mute();
+                        let still = view.owed_audio_muted.is_some() && view.session.is_some();
+                        if !still {
+                            view._owed_audio_mute_task = None;
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn request_remote_clipboard_image(&mut self, cx: &mut Context<Self>) {
+        if !self.is_connected()
+            || !self.remote_image_offered
+            || !self.effective_clipboard_images()
+            || self.remote_image_pending
+        {
+            return;
+        }
+        if let Some(sess) = &self.session
+            && sess.try_send(RemoteDesktopCommand::RequestClipboardImage)
+        {
+            self.remote_image_pending = true;
+            cx.notify();
+        }
+    }
+
+    fn on_server_clipboard_image(&mut self, png: Arc<[u8]>, cx: &mut Context<Self>) {
+        if !self.effective_clipboard_images() || self.session.is_none() || !self.is_connected() {
+            return;
+        }
+        self.remote_image_pending = false;
+        self.last_synced_image_hash = Some(clip_bytes_sha256(&png));
+        self.clip_image_gen = self.clip_image_gen.wrapping_add(1);
+        let generation = self.clip_image_gen;
+        let session_gen = self.session_gen;
+        let png_for_write = Arc::clone(&png);
+        #[cfg(test)]
+        let test_override = self.test_image_clip_result.clone();
+
+        self._clip_image_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    #[cfg(test)]
+                    {
+                        if let Some(res) = test_override {
+                            return res;
+                        }
+                        crate::image_clipboard::decode_png_to_rgba8(&png_for_write)
+                            .map(|_| ())
+                            .map_err(crate::image_clipboard::ImageClipboardError::Failed)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        crate::image_clipboard::write_png_to_clipboard(&png_for_write)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.clip_image_gen != generation
+                    || view.session_gen != session_gen
+                    || view.session.is_none()
+                    || !view.is_connected()
+                {
+                    return;
+                }
+                match outcome {
+                    Ok(()) => {
+                        view.remote_image_saveable = None;
+                        #[cfg(not(test))]
+                        if let Some(raw_hash) = cx
+                            .read_from_clipboard()
+                            .and_then(|item| {
+                                crate::image_clipboard::gpui_clipboard_image_raw_hash(&item)
+                            })
+                        {
+                            view.last_synced_image_hash = Some(raw_hash);
+                        }
+                        cx.emit(RemoteDesktopViewEvent::Notice(
+                            "Copied remote image to clipboard.".into(),
+                        ));
+                    }
+                    Err(crate::image_clipboard::ImageClipboardError::WaylandDataControlUnavailable) => {
+                        view.remote_image_saveable = Some(png);
+                        cx.emit(RemoteDesktopViewEvent::Notice(
+                            "Could not write image to clipboard (Wayland data-control unavailable). Use Save image as...".into(),
+                        ));
+                    }
+                    Err(crate::image_clipboard::ImageClipboardError::Failed(msg)) => {
+                        cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                            "Could not copy remote image to clipboard: {msg}"
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save_remote_clipboard_image(&mut self, cx: &mut Context<Self>) {
+        let Some(png) = self.remote_image_saveable.clone() else {
+            return;
+        };
+        let asked = cx.prompt_for_new_path(
+            &nekoterm_store::default_export_dir(),
+            Some("remote-clipboard.png"),
+        );
+        cx.spawn(async move |this, cx| {
+            let path = match asked.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |_, cx| {
+                        cx.emit(RemoteDesktopViewEvent::Notice(format!(
+                            "Could not open the save dialog: {e}"
+                        )));
+                    });
+                    return;
+                }
+                _ => return,
+            };
+            let saved = cx
+                .background_executor()
+                .spawn(async move { crate::image_clipboard::save_png_to_file(&path, &png) })
+                .await;
+            let _ = this.update(cx, |_, cx| {
+                let msg = match saved {
+                    Ok(()) => "Saved remote image.".to_string(),
+                    Err(e) => format!("Could not save remote image: {e}"),
+                };
+                cx.emit(RemoteDesktopViewEvent::Notice(msg));
+            });
+        })
+        .detach();
+    }
+
     fn disconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_held_inputs();
         if let Some(s) = &self.session {
             s.disconnect();
         }
-        self.session = None;
+        self.clear_session();
         self._poll_task = None;
         self.ext_wait = None;
         self.owed_vnc_quality = None;
         self._owed_quality_task = None;
+        self.clear_audio_session_tasks();
         self.reset_resize_state();
         self.pending_save = None;
         self.pending_pw_prompt = None;
@@ -4456,6 +4848,53 @@ impl RemoteDesktopView {
                         }
                     }),
                 ))
+            })
+            .when(
+                is_rdp && self.remote_image_offered && self.effective_clipboard_images(),
+                |d| {
+                    d.child(chip(
+                        "rd-copy-image",
+                        if self.remote_image_pending {
+                            "Copying image...".into()
+                        } else {
+                            "Copy remote image".into()
+                        },
+                        false,
+                        connected && !self.remote_image_pending,
+                        Box::new(|this, _w, cx| this.request_remote_clipboard_image(cx)),
+                    ))
+                },
+            )
+            .when(
+                is_rdp && self.remote_image_saveable.is_some() && self.effective_clipboard_images(),
+                |d| {
+                    d.child(chip(
+                        "rd-save-image",
+                        "Save image as...".into(),
+                        false,
+                        true,
+                        Box::new(|this, _w, cx| this.save_remote_clipboard_image(cx)),
+                    ))
+                },
+            )
+            .when(is_rdp && self.plan.play_sound, |d| {
+                d.child(
+                    chip(
+                        "rd-audio-mute",
+                        if self.audio_muted {
+                            "Sound: Muted".into()
+                        } else {
+                            "Sound: On".into()
+                        },
+                        !self.audio_muted,
+                        true,
+                        Box::new(|this, _w, cx| this.toggle_audio_mute(cx)),
+                    )
+                    .tooltip(crate::ui::tooltip::tooltip(
+                        "Remote audio playback (click to mute or unmute)",
+                        *p,
+                    )),
+                )
             })
             .when(!is_rdp, |d| {
                 let quality_chip = chip(
@@ -5958,6 +6397,18 @@ mod tests {
     }
 
     #[test]
+    fn rdp_edit_drops_clipboard_images_only_on_a_new_target() {
+        let mut old = rdp_plan("a.example", 3389, "alice", None);
+        old.clipboard_mode = RdpClipboardMode::Manual;
+        old.clipboard_images = true;
+        // Changing host or port drops clipboard_images.
+        assert!(!EditCarry::new(&old, &form("b.example", 3389, "alice")).clipboard_images);
+        assert!(!EditCarry::new(&old, &form("a.example", 3390, "alice")).clipboard_images);
+        // Same host and port (even with a different user) keeps clipboard_images.
+        assert!(EditCarry::new(&old, &form("a.example", 3389, "bob")).clipboard_images);
+    }
+
+    #[test]
     fn rdp_edit_keeps_domain_in_user_field() {
         let old = rdp_plan("a.example", 3389, "alice", Some("CORP"));
         let shown = edit_user_prefill(&old);
@@ -6853,6 +7304,8 @@ mod gpui_tests {
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
             gfx: false,
+            play_sound: false,
+            clipboard_images: false,
             vnc_quality: VncQuality::High,
             start_toggles: SessionToggles {
                 auto_resize: protocol == RemoteDesktopProtocol::Rdp,
@@ -7943,6 +8396,7 @@ mod gpui_tests {
         // Detach the event stream of the real connection attempt `new` started.
         v._poll_task = None;
         v.session = Some(sess);
+        v.session_gen = v.session_gen.wrapping_add(1);
         v.phase = Phase::Connected;
         v.fb_size = fb;
         rx
@@ -10029,5 +10483,468 @@ mod gpui_tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn audio_mute_toggle_sends_command_survives_reconnect_and_works_in_view_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-audio"));
+        plan.play_sound = true;
+        let (view, win) = open_test_view(cx, plan);
+
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (800, 600));
+                    assert!(!v.audio_muted);
+                    v.toggle_audio_mute(cx);
+                    assert!(v.audio_muted);
+                    rx
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopCommand::SetAudioMuted(true))
+        );
+
+        // View-only mode must NOT prevent muting or unmuting remote audio.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_view_only(true, cx);
+                v.toggle_audio_mute(cx); // unmute
+                v.toggle_audio_mute(cx); // mute again
+                assert!(v.toggles.view_only);
+                assert!(v.audio_muted);
+            })
+        })
+        .unwrap();
+        let mut cmds = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            cmds.push(c);
+        }
+        assert!(cmds.contains(&RemoteDesktopCommand::SetAudioMuted(false)));
+        assert!(cmds.contains(&RemoteDesktopCommand::SetAudioMuted(true)));
+
+        // When the command channel is full, audio mute retries once room opens.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                if let Some(sess) = &v.session {
+                    while sess.try_send(RemoteDesktopCommand::SetClipboardEnabled(false)) {}
+                }
+                v.toggle_audio_mute(cx); // false (owed)
+                assert!(!v.audio_muted);
+                assert_eq!(v.owed_audio_muted, Some(false));
+            })
+        })
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopCommand::SetAudioMuted(false))
+        );
+        cx.update(|cx| {
+            assert_eq!(view.read(cx).owed_audio_muted, None);
+        });
+
+        // Reconnect preserves tab-owned audio_muted and re-sends SetAudioMuted(true) on connect.
+        let mut rx2 = cx
+            .update_window(win, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.toggle_audio_mute(cx); // muted = true
+                    assert!(v.audio_muted);
+                    v.phase = Phase::Down(Reason::ServerClosed);
+                    let mut next = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-audio"));
+                    next.play_sound = true;
+                    v.restart(next, window, cx);
+                    assert!(v.audio_muted, "mute must survive reconnect");
+
+                    // Connect a fresh loopback session and deliver Connected -> SetAudioMuted(true).
+                    let rx2 = connect_loopback(v, (800, 600));
+                    let _ = v.handle_core_event(
+                        CoreEvent::Connected {
+                            desktop_name: "Win".into(),
+                            width: 800,
+                            height: 600,
+                            security: None,
+                        },
+                        cx,
+                    );
+                    rx2
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            rx2.try_recv().ok(),
+            Some(RemoteDesktopCommand::SetAudioMuted(true))
+        );
+    }
+
+    #[gpui::test]
+    fn clipboard_image_offer_request_receive_disconnect_and_private_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-img"));
+        plan.clipboard_mode = RdpClipboardMode::Bidirectional;
+        plan.clipboard_images = true;
+        let (view, win) = open_test_view(cx, plan);
+
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notices_c = Arc::clone(&notices);
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if let RemoteDesktopViewEvent::Notice(msg) = ev {
+                    notices_c.lock().unwrap().push(msg.clone());
+                }
+            })
+            .detach();
+        });
+
+        let png: Arc<[u8]> = Arc::from(
+            crate::image_clipboard::encode_rgba8_to_png(2, 2, &[255u8; 16]).expect("encode png"),
+        );
+
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (800, 600));
+                    assert!(v.effective_clipboard_images());
+                    assert!(!v.remote_image_offered);
+
+                    // 1. Server offers an image -> chip becomes available; no auto-fetch.
+                    let _ = v.handle_core_event(CoreEvent::ServerClipboardImageOffered, cx);
+                    assert!(v.remote_image_offered);
+                    assert!(!v.remote_image_pending);
+                    rx
+                })
+            })
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "image must not be auto-fetched on offer"
+        );
+
+        // 2. Clicking "Copy remote image" sends RequestClipboardImage.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.request_remote_clipboard_image(cx);
+                assert!(v.remote_image_pending);
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopCommand::RequestClipboardImage)
+        );
+
+        // 3. Receiving ServerClipboardImage succeeds (using test decode hook) and emits notice.
+        let png_c = Arc::clone(&png);
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let _ = v.handle_core_event(CoreEvent::ServerClipboardImage(png_c), cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "Copied remote image to clipboard."),
+            "notices: {:?}",
+            notices.lock().unwrap()
+        );
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(!v.remote_image_pending);
+            assert!(v.remote_image_saveable.is_none());
+        });
+
+        // 4. Wayland data-control unavailable stores PNG for "Save image as..." and notifies.
+        let png_w = Arc::clone(&png);
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.test_image_clip_result = Some(Err(
+                    crate::image_clipboard::ImageClipboardError::WaylandDataControlUnavailable,
+                ));
+                let _ = v.handle_core_event(CoreEvent::ServerClipboardImage(png_w), cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.remote_image_saveable.as_deref(), Some(png.as_ref()));
+        });
+        assert!(
+            notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.contains("Wayland data-control unavailable")),
+            "notices: {:?}",
+            notices.lock().unwrap()
+        );
+
+        // 5. Outbound OS clipboard image sends ClientClipboardImage and deduplicates.
+        let outbound_png =
+            crate::image_clipboard::encode_rgba8_to_png(3, 2, &[42u8; 24]).expect("outbound png");
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                outbound_png,
+            )));
+        });
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.send_os_clipboard_to_remote(cx, false);
+                // Second non-forced sync is deduplicated by last_synced_image_hash.
+                v.send_os_clipboard_to_remote(cx, false);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopCommand::ClientClipboardImage(_))
+        ));
+        assert!(rx.try_recv().is_err(), "duplicate image must be skipped");
+
+        // 6. Disconnect clears all image clipboard state.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let _ = v.handle_core_event(
+                    CoreEvent::Disconnected(DisconnectReason::ServerClosed("bye".into())),
+                    cx,
+                );
+                assert!(!v.remote_image_offered);
+                assert!(!v.remote_image_pending);
+                assert!(v.remote_image_saveable.is_none());
+                assert!(v.last_synced_image_hash.is_none());
+            })
+        })
+        .unwrap();
+
+        // 7. Private tabs clamp clipboard to Manual so focus-in never auto-sends clipboard images.
+        let mut priv_plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-priv"));
+        priv_plan.clipboard_mode = RdpClipboardMode::Bidirectional;
+        priv_plan.clipboard_images = true;
+        priv_plan.private = true;
+        let (priv_view, priv_win) = open_test_view(cx, priv_plan);
+        let mut priv_rx = cx
+            .update_window(priv_win, |_, _window, cx| {
+                priv_view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (800, 600));
+                    assert_eq!(v.effective_clipboard_mode(), RdpClipboardMode::Manual);
+                    assert!(v.effective_clipboard_images());
+                    v.on_pane_focus_in(cx);
+                    rx
+                })
+            })
+            .unwrap();
+        assert!(
+            priv_rx.try_recv().is_err(),
+            "private tabs must keep image clipboard manual-only on focus"
+        );
+    }
+
+    #[gpui::test]
+    fn clipboard_image_failed_cleared_text_and_outbound_sync_clear_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-img-state"));
+        plan.clipboard_mode = RdpClipboardMode::Bidirectional;
+        plan.clipboard_images = true;
+        let (view, win) = open_test_view(cx, plan);
+
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notices_c = Arc::clone(&notices);
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if let RemoteDesktopViewEvent::Notice(msg) = ev {
+                    notices_c.lock().unwrap().push(msg.clone());
+                }
+            })
+            .detach();
+        });
+
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (800, 600));
+                    // 1. Server offers image -> request -> ServerClipboardImageFailed clears
+                    //    pending and emits a notice so the chip never wedges on "Copying image...".
+                    let _ = v.handle_core_event(CoreEvent::ServerClipboardImageOffered, cx);
+                    v.request_remote_clipboard_image(cx);
+                    assert!(v.remote_image_offered);
+                    assert!(v.remote_image_pending);
+
+                    let _ = v.handle_core_event(CoreEvent::ServerClipboardImageFailed, cx);
+                    assert!(!v.remote_image_pending);
+                    assert!(v.remote_image_offered);
+                    rx
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopCommand::RequestClipboardImage)
+        );
+        assert!(
+            notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n == "Could not copy remote image."),
+            "notices: {:?}",
+            notices.lock().unwrap()
+        );
+
+        // 2. ServerClipboard (text) clears remote_image_pending.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.request_remote_clipboard_image(cx);
+                assert!(v.remote_image_pending);
+                let _ = v.handle_core_event(CoreEvent::ServerClipboard("plain text".into()), cx);
+                assert!(!v.remote_image_pending);
+            })
+        })
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // 3. ServerClipboardImageCleared clears both offered and pending.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let _ = v.handle_core_event(CoreEvent::ServerClipboardImageOffered, cx);
+                v.request_remote_clipboard_image(cx);
+                assert!(v.remote_image_offered);
+                assert!(v.remote_image_pending);
+
+                let _ = v.handle_core_event(CoreEvent::ServerClipboardImageCleared, cx);
+                assert!(!v.remote_image_offered);
+                assert!(!v.remote_image_pending);
+            })
+        })
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+
+        // 4. Sending local TEXT clears remote_image_offered and remote_image_pending immediately.
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("overwrite remote".into()));
+        });
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let _ = v.handle_core_event(CoreEvent::ServerClipboardImageOffered, cx);
+                v.request_remote_clipboard_image(cx);
+                assert!(v.remote_image_offered);
+                assert!(v.remote_image_pending);
+
+                v.send_os_clipboard_to_remote(cx, false);
+                assert!(!v.remote_image_offered);
+                assert!(!v.remote_image_pending);
+            })
+        })
+        .unwrap();
+        let mut saw_text = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, RemoteDesktopCommand::ClientClipboard(ref s) if s == "overwrite remote")
+            {
+                saw_text = true;
+            }
+        }
+        assert!(saw_text, "expected local text to be sent to remote");
+
+        // 5. Sending local IMAGE clears offered/pending immediately and encodes off-UI thread.
+        let local_png =
+            crate::image_clipboard::encode_rgba8_to_png(2, 2, &[99u8; 16]).expect("encode png");
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                local_png,
+            )));
+        });
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                let _ = v.handle_core_event(CoreEvent::ServerClipboardImageOffered, cx);
+                v.request_remote_clipboard_image(cx);
+                assert!(v.remote_image_offered);
+                assert!(v.remote_image_pending);
+
+                v.send_os_clipboard_to_remote(cx, false);
+                assert!(!v.remote_image_offered);
+                assert!(!v.remote_image_pending);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut saw_img = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, RemoteDesktopCommand::ClientClipboardImage(_)) {
+                saw_img = true;
+            }
+        }
+        assert!(saw_img, "expected local image to be sent to remote");
+    }
+
+    #[gpui::test]
+    fn stale_clipboard_image_write_does_not_leak_across_disconnect_or_reconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut plan = test_plan(RemoteDesktopProtocol::Rdp, Some("bm-img-stale"));
+        plan.clipboard_mode = RdpClipboardMode::Bidirectional;
+        plan.clipboard_images = true;
+        let (view, win) = open_test_view(cx, plan);
+
+        let notices = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let notices_c = Arc::clone(&notices);
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if let RemoteDesktopViewEvent::Notice(msg) = ev {
+                    notices_c.lock().unwrap().push(msg.clone());
+                }
+            })
+            .detach();
+        });
+
+        let png: Arc<[u8]> = Arc::from(
+            crate::image_clipboard::encode_rgba8_to_png(2, 2, &[123u8; 16]).expect("encode png"),
+        );
+
+        // Start async clipboard write on session 1, then immediately disconnect and reconnect
+        // session 2 before the background task completes.
+        let _rx2 = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let _rx1 = connect_loopback(v, (800, 600));
+                    v.test_image_clip_result = Some(Err(
+                        crate::image_clipboard::ImageClipboardError::WaylandDataControlUnavailable,
+                    ));
+                    let _ = v.handle_core_event(CoreEvent::ServerClipboardImage(png), cx);
+                    let _ = v.handle_core_event(
+                        CoreEvent::Disconnected(DisconnectReason::ServerClosed("bye".into())),
+                        cx,
+                    );
+                    connect_loopback(v, (800, 600))
+                })
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert!(
+                v.remote_image_saveable.is_none(),
+                "stale write from earlier session must not populate remote_image_saveable"
+            );
+        });
+        assert!(
+            notices.lock().unwrap().is_empty(),
+            "stale write from earlier session must not emit notices: {:?}",
+            notices.lock().unwrap()
+        );
     }
 }

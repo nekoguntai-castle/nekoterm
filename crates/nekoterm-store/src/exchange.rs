@@ -1351,6 +1351,17 @@ fn apply(
                 b.title
             ));
         }
+        // An imported file must not silently opt in to remote clipboard image sharing; sync
+        // between a user's own devices (which calls `scrub_bookmark`, not `apply`) keeps it.
+        if let Session::Rdp(r) = &mut nb.session {
+            if r.clipboard_images {
+                r.clipboard_images = false;
+                report.warnings.push(format!(
+                    "bookmark {:?}: image clipboard sharing was turned off on import (turn it on in the bookmark if you want it)",
+                    b.title
+                ));
+            }
+        }
         let now = now_ms();
         if nb.created_at == 0 {
             nb.created_at = now;
@@ -3682,6 +3693,76 @@ mod tests {
         assert!(
             matches!(res, Err(Error::VaultLocked)),
             "expected VaultLocked when vault locks mid-export, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn import_turns_off_rdp_clipboard_images_with_warning() {
+        let json = serde_json::json!({
+            "format": FORMAT,
+            "version": FORMAT_VERSION,
+            "exported_at": 1,
+            "app": "nekoterm-store test",
+            "bookmarks": [{
+                "id": "rdp-img-1",
+                "title": "WinBox",
+                "session": {
+                    "type": "rdp",
+                    "host": "win.example",
+                    "port": 3389,
+                    "username": "alice",
+                    "clipboard_mode": "bidirectional",
+                    "clipboard_images": true
+                }
+            }]
+        })
+        .to_string();
+
+        let s = Store::open_in_memory().unwrap();
+        let rep = s.import_json(&json, &ImportOptions::default()).unwrap();
+        assert_eq!(rep.bookmarks.created, 1);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("WinBox") && w.contains("image clipboard")),
+            "expected warning about image clipboard sharing, got {:?}",
+            rep.warnings
+        );
+        let got = s.get_bookmark("rdp-img-1").unwrap();
+        let Session::Rdp(r) = got.session else {
+            panic!("expected RDP session");
+        };
+        assert!(!r.clipboard_images);
+    }
+
+    #[test]
+    fn scrub_bookmark_preserves_rdp_clipboard_images_for_sync() {
+        let mut rdp = crate::model::RdpSession {
+            host: "win.example".into(),
+            clipboard_images: true,
+            ..Default::default()
+        };
+        rdp.extra
+            .insert("api_token".into(), serde_json::json!("should-be-dropped"));
+        let mut b = Bookmark::new("SyncedWinBox", Session::Rdp(rdp));
+
+        let mut warnings = Vec::new();
+        scrub_bookmark(&mut b, &mut warnings);
+
+        let Session::Rdp(r) = &b.session else {
+            panic!("expected RDP session");
+        };
+        assert!(
+            r.clipboard_images,
+            "scrub_bookmark must preserve clipboard_images for cross-device sync"
+        );
+        assert!(
+            !r.extra.contains_key("api_token"),
+            "credential-looking extra keys must still be scrubbed"
+        );
+        assert!(
+            !warnings.iter().any(|w| w.contains("image clipboard")),
+            "scrub_bookmark must not warn about clipboard_images, got {warnings:?}"
         );
     }
 }

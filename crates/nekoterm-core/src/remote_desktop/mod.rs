@@ -584,8 +584,12 @@ pub enum RemoteDesktopEvent {
     ServerClipboard(String),
     /// The remote clipboard offered an image; fetch on user request with `RequestClipboardImage`.
     ServerClipboardImageOffered,
+    /// The remote clipboard no longer offers an image (replaced by non-image or local clipboard).
+    ServerClipboardImageCleared,
     /// Re-encoded PNG bytes received from the remote clipboard on user request.
     ServerClipboardImage(Arc<[u8]>),
+    /// A user-requested remote clipboard image fetch failed (refused, invalid, or exceeded limit).
+    ServerClipboardImageFailed,
     /// Terminal event: the RDP graphics pipeline sent an unsupported codec id (e.g. AVC) and the
     /// session ended; no separate `Disconnected` event follows.
     GraphicsUnsupported {
@@ -636,9 +640,11 @@ impl fmt::Debug for RemoteDesktopEvent {
             Self::UnicodeInputUnavailable => f.write_str("UnicodeInputUnavailable"),
             Self::ServerClipboard(s) => write!(f, "ServerClipboard([REDACTED {} bytes])", s.len()),
             Self::ServerClipboardImageOffered => f.write_str("ServerClipboardImageOffered"),
+            Self::ServerClipboardImageCleared => f.write_str("ServerClipboardImageCleared"),
             Self::ServerClipboardImage(b) => {
                 write!(f, "ServerClipboardImage([REDACTED {} bytes])", b.len())
             }
+            Self::ServerClipboardImageFailed => f.write_str("ServerClipboardImageFailed"),
             Self::GraphicsUnsupported { codec } => f
                 .debug_struct("GraphicsUnsupported")
                 .field("codec", codec)

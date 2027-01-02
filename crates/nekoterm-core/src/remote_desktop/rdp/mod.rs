@@ -10,6 +10,7 @@ pub mod dvc;
 pub mod gfx;
 pub mod license;
 pub mod ntlm;
+pub mod rdpsnd;
 
 use super::framebuffer::{DirtyRect, Framebuffer, MAX_FB_PIXELS, validate_dimensions};
 use super::{
@@ -24,6 +25,10 @@ use cliprdr::{CLIPRDR_CHANNEL_NAME, CLIPRDR_CHANNEL_OPTIONS, CliprdrState};
 use display_control::{DISPLAY_CONTROL_DVC_NAME, DisplayControl, DisplayControlDvc};
 use dvc::{DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS, DvcActions, DvcHandler, DvcMux, DvcOut};
 use gfx::{GFX_DVC_NAME, GfxError, GfxEvent, GfxPipeline, MAX_GFX_DVC_MESSAGE};
+use rdpsnd::{
+    RDPDR_CHANNEL_NAME, RDPDR_CHANNEL_OPTIONS, RDPSND_CHANNEL_NAME, RDPSND_CHANNEL_OPTIONS,
+    RdpsndState, SilentRdpdrStub,
+};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
@@ -2823,6 +2828,8 @@ struct HandshakeResult {
     share_id: u32,
     cliprdr_channel: Option<u16>,
     drdynvc_channel: Option<u16>,
+    rdpsnd_channel: Option<u16>,
+    rdpdr_channel: Option<u16>,
     width: u16,
     height: u16,
 }
@@ -2881,16 +2888,30 @@ async fn write_svc_chunks<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_svc_channel_id(
     channel_id: u16,
     io_channel: u16,
     user_id: u16,
     other_svc: Option<u16>,
 ) -> Result<u16, RemoteDesktopError> {
+    let assigned: &[u16] = match other_svc {
+        Some(ref id) => std::slice::from_ref(id),
+        None => &[],
+    };
+    validate_svc_channel_id_against(channel_id, io_channel, user_id, assigned)
+}
+
+fn validate_svc_channel_id_against(
+    channel_id: u16,
+    io_channel: u16,
+    user_id: u16,
+    assigned: &[u16],
+) -> Result<u16, RemoteDesktopError> {
     if channel_id == 0
         || channel_id == io_channel
         || channel_id == user_id
-        || other_svc == Some(channel_id)
+        || assigned.contains(&channel_id)
     {
         return Err(RemoteDesktopError::Protocol(format!(
             "invalid or colliding SVC channel ID {channel_id} in SC_NET"
@@ -2905,6 +2926,8 @@ struct RequestedChannels {
     svcs: Vec<([u8; 8], u32)>,
     cliprdr_idx: Option<usize>,
     drdynvc_idx: Option<usize>,
+    rdpsnd_idx: Option<usize>,
+    rdpdr_idx: Option<usize>,
 }
 
 fn requested_channels(config: &RemoteDesktopConfig) -> RequestedChannels {
@@ -2919,10 +2942,24 @@ fn requested_channels(config: &RemoteDesktopConfig) -> RequestedChannels {
     // turn it on.
     let drdynvc_idx = Some(svcs.len());
     svcs.push((DRDYNVC_CHANNEL_NAME, DRDYNVC_CHANNEL_OPTIONS));
+
+    // Windows stays silent on `rdpsnd` unless `rdpdr` is also announced (MS-RDPEA §6 <1>).
+    let (rdpsnd_idx, rdpdr_idx) = if config.audio.is_some() {
+        let snd = Some(svcs.len());
+        svcs.push((RDPSND_CHANNEL_NAME, RDPSND_CHANNEL_OPTIONS));
+        let dr = Some(svcs.len());
+        svcs.push((RDPDR_CHANNEL_NAME, RDPDR_CHANNEL_OPTIONS));
+        (snd, dr)
+    } else {
+        (None, None)
+    };
+
     RequestedChannels {
         svcs,
         cliprdr_idx,
         drdynvc_idx,
+        rdpsnd_idx,
+        rdpdr_idx,
     }
 }
 
@@ -2946,6 +2983,8 @@ where
         svcs: requested_svcs,
         cliprdr_idx,
         drdynvc_idx,
+        rdpsnd_idx,
+        rdpdr_idx,
     } = requested_channels(config);
 
     // 2. MCS Connect-Initial / Connect-Response
@@ -2997,22 +3036,38 @@ where
     let user_id = decode_mcs_attach_user_confirm(&attach_cfm)?;
 
     // Validate assigned SVC channel IDs against 0, io_channel, user_id, and collisions.
+    let mut assigned_svcs = Vec::with_capacity(4);
     let cliprdr_channel = match cliprdr_idx.and_then(|i| mcs_info.channel_ids.get(i).copied()) {
-        Some(id) => Some(validate_svc_channel_id(
-            id,
-            mcs_info.io_channel,
-            user_id,
-            None,
-        )?),
+        Some(id) => {
+            let valid =
+                validate_svc_channel_id_against(id, mcs_info.io_channel, user_id, &assigned_svcs)?;
+            assigned_svcs.push(valid);
+            Some(valid)
+        }
         None => None,
     };
-    // `drdynvc` is always asked for but only serves Display Control: an unusable id from the
-    // server means "no dynamic resize" (the UI never hears `DynamicResizeSupported(true)`), never a
-    // refused connection.
+    // `drdynvc`, `rdpsnd`, and `rdpdr` are optional features: an unusable ID from the server
+    // simply leaves that channel inactive rather than refusing the connection.
     let drdynvc_channel = drdynvc_idx
         .and_then(|i| mcs_info.channel_ids.get(i).copied())
         .and_then(|id| {
-            validate_svc_channel_id(id, mcs_info.io_channel, user_id, cliprdr_channel).ok()
+            validate_svc_channel_id_against(id, mcs_info.io_channel, user_id, &assigned_svcs).ok()
+        });
+    if let Some(id) = drdynvc_channel {
+        assigned_svcs.push(id);
+    }
+    let rdpsnd_channel = rdpsnd_idx
+        .and_then(|i| mcs_info.channel_ids.get(i).copied())
+        .and_then(|id| {
+            validate_svc_channel_id_against(id, mcs_info.io_channel, user_id, &assigned_svcs).ok()
+        });
+    if let Some(id) = rdpsnd_channel {
+        assigned_svcs.push(id);
+    }
+    let rdpdr_channel = rdpdr_idx
+        .and_then(|i| mcs_info.channel_ids.get(i).copied())
+        .and_then(|id| {
+            validate_svc_channel_id_against(id, mcs_info.io_channel, user_id, &assigned_svcs).ok()
         });
 
     let mut channels_to_join = Vec::with_capacity(2 + mcs_info.channel_ids.len());
@@ -3146,16 +3201,20 @@ where
         share_id,
         cliprdr_channel,
         drdynvc_channel,
+        rdpsnd_channel,
+        rdpdr_channel,
         width: active_w,
         height: active_h,
     })
 }
 
-/// Static Virtual Channel dispatch table entry (extensible for `rdpsnd` and `rdpdr`).
+/// Static Virtual Channel dispatch table entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaticChannel {
     Cliprdr,
     Drdynvc,
+    Rdpsnd,
+    Rdpdr,
 }
 
 enum GfxWorkItem {
@@ -3756,18 +3815,59 @@ enum ReactivateOutcome {
     Exit,
 }
 
+async fn apply_cliprdr_actions<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    user_id: u16,
+    cliprdr_channel: Option<u16>,
+    act: cliprdr::CliprdrActions,
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<(), RemoteDesktopError> {
+    if let Some(chan) = cliprdr_channel
+        && !act.outbound_chunks.is_empty()
+    {
+        write_svc_chunks(writer, user_id, chan, &act.outbound_chunks).await?;
+    }
+    if let Some(text) = act.server_clipboard {
+        let _ = ev_tx.send(RemoteDesktopEvent::ServerClipboard(text)).await;
+    }
+    if act.server_image_failed {
+        let _ = ev_tx
+            .send(RemoteDesktopEvent::ServerClipboardImageFailed)
+            .await;
+    }
+    if act.server_image_cleared {
+        let _ = ev_tx
+            .send(RemoteDesktopEvent::ServerClipboardImageCleared)
+            .await;
+    }
+    if act.server_image_offered {
+        let _ = ev_tx
+            .send(RemoteDesktopEvent::ServerClipboardImageOffered)
+            .await;
+    }
+    if let Some(png) = act.server_clipboard_image {
+        let _ = ev_tx
+            .send(RemoteDesktopEvent::ServerClipboardImage(png))
+            .await;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_deactivation_reactivation<R, W>(
     timeout_dur: std::time::Duration,
     user_id: u16,
     io_channel: u16,
     static_channels: &HashMap<u16, StaticChannel>,
+    cliprdr_channel: Option<u16>,
     drdynvc_channel: Option<u16>,
     cur_w: &mut u16,
     cur_h: &mut u16,
     last_reported_size: &mut (u16, u16),
     view_only: &mut bool,
     cliprdr: &mut CliprdrState,
+    rdpsnd: &mut Option<RdpsndState>,
+    rdpdr_stub: &mut Option<SilentRdpdrStub>,
     dvc_mux: &mut DvcMux,
     display_control: &Arc<Mutex<DisplayControl>>,
     gfx_worker: &mut Option<GfxDecodeWorker>,
@@ -3862,16 +3962,32 @@ where
                             *view_only = v;
                         }
                         Some(RemoteDesktopCommand::SetClipboardEnabled(en)) => {
-                            cliprdr.set_enabled(en);
+                            let act = cliprdr.set_enabled(en);
+                            apply_cliprdr_actions(writer, user_id, cliprdr_channel, act, ev_tx)
+                                .await?;
+                        }
+                        Some(RemoteDesktopCommand::ClientClipboardImage(png)) => {
+                            if cliprdr_channel.is_some() {
+                                let act = cliprdr.set_local_clipboard_image(png, *view_only);
+                                apply_cliprdr_actions(writer, user_id, cliprdr_channel, act, ev_tx)
+                                    .await?;
+                            }
+                        }
+                        Some(RemoteDesktopCommand::RequestClipboardImage) => {
+                            let act = cliprdr.request_remote_image();
+                            apply_cliprdr_actions(writer, user_id, cliprdr_channel, act, ev_tx)
+                                .await?;
+                        }
+                        Some(RemoteDesktopCommand::SetAudioMuted(muted)) => {
+                            if let Some(snd) = rdpsnd.as_mut() {
+                                snd.set_muted(muted);
+                            }
                         }
                         Some(
                             RemoteDesktopCommand::Pointer { .. }
                             | RemoteDesktopCommand::Key { .. }
                             | RemoteDesktopCommand::SendCtrlAltDel
                             | RemoteDesktopCommand::ClientClipboard(_)
-                            | RemoteDesktopCommand::ClientClipboardImage(_)
-                            | RemoteDesktopCommand::RequestClipboardImage
-                            | RemoteDesktopCommand::SetAudioMuted(_)
                             | RemoteDesktopCommand::StopFolderSharing
                             | RemoteDesktopCommand::SetVncQuality(_),
                         ) => {}
@@ -3905,13 +4021,8 @@ where
                         match svc {
                             StaticChannel::Cliprdr => {
                                 let act = cliprdr.on_svc_pdu(body, *view_only);
-                                write_svc_chunks(writer, user_id, chan, &act.outbound_chunks)
+                                apply_cliprdr_actions(writer, user_id, Some(chan), act, ev_tx)
                                     .await?;
-                                if let Some(text) = act.server_clipboard {
-                                    let _ = ev_tx
-                                        .send(RemoteDesktopEvent::ServerClipboard(text))
-                                        .await;
-                                }
                             }
                             StaticChannel::Drdynvc => {
                                 handle_drdynvc_pdu(
@@ -3925,6 +4036,18 @@ where
                                     ev_tx,
                                 )
                                 .await?;
+                            }
+                            StaticChannel::Rdpsnd => {
+                                if let Some(snd) = rdpsnd.as_mut() {
+                                    let chunks = snd.on_svc_pdu(body);
+                                    write_svc_chunks(writer, user_id, chan, &chunks).await?;
+                                }
+                            }
+                            StaticChannel::Rdpdr => {
+                                if let Some(stub) = rdpdr_stub.as_mut() {
+                                    let chunks = stub.on_svc_pdu(body);
+                                    write_svc_chunks(writer, user_id, chan, &chunks).await?;
+                                }
                             }
                         }
                         continue;
@@ -4071,6 +4194,180 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn handle_rdp_command<W: AsyncWrite + Unpin>(
+    cmd: RemoteDesktopCommand,
+    user_id: u16,
+    cliprdr_channel: Option<u16>,
+    drdynvc_channel: Option<u16>,
+    view_only: &mut bool,
+    prev_buttons: &mut u8,
+    last_x: &mut u16,
+    last_y: &mut u16,
+    unicode_input: bool,
+    unicode_unavailable_told: &mut bool,
+    cliprdr: &mut CliprdrState,
+    rdpsnd: &mut Option<RdpsndState>,
+    display_control_dvc_id: Option<u32>,
+    display_control: &Arc<Mutex<DisplayControl>>,
+    writer: &mut W,
+    ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
+) -> Result<bool, RemoteDesktopError> {
+    match cmd {
+        RemoteDesktopCommand::Disconnect => {
+            let _ = ev_tx
+                .send(RemoteDesktopEvent::Disconnected(
+                    DisconnectReason::ClientRequested,
+                ))
+                .await;
+            return Ok(true);
+        }
+        RemoteDesktopCommand::SetViewOnly(v) => {
+            if v && *prev_buttons != 0 {
+                for pkt in encode_fastpath_mouse(*last_x, *last_y, 0, prev_buttons) {
+                    writer
+                        .write_all(&pkt)
+                        .await
+                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                }
+                writer
+                    .flush()
+                    .await
+                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                *prev_buttons = 0;
+            }
+            *view_only = v;
+        }
+        RemoteDesktopCommand::Pointer { x, y, buttons } => {
+            if !*view_only {
+                *last_x = x;
+                *last_y = y;
+                for pkt in encode_fastpath_mouse(x, y, buttons, prev_buttons) {
+                    writer
+                        .write_all(&pkt)
+                        .await
+                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                }
+                writer
+                    .flush()
+                    .await
+                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+            }
+        }
+        RemoteDesktopCommand::Key {
+            keysym,
+            scancode,
+            down,
+        } => {
+            if !*view_only {
+                let pkts = match plan_key(scancode, keysym, unicode_input) {
+                    KeyPlan::Scancode { code, extended } => {
+                        vec![encode_fastpath_scancode(code, extended, down)]
+                    }
+                    KeyPlan::Unicode(ch) => encode_unicode_key(ch, down),
+                    KeyPlan::Unsupported => {
+                        if down && !*unicode_unavailable_told {
+                            *unicode_unavailable_told = true;
+                            let _ = ev_tx
+                                .send(RemoteDesktopEvent::UnicodeInputUnavailable)
+                                .await;
+                        }
+                        Vec::new()
+                    }
+                    KeyPlan::Ignore => Vec::new(),
+                };
+                for pkt in &pkts {
+                    writer
+                        .write_all(pkt)
+                        .await
+                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                }
+                if !pkts.is_empty() {
+                    writer
+                        .flush()
+                        .await
+                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                }
+            }
+        }
+        RemoteDesktopCommand::SendCtrlAltDel => {
+            if !*view_only {
+                for (code, ext, down) in [
+                    (0x1Du8, false, true), // Left Ctrl
+                    (0x38u8, false, true), // Left Alt
+                    (0x53u8, true, true),  // Delete (extended)
+                    (0x53u8, true, false),
+                    (0x38u8, false, false),
+                    (0x1Du8, false, false),
+                ] {
+                    let pkt = encode_fastpath_scancode(code, ext, down);
+                    writer
+                        .write_all(&pkt)
+                        .await
+                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                }
+                writer
+                    .flush()
+                    .await
+                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+            }
+        }
+        RemoteDesktopCommand::ClientClipboard(text) => {
+            if cliprdr_channel.is_some() {
+                let act = cliprdr.set_local_clipboard(&text, *view_only);
+                apply_cliprdr_actions(writer, user_id, cliprdr_channel, act, ev_tx).await?;
+            }
+        }
+        RemoteDesktopCommand::SetClipboardEnabled(en) => {
+            let act = cliprdr.set_enabled(en);
+            apply_cliprdr_actions(writer, user_id, cliprdr_channel, act, ev_tx).await?;
+        }
+        RemoteDesktopCommand::RequestResize { width, height, id } => {
+            // Without the channel `display_control` is never supported, so the
+            // outcome is `Unsupported`.
+            let (pdu, outcome) = display_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .build_resize_pdu(width, height, id, *view_only, std::time::Instant::now());
+            send_display_control_pdu(
+                writer,
+                user_id,
+                drdynvc_channel,
+                display_control_dvc_id,
+                pdu,
+            )
+            .await?;
+            let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(outcome)).await;
+        }
+        RemoteDesktopCommand::CancelResize => {
+            let cancelled = display_control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .cancel_resize();
+            if let Some(o) = cancelled {
+                let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+            }
+        }
+        RemoteDesktopCommand::ClientClipboardImage(png) => {
+            if cliprdr_channel.is_some() {
+                let act = cliprdr.set_local_clipboard_image(png, *view_only);
+                apply_cliprdr_actions(writer, user_id, cliprdr_channel, act, ev_tx).await?;
+            }
+        }
+        RemoteDesktopCommand::RequestClipboardImage => {
+            let act = cliprdr.request_remote_image();
+            apply_cliprdr_actions(writer, user_id, cliprdr_channel, act, ev_tx).await?;
+        }
+        RemoteDesktopCommand::SetAudioMuted(muted) => {
+            if let Some(snd) = rdpsnd.as_mut() {
+                snd.set_muted(muted);
+            }
+        }
+        RemoteDesktopCommand::StopFolderSharing | RemoteDesktopCommand::SetVncQuality(_) => {}
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_after_transport_inner<R, W>(
     mut config: RemoteDesktopConfig,
     selected_protocol_bits: u32,
@@ -4153,6 +4450,12 @@ where
     if let Some(ch) = hs.drdynvc_channel {
         static_channels.insert(ch, StaticChannel::Drdynvc);
     }
+    if let Some(ch) = hs.rdpsnd_channel {
+        static_channels.insert(ch, StaticChannel::Rdpsnd);
+    }
+    if let Some(ch) = hs.rdpdr_channel {
+        static_channels.insert(ch, StaticChannel::Rdpdr);
+    }
 
     // A failed read that the liveness reader marked as a lost link is reported as such.
     let result: Result<(), RemoteDesktopError> = async {
@@ -4160,7 +4463,19 @@ where
         let mut prev_buttons = 0u8;
         let mut last_x = 0u16;
         let mut last_y = 0u16;
-        let mut cliprdr = CliprdrState::new(config.clipboard_mode != RdpClipboardMode::Off);
+        let mut cliprdr = CliprdrState::new_with_images(
+            config.clipboard_mode != RdpClipboardMode::Off,
+            config.clipboard_images,
+        );
+        let mut rdpsnd = if hs.rdpsnd_channel.is_some() {
+            config
+                .audio
+                .as_ref()
+                .map(|sink| RdpsndState::new(Arc::clone(sink)))
+        } else {
+            None
+        };
+        let mut rdpdr_stub = hs.rdpdr_channel.map(|_| SilentRdpdrStub::new());
         let display_control = Arc::new(Mutex::new(DisplayControl::new(cur_w, cur_h)));
         let mut dvc_mux = DvcMux::new();
         dvc_mux.register(Box::new(DisplayControlDvc(Arc::clone(&display_control))));
@@ -4182,7 +4497,39 @@ where
         // Said once per session when a key could not be sent (`RemoteDesktopEvent::UnicodeInputUnavailable`).
         let mut unicode_unavailable_told = false;
 
+        // Drain commands already queued during connect/handshake (e.g. initial `SetAudioMuted(true)`)
+        // so they take effect deterministically in FIFO order before the first post-handshake PDU.
+        let mut pending_cmds = VecDeque::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            pending_cmds.push_back(cmd);
+        }
+
         loop {
+            if let Some(cmd) = pending_cmds.pop_front() {
+                if handle_rdp_command(
+                    cmd,
+                    hs.user_id,
+                    hs.cliprdr_channel,
+                    hs.drdynvc_channel,
+                    &mut view_only,
+                    &mut prev_buttons,
+                    &mut last_x,
+                    &mut last_y,
+                    unicode_input,
+                    &mut unicode_unavailable_told,
+                    &mut cliprdr,
+                    &mut rdpsnd,
+                    dvc_mux.channel_id(DISPLAY_CONTROL_DVC_NAME),
+                    &display_control,
+                    &mut writer,
+                    &ev_tx,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
+                continue;
+            }
             // A layout the server has not answered stops being waited for (`ResizeResult::NoAnswer`).
             let answer_deadline = display_control
                 .lock()
@@ -4264,135 +4611,27 @@ where
                     let Some(cmd) = cmd_opt else {
                         break;
                     };
-                    match cmd {
-                        RemoteDesktopCommand::Disconnect => {
-                            let _ = ev_tx
-                                .send(RemoteDesktopEvent::Disconnected(
-                                    DisconnectReason::ClientRequested,
-                                ))
-                                .await;
-                            return Ok(());
-                        }
-                        RemoteDesktopCommand::SetViewOnly(v) => {
-                            if v && prev_buttons != 0 {
-                                for pkt in encode_fastpath_mouse(last_x, last_y, 0, &mut prev_buttons) {
-                                    writer
-                                        .write_all(&pkt)
-                                        .await
-                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                                }
-                                writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                                prev_buttons = 0;
-                            }
-                            view_only = v;
-                        }
-                        RemoteDesktopCommand::Pointer { x, y, buttons } => {
-                            if !view_only {
-                                last_x = x;
-                                last_y = y;
-                                for pkt in encode_fastpath_mouse(x, y, buttons, &mut prev_buttons) {
-                                    writer
-                                        .write_all(&pkt)
-                                        .await
-                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                                }
-                                writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                            }
-                        }
-                        RemoteDesktopCommand::Key { keysym, scancode, down } => {
-                            if !view_only {
-                                let pkts = match plan_key(scancode, keysym, unicode_input) {
-                                    KeyPlan::Scancode { code, extended } => {
-                                        vec![encode_fastpath_scancode(code, extended, down)]
-                                    }
-                                    KeyPlan::Unicode(ch) => encode_unicode_key(ch, down),
-                                    KeyPlan::Unsupported => {
-                                        if down && !unicode_unavailable_told {
-                                            unicode_unavailable_told = true;
-                                            let _ = ev_tx
-                                                .send(RemoteDesktopEvent::UnicodeInputUnavailable)
-                                                .await;
-                                        }
-                                        Vec::new()
-                                    }
-                                    KeyPlan::Ignore => Vec::new(),
-                                };
-                                for pkt in &pkts {
-                                    writer
-                                        .write_all(pkt)
-                                        .await
-                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                                }
-                                if !pkts.is_empty() {
-                                    writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                                }
-                            }
-                        }
-                        RemoteDesktopCommand::SendCtrlAltDel => {
-                            if !view_only {
-                                for (code, ext, down) in [
-                                    (0x1Du8, false, true),  // Left Ctrl
-                                    (0x38u8, false, true),  // Left Alt
-                                    (0x53u8, true, true),   // Delete (extended)
-                                    (0x53u8, true, false),
-                                    (0x38u8, false, false),
-                                    (0x1Du8, false, false),
-                                ] {
-                                    let pkt = encode_fastpath_scancode(code, ext, down);
-                                    writer
-                                        .write_all(&pkt)
-                                        .await
-                                        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                                }
-                                writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
-                            }
-                        }
-                        RemoteDesktopCommand::ClientClipboard(text) => {
-                            if let Some(chan) = hs.cliprdr_channel {
-                                let chunks = cliprdr.set_local_clipboard(&text, view_only);
-                                write_svc_chunks(&mut writer, hs.user_id, chan, &chunks).await?;
-                            }
-                        }
-                        RemoteDesktopCommand::SetClipboardEnabled(en) => {
-                            cliprdr.set_enabled(en);
-                        }
-                        RemoteDesktopCommand::RequestResize { width, height, id } => {
-                            // Without the channel `display_control` is never supported, so the
-                            // outcome is `Unsupported`.
-                            let (pdu, outcome) = display_control
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .build_resize_pdu(
-                                    width,
-                                    height,
-                                    id,
-                                    view_only,
-                                    std::time::Instant::now(),
-                                );
-                            send_display_control_pdu(
-                                &mut writer,
-                                hs.user_id,
-                                hs.drdynvc_channel,
-                                dvc_mux.channel_id(DISPLAY_CONTROL_DVC_NAME),
-                                pdu,
-                            )
-                            .await?;
-                            let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(outcome)).await;
-                        }
-                        RemoteDesktopCommand::CancelResize => {
-                            let cancelled = display_control
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .cancel_resize();
-                            if let Some(o) = cancelled {
-                                let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
-                            }
-                        }
-                        RemoteDesktopCommand::ClientClipboardImage(_)
-                        | RemoteDesktopCommand::RequestClipboardImage
-                        | RemoteDesktopCommand::SetAudioMuted(_)
-                        | RemoteDesktopCommand::StopFolderSharing
-                        | RemoteDesktopCommand::SetVncQuality(_) => {}
+                    if handle_rdp_command(
+                        cmd,
+                        hs.user_id,
+                        hs.cliprdr_channel,
+                        hs.drdynvc_channel,
+                        &mut view_only,
+                        &mut prev_buttons,
+                        &mut last_x,
+                        &mut last_y,
+                        unicode_input,
+                        &mut unicode_unavailable_told,
+                        &mut cliprdr,
+                        &mut rdpsnd,
+                        dvc_mux.channel_id(DISPLAY_CONTROL_DVC_NAME),
+                        &display_control,
+                        &mut writer,
+                        &ev_tx,
+                    )
+                    .await?
+                    {
+                        return Ok(());
                     }
                 }
                 pdu_res = pdu_reader.next_pdu(&mut reader), if !socket_stalled => {
@@ -4409,18 +4648,14 @@ where
                                 match svc {
                                     StaticChannel::Cliprdr => {
                                         let act = cliprdr.on_svc_pdu(body, view_only);
-                                        write_svc_chunks(
+                                        apply_cliprdr_actions(
                                             &mut writer,
                                             hs.user_id,
-                                            chan,
-                                            &act.outbound_chunks,
+                                            Some(chan),
+                                            act,
+                                            &ev_tx,
                                         )
                                         .await?;
-                                        if let Some(text) = act.server_clipboard {
-                                            let _ = ev_tx
-                                                .send(RemoteDesktopEvent::ServerClipboard(text))
-                                                .await;
-                                        }
                                     }
                                     StaticChannel::Drdynvc => {
                                         handle_drdynvc_pdu(
@@ -4435,6 +4670,20 @@ where
                                         )
                                         .await?;
                                     }
+                                    StaticChannel::Rdpsnd => {
+                                        if let Some(snd) = rdpsnd.as_mut() {
+                                            let chunks = snd.on_svc_pdu(body);
+                                            write_svc_chunks(&mut writer, hs.user_id, chan, &chunks)
+                                                .await?;
+                                        }
+                                    }
+                                    StaticChannel::Rdpdr => {
+                                        if let Some(stub) = rdpdr_stub.as_mut() {
+                                            let chunks = stub.on_svc_pdu(body);
+                                            write_svc_chunks(&mut writer, hs.user_id, chan, &chunks)
+                                                .await?;
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -4447,17 +4696,29 @@ where
                                 && pdu_type == (PDUTYPE_DEACTIVATEALLPDU & 0x000F)
                             {
                                 fastpath.reset();
+                                let deact_act = cliprdr.on_deactivated();
+                                apply_cliprdr_actions(
+                                    &mut writer,
+                                    hs.user_id,
+                                    hs.cliprdr_channel,
+                                    deact_act,
+                                    &ev_tx,
+                                )
+                                .await?;
                                 match handle_deactivation_reactivation(
                                     timeout_dur,
                                     hs.user_id,
                                     hs.io_channel,
                                     &static_channels,
+                                    hs.cliprdr_channel,
                                     hs.drdynvc_channel,
                                     &mut cur_w,
                                     &mut cur_h,
                                     &mut last_reported_size,
                                     &mut view_only,
                                     &mut cliprdr,
+                                    &mut rdpsnd,
+                                    &mut rdpdr_stub,
                                     &mut dvc_mux,
                                     &display_control,
                                     &mut gfx_worker,
@@ -8647,11 +8908,14 @@ mod tests {
             1003,
             &static_channels,
             None,
+            None,
             &mut cur_w,
             &mut cur_h,
             &mut last_reported_size,
             &mut view_only,
             &mut cliprdr,
+            &mut None,
+            &mut None,
             &mut dvc_mux,
             &display_control,
             &mut gfx_worker,
@@ -8943,5 +9207,499 @@ mod tests {
             worker.queue.queued_bytes_for_ack(),
             (MAX_GFX_QUEUE_MESSAGES * 100 + 500) as u32
         );
+    }
+
+    async fn read_client_svc_pdu<R: AsyncRead + Unpin>(r: &mut R, expected_chan: u16) -> Vec<u8> {
+        let mut reasm = cliprdr::SvcReassembler::new(cliprdr::MAX_CLIPRDR_IMAGE_PDU);
+        loop {
+            let IncomingPdu::Tpkt(tpkt) = tokio::time::timeout(Duration::from_secs(2), read_pdu(r))
+                .await
+                .expect("timeout waiting for client SVC PDU")
+                .unwrap()
+            else {
+                continue;
+            };
+            // MCS SendDataRequest (0x64): X.224 (3) + tag (1) + initiator (2) + chan (2) + flags (1) + len (1-2)
+            assert!(tpkt.len() >= 11 && tpkt[3] == MCS_SEND_DATA_REQ);
+            let chan = u16::from_be_bytes([tpkt[6], tpkt[7]]);
+            if chan != expected_chan {
+                continue;
+            }
+            let payload_off = if (tpkt[9] & 0x80) != 0 { 11 } else { 10 };
+            if let Some(pdu) = reasm.push_chunk(&tpkt[payload_off..]) {
+                return pdu;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rdpsnd_and_rdpdr_stub_mock_server_session_with_mute_and_close_on_exit() {
+        use crate::remote_desktop::{AudioSink, PcmFormat};
+
+        #[derive(Default)]
+        struct SessionSinkState {
+            opened: Vec<PcmFormat>,
+            pushed: Vec<Vec<u8>>,
+            closed: usize,
+        }
+        struct SessionSink(Mutex<SessionSinkState>);
+        impl AudioSink for SessionSink {
+            fn open(&self, format: PcmFormat) -> Result<(), String> {
+                self.0.lock().unwrap().opened.push(format);
+                Ok(())
+            }
+            fn push(&self, pcm: &[u8]) -> usize {
+                self.0.lock().unwrap().pushed.push(pcm.to_vec());
+                pcm.len()
+            }
+            fn close(&self) {
+                self.0.lock().unwrap().closed += 1;
+            }
+        }
+
+        const DVC_SVC: u16 = 1005;
+        const SND_SVC: u16 = 1007;
+        const DR_SVC: u16 = 1008;
+
+        let sink = Arc::new(SessionSink(Mutex::new(SessionSinkState::default())));
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            audio: Some(Arc::clone(&sink) as Arc<dyn AudioSink>),
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let IncomingPdu::Tpkt(mcs_init) = read_pdu(&mut srv_r).await.unwrap() else {
+            panic!("expected MCS Connect-Initial");
+        };
+        // Verify client requested drdynvc, rdpsnd, AND rdpdr in CS_NET!
+        assert!(mcs_init.windows(8).any(|w| w == DRDYNVC_CHANNEL_NAME));
+        assert!(mcs_init.windows(8).any(|w| w == RDPSND_CHANNEL_NAME));
+        assert!(mcs_init.windows(8).any(|w| w == RDPDR_CHANNEL_NAME));
+
+        serve_mcs_setup(
+            &mut srv_r,
+            &mut srv_w,
+            &[DVC_SVC, SND_SVC, DR_SVC],
+            &[1006, 1003, DVC_SVC, SND_SVC, DR_SVC],
+        )
+        .await
+        .unwrap();
+        let IncomingPdu::Tpkt(info_tpkt) = read_pdu(&mut srv_r).await.unwrap() else {
+            panic!("expected Client Info PDU");
+        };
+        // Client Info PDU must have INFO_NOAUDIOPLAYBACK (0x0008_0000) cleared when audio is on.
+        let info_off = if (info_tpkt[9] & 0x80) != 0 { 11 } else { 10 };
+        let info_flags =
+            u32::from_le_bytes(info_tpkt[info_off + 8..info_off + 12].try_into().unwrap());
+        assert_eq!(info_flags & 0x0008_0000, 0);
+
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        // 1. Exercise SilentRdpdrStub handshake (must announce 0 devices on User Logged On).
+        let mut srv_ann = Vec::new();
+        srv_ann.extend_from_slice(&0x4472u16.to_le_bytes());
+        srv_ann.extend_from_slice(&0x496Eu16.to_le_bytes());
+        srv_ann.extend_from_slice(&1u16.to_le_bytes());
+        srv_ann.extend_from_slice(&12u16.to_le_bytes());
+        srv_ann.extend_from_slice(&0xABCD_1234u32.to_le_bytes());
+        for c in cliprdr::chunk_svc_pdu(&srv_ann, 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(DR_SVC, &c))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+
+        let ann_rsp = read_client_svc_pdu(&mut srv_r, DR_SVC).await;
+        assert_eq!(u16::from_le_bytes([ann_rsp[2], ann_rsp[3]]), 0x4343);
+        let name_req = read_client_svc_pdu(&mut srv_r, DR_SVC).await;
+        assert_eq!(u16::from_le_bytes([name_req[2], name_req[3]]), 0x434E);
+
+        let srv_cap = [0x72, 0x44, 0x50, 0x53, 0, 0, 0, 0];
+        for c in cliprdr::chunk_svc_pdu(&srv_cap, 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(DR_SVC, &c))
+                .await
+                .unwrap();
+        }
+        let logged_on = [0x72, 0x44, 0x4C, 0x55];
+        for c in cliprdr::chunk_svc_pdu(&logged_on, 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(DR_SVC, &c))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+
+        let cap_rsp = read_client_svc_pdu(&mut srv_r, DR_SVC).await;
+        assert_eq!(u16::from_le_bytes([cap_rsp[2], cap_rsp[3]]), 0x4350);
+        let dev_list = read_client_svc_pdu(&mut srv_r, DR_SVC).await;
+        assert_eq!(u16::from_le_bytes([dev_list[2], dev_list[3]]), 0x4441);
+        assert_eq!(u32::from_le_bytes(dev_list[4..8].try_into().unwrap()), 0);
+
+        // 2. Exercise RDPSND formats -> quality -> training -> Wave2 -> Mute -> Wave2.
+        let mut srv_fmts = vec![0x07, 0, 38, 0]; // 20 + 18 = 38
+        srv_fmts.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
+        srv_fmts.extend_from_slice(&0u32.to_le_bytes()); // dwVolume
+        srv_fmts.extend_from_slice(&0u32.to_le_bytes()); // dwPitch
+        srv_fmts.extend_from_slice(&0u16.to_le_bytes()); // wDGramPort
+        srv_fmts.extend_from_slice(&1u16.to_le_bytes()); // wNumberOfFormats = 1
+        srv_fmts.push(0); // cLastBlockConfirmed
+        srv_fmts.extend_from_slice(&6u16.to_le_bytes()); // wVersion = 6
+        srv_fmts.push(0); // bPad
+        // PCM 44100 Hz, 2ch, 16-bit
+        srv_fmts.extend_from_slice(&1u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&2u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&44_100u32.to_le_bytes());
+        srv_fmts.extend_from_slice(&176_400u32.to_le_bytes());
+        srv_fmts.extend_from_slice(&4u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&16u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&0u16.to_le_bytes());
+        for c in cliprdr::chunk_svc_pdu(&srv_fmts, 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(SND_SVC, &c))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+
+        let cli_fmts = read_client_svc_pdu(&mut srv_r, SND_SVC).await;
+        assert_eq!(cli_fmts[0], 0x07);
+        let cli_qual = read_client_svc_pdu(&mut srv_r, SND_SVC).await;
+        assert_eq!(cli_qual[0], 0x0C);
+
+        // Send Wave2 while unmuted
+        let mut wave1 = vec![
+            0x0D, 0, 16, 0, 0x10, 0x00, 0x00, 0x00, 1, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        wave1.extend_from_slice(&[1, 2, 3, 4]);
+        for c in cliprdr::chunk_svc_pdu(&wave1, 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(SND_SVC, &c))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+        let cfm1 = read_client_svc_pdu(&mut srv_r, SND_SVC).await;
+        assert_eq!((cfm1[0], cfm1[6]), (0x05, 1));
+        assert_eq!(sink.0.lock().unwrap().pushed.len(), 1);
+
+        // Mute audio, then send Wave2 #2: must still confirm, must NOT push to sink!
+        cmd_tx
+            .send(RemoteDesktopCommand::SetAudioMuted(true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut wave2 = vec![
+            0x0D, 0, 16, 0, 0x20, 0x00, 0x00, 0x00, 2, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        wave2.extend_from_slice(&[5, 6, 7, 8]);
+        for c in cliprdr::chunk_svc_pdu(&wave2, 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(SND_SVC, &c))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+        let cfm2 = read_client_svc_pdu(&mut srv_r, SND_SVC).await;
+        assert_eq!((cfm2[0], cfm2[6]), (0x05, 2));
+        assert_eq!(sink.0.lock().unwrap().pushed.len(), 1);
+
+        // Disconnect must close the AudioSink cleanly.
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+        assert!(sink.0.lock().unwrap().closed >= 1);
+    }
+
+    #[tokio::test]
+    async fn image_clipboard_mock_server_offer_request_receive_and_send() {
+        const CLIP_SVC: u16 = 1004;
+        const DVC_SVC: u16 = 1005;
+
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            clipboard_mode: RdpClipboardMode::Bidirectional,
+            clipboard_images: true,
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(
+            &mut srv_r,
+            &mut srv_w,
+            &[CLIP_SVC, DVC_SVC],
+            &[1006, 1003, CLIP_SVC, DVC_SVC],
+        )
+        .await
+        .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+
+        let build_clip = |msg_type: u16, msg_flags: u16, data: &[u8]| {
+            let mut p = Vec::with_capacity(8 + data.len());
+            p.extend_from_slice(&msg_type.to_le_bytes());
+            p.extend_from_slice(&msg_flags.to_le_bytes());
+            p.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            p.extend_from_slice(data);
+            p
+        };
+
+        // 1. Server sends CB_CLIP_CAPS (long names) + CB_MONITOR_READY.
+        let mut caps = Vec::new();
+        caps.extend_from_slice(&1u16.to_le_bytes());
+        caps.extend_from_slice(&0u16.to_le_bytes());
+        caps.extend_from_slice(&1u16.to_le_bytes()); // GENERAL
+        caps.extend_from_slice(&12u16.to_le_bytes());
+        caps.extend_from_slice(&2u32.to_le_bytes()); // v2
+        caps.extend_from_slice(&2u32.to_le_bytes()); // CB_USE_LONG_FORMAT_NAMES
+        for pdu in [build_clip(0x0007, 0, &caps), build_clip(0x0001, 0, &[])] {
+            for c in cliprdr::chunk_svc_pdu(&pdu, 0) {
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(CLIP_SVC, &c))
+                    .await
+                    .unwrap();
+            }
+        }
+        srv_w.flush().await.unwrap();
+        let _ = read_client_svc_pdu(&mut srv_r, CLIP_SVC).await; // Client CAPS
+        let _ = read_client_svc_pdu(&mut srv_r, CLIP_SVC).await; // Empty FORMAT_LIST
+
+        // 2. Server announces CF_DIB (8): client must ACK + emit ServerClipboardImageOffered,
+        //    and MUST NOT auto-fetch!
+        let mut dib_offer = Vec::new();
+        dib_offer.extend_from_slice(&cliprdr::CF_DIB.to_le_bytes());
+        dib_offer.extend_from_slice(&[0u8; 2]);
+        for c in cliprdr::chunk_svc_pdu(&build_clip(0x0002, 0, &dib_offer), 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(CLIP_SVC, &c))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+
+        let fl_ack = read_client_svc_pdu(&mut srv_r, CLIP_SVC).await;
+        assert_eq!(u16::from_le_bytes([fl_ack[0], fl_ack[1]]), 0x0003); // CB_FORMAT_LIST_RESPONSE
+        let ev_offer = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_offer, RemoteDesktopEvent::ServerClipboardImageOffered);
+
+        // 3. User requests image -> client sends CB_FORMAT_DATA_REQUEST(CF_DIB).
+        cmd_tx
+            .send(RemoteDesktopCommand::RequestClipboardImage)
+            .await
+            .unwrap();
+        let data_req = read_client_svc_pdu(&mut srv_r, CLIP_SVC).await;
+        assert_eq!(u16::from_le_bytes([data_req[0], data_req[1]]), 0x0004);
+        assert_eq!(
+            u32::from_le_bytes(data_req[8..12].try_into().unwrap()),
+            cliprdr::CF_DIB
+        );
+
+        // Server responds with valid 2x1 DIB -> client decodes/re-encodes and emits ServerClipboardImage.
+        let dib_bytes =
+            cliprdr::encode_rgba_to_dib(2, 1, &[10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+        for c in cliprdr::chunk_svc_pdu(&build_clip(0x0005, 0x0001, &dib_bytes), 0) {
+            srv_w
+                .write_all(&wrap_mcs_send_data_ind_on(CLIP_SVC, &c))
+                .await
+                .unwrap();
+        }
+        srv_w.flush().await.unwrap();
+        let ev_img = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let RemoteDesktopEvent::ServerClipboardImage(received_png) = ev_img else {
+            panic!("expected ServerClipboardImage, got {ev_img:?}");
+        };
+        assert!(received_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 4. Client sends ClientClipboardImage -> server ACKs format list and requests CF_DIB.
+        cmd_tx
+            .send(RemoteDesktopCommand::ClientClipboardImage(received_png))
+            .await
+            .unwrap();
+        let cli_fl = read_client_svc_pdu(&mut srv_r, CLIP_SVC).await;
+        assert_eq!(u16::from_le_bytes([cli_fl[0], cli_fl[1]]), 0x0002);
+        // Send CB_FORMAT_LIST_RESPONSE(OK) + CB_FORMAT_DATA_REQUEST(CF_DIB)
+        for pdu in [
+            build_clip(0x0003, 0x0001, &[]),
+            build_clip(0x0004, 0, &cliprdr::CF_DIB.to_le_bytes()),
+        ] {
+            for c in cliprdr::chunk_svc_pdu(&pdu, 0) {
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(CLIP_SVC, &c))
+                    .await
+                    .unwrap();
+            }
+        }
+        srv_w.flush().await.unwrap();
+
+        let cli_dib_rsp = read_client_svc_pdu(&mut srv_r, CLIP_SVC).await;
+        assert_eq!(u16::from_le_bytes([cli_dib_rsp[0], cli_dib_rsp[1]]), 0x0005);
+        assert_eq!(u16::from_le_bytes([cli_dib_rsp[2], cli_dib_rsp[3]]), 0x0001);
+        let dlen = u32::from_le_bytes(cli_dib_rsp[4..8].try_into().unwrap()) as usize;
+        assert!(cliprdr::decode_dib_to_png(&cli_dib_rsp[8..8 + dlen]).is_ok());
+
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
+    }
+
+    #[tokio::test]
+    async fn prequeued_initial_mute_prevents_audio_sink_open_and_push() {
+        use crate::remote_desktop::{AudioSink, PcmFormat};
+
+        #[derive(Default)]
+        struct CountingSinkState {
+            opened: usize,
+            pushed: usize,
+        }
+        struct CountingSink(Mutex<CountingSinkState>);
+        impl AudioSink for CountingSink {
+            fn open(&self, _format: PcmFormat) -> Result<(), String> {
+                self.0.lock().unwrap().opened += 1;
+                Ok(())
+            }
+            fn push(&self, pcm: &[u8]) -> usize {
+                self.0.lock().unwrap().pushed += 1;
+                pcm.len()
+            }
+            fn close(&self) {}
+        }
+
+        const DVC_SVC: u16 = 1005;
+        const SND_SVC: u16 = 1007;
+        const DR_SVC: u16 = 1008;
+
+        let sink = Arc::new(CountingSink(Mutex::new(CountingSinkState::default())));
+        let (srv_stream, cli_stream) = tokio::io::duplex(128 * 1024);
+        let (srv_r, mut srv_w) = tokio::io::split(srv_stream);
+        let (cli_r, cli_w) = tokio::io::split(cli_stream);
+        let fb = Arc::new(Mutex::new(Framebuffer::new(16, 16).unwrap()));
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+
+        // Queue SetAudioMuted(true) BEFORE the session even starts (same as RemoteDesktopView::start
+        // on connect/reconnect).
+        cmd_tx
+            .send(RemoteDesktopCommand::SetAudioMuted(true))
+            .await
+            .unwrap();
+
+        let cfg = RemoteDesktopConfig {
+            protocol: RemoteDesktopProtocol::Rdp,
+            host: "127.0.0.1".into(),
+            port: 3389,
+            width: 16,
+            height: 16,
+            audio: Some(Arc::clone(&sink) as Arc<dyn AudioSink>),
+            ..Default::default()
+        };
+        let cli_task = tokio::spawn(async move {
+            run_after_transport(cfg, true, BufReader::new(cli_r), cli_w, fb, cmd_rx, ev_tx).await
+        });
+
+        let mut srv_r = BufReader::new(srv_r);
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_mcs_setup(
+            &mut srv_r,
+            &mut srv_w,
+            &[DVC_SVC, SND_SVC, DR_SVC],
+            &[1006, 1003, DVC_SVC, SND_SVC, DR_SVC],
+        )
+        .await
+        .unwrap();
+        let _ = read_pdu(&mut srv_r).await.unwrap();
+        serve_activation(&mut srv_r, &mut srv_w, &build_demand_active_pdu(26, 1))
+            .await
+            .unwrap();
+
+        // Immediately push SNDC_FORMATS + SNDC_WAVE2 back-to-back into the socket right after
+        // activation so both cmd_rx and pdu_reader are ready simultaneously!
+        let mut srv_fmts = vec![0x07, 0, 38, 0];
+        srv_fmts.extend_from_slice(&0u32.to_le_bytes());
+        srv_fmts.extend_from_slice(&0u32.to_le_bytes());
+        srv_fmts.extend_from_slice(&0u32.to_le_bytes());
+        srv_fmts.extend_from_slice(&0u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&1u16.to_le_bytes());
+        srv_fmts.push(0);
+        srv_fmts.extend_from_slice(&6u16.to_le_bytes());
+        srv_fmts.push(0);
+        srv_fmts.extend_from_slice(&1u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&2u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&44_100u32.to_le_bytes());
+        srv_fmts.extend_from_slice(&176_400u32.to_le_bytes());
+        srv_fmts.extend_from_slice(&4u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&16u16.to_le_bytes());
+        srv_fmts.extend_from_slice(&0u16.to_le_bytes());
+        let mut wave1 = vec![
+            0x0D, 0, 16, 0, 0x10, 0x00, 0x00, 0x00, 1, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        wave1.extend_from_slice(&[1, 2, 3, 4]);
+        for pdu in [&srv_fmts, &wave1] {
+            for c in cliprdr::chunk_svc_pdu(pdu, 0) {
+                srv_w
+                    .write_all(&wrap_mcs_send_data_ind_on(SND_SVC, &c))
+                    .await
+                    .unwrap();
+            }
+        }
+        srv_w.flush().await.unwrap();
+
+        let _ = ev_rx.recv().await.unwrap(); // Connected
+        let cli_fmts = read_client_svc_pdu(&mut srv_r, SND_SVC).await;
+        assert_eq!(cli_fmts[0], 0x07);
+        let cli_qual = read_client_svc_pdu(&mut srv_r, SND_SVC).await;
+        assert_eq!(cli_qual[0], 0x0C);
+        let cfm1 = read_client_svc_pdu(&mut srv_r, SND_SVC).await;
+        assert_eq!((cfm1[0], cfm1[6]), (0x05, 1));
+
+        // AudioSink::open and AudioSink::push must NEVER have been called!
+        {
+            let guard = sink.0.lock().unwrap();
+            assert_eq!(guard.opened, 0);
+            assert_eq!(guard.pushed, 0);
+        }
+
+        let _ = cmd_tx.send(RemoteDesktopCommand::Disconnect).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_task).await;
     }
 }

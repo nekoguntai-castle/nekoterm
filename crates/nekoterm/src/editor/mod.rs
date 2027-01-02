@@ -4228,25 +4228,59 @@ impl BookmarkEditor {
                     cx.listener(move |this, _e, _w, cx| {
                         this.sync(cx);
                         this.m.rdp_clipboard_mode = v;
+                        if v == nekoterm_store::model::RdpClipboardMode::Off {
+                            this.m.rdp_clipboard_images = false;
+                        }
                         this.on_changed(cx);
                     }),
                 )
             };
+            let mut clip_col = div().vbox().gap(px(4.0)).child(segmented(
+                "rdp-clipboard-mode",
+                &p,
+                vec![
+                    clip_pick("Off", nekoterm_store::model::RdpClipboardMode::Off, cx),
+                    clip_pick(
+                        "Manual",
+                        nekoterm_store::model::RdpClipboardMode::Manual,
+                        cx,
+                    ),
+                    clip_pick(
+                        "Bidirectional",
+                        nekoterm_store::model::RdpClipboardMode::Bidirectional,
+                        cx,
+                    ),
+                ],
+            ));
+            if m.rdp_clipboard_mode != nekoterm_store::model::RdpClipboardMode::Off {
+                clip_col = clip_col
+                    .child(self.check(
+                        "rdp-clip-images".into(),
+                        "Also share images",
+                        m.rdp_clipboard_images,
+                        cx,
+                        |m| m.rdp_clipboard_images = !m.rdp_clipboard_images,
+                    ))
+                    .child(message(
+                        "Images are fetched only when you click Copy remote image. Private tabs keep clipboard manual.",
+                        p.text_dim,
+                    ));
+            }
             c = c.child(form_row(
                 "Clipboard",
                 Some("Private tabs limit clipboard to Manual; View-only disables outbound clipboard.".into()),
-                segmented(
-                    "rdp-clipboard-mode",
-                    &p,
-                    vec![
-                        clip_pick("Off", nekoterm_store::model::RdpClipboardMode::Off, cx),
-                        clip_pick("Manual", nekoterm_store::model::RdpClipboardMode::Manual, cx),
-                        clip_pick(
-                            "Bidirectional",
-                            nekoterm_store::model::RdpClipboardMode::Bidirectional,
-                            cx,
-                        ),
-                    ],
+                clip_col,
+                &p,
+            ));
+            c = c.child(form_row(
+                "Sound",
+                Some("Redirects uncompressed PCM audio from the remote session. Mute anytime from the session bar.".into()),
+                self.check(
+                    "rdp-play-sound".into(),
+                    "Play remote audio",
+                    m.rdp_play_sound,
+                    cx,
+                    |m| m.rdp_play_sound = !m.rdp_play_sound,
                 ),
                 &p,
             ));

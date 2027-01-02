@@ -1,8 +1,8 @@
 # Remote desktop (RDP and VNC)
 
 NekoTerm has built-in RDP and VNC clients with no external remote-desktop library. Sessions open in an ordinary tab or
-split pane, with a control strip at the top for scaling, view-only mode, clipboard actions, dynamic resize, VNC picture
-quality, Ctrl+Alt+Del and Reconnect.
+split pane, with a control strip at the top for scaling, view-only mode, clipboard actions, sound mute, dynamic resize,
+VNC picture quality, Ctrl+Alt+Del and Reconnect.
 
 ## VNC encodings and picture quality
 
@@ -72,10 +72,34 @@ reconnects and notes on the disconnect banner when they differ from the bookmark
   (machine-local, never exported or synced). A different certificate later is refused before any password is sent, with
   a **Certificate changed** review window showing old and new fingerprints.
 
+## Sound (RDP)
+
+An RDP bookmark can enable **Play remote audio** under **Sound** (off by default) to redirect uncompressed PCM audio
+over the `rdpsnd` virtual channel (16-bit signed PCM, mono or stereo, 8 kHz to 48 kHz; AAC and Opus are not used).
+
+- **Per-stream mute and volume**: server volume PDUs adjust only the session's audio stream, never the system volume.
+  While sound is enabled, the session strip shows a **Sound: On / Muted** chip; clicking mutes or unmutes the stream
+  and is kept across reconnects in that tab. **View-only** does not disable the mute control.
+- **Platform audio backends**: Linux uses pure-Rust `pulseaudio` (connecting to PulseAudio or PipeWire's Pulse socket
+  with low-latency buffer settings and no `libasound` dependency). Windows and macOS use `cpal` (WASAPI / CoreAudio).
+  If no audio server or output device is available, the tab emits one notice and the session continues silently.
+- **Windows compatibility**: when sound is enabled without a shared folder, NekoTerm also announces a minimal `rdpdr`
+  channel (completing its handshake with no devices) because Windows silences `rdpsnd` unless `rdpdr` is present.
+
 ## Clipboard
 
 - **RDP** (`cliprdr`) supports **Off**, **Manual** and **Bidirectional** text modes. Private tabs clamp Bidirectional to
   Manual; View-only disables outbound clipboard.
+- **RDP image clipboard**: when RDP clipboard is **Manual** or **Bidirectional**, a bookmark can opt in to **Also share
+  images** (off by default). NekoTerm negotiates `PNG` and `CF_DIB` (preferring `PNG`). Remote images are **never**
+  fetched automatically on announcement: when the server offers an image, the strip shows **Copy remote image**, which
+  fetches, validates, decodes and re-encodes the image as PNG before writing it to the OS clipboard (nothing sent by the
+  server reaches the OS clipboard unparsed). Local images sent to the remote desktop are likewise decoded and re-encoded
+  as clean PNG, stripping source metadata. Private tabs keep image clipboard manual-only, and edit-and-retry to a
+  different host or port drops image sharing.
+- **Wayland image clipboard fallback**: OS image writes use `arboard` (`wayland-data-control` on Wayland). If a Wayland
+  compositor does not expose the data-control protocol, NekoTerm explains why and shows a **Save image as...** chip in
+  the strip so the fetched PNG can be saved directly to a file.
 - **VNC** is manual only: **Send clipboard** sends local text and **Copy remote clipboard** copies text received from
   the server. VNC cut text is Latin-1 only; characters outside Latin-1 arrive as `?` and the tab warns when that
   happens.
@@ -103,12 +127,15 @@ reconnects and notes on the disconnect banner when they differ from the bookmark
   cache capped at 16 MiB and 4096 slots (`SMALL_CACHE`); ZGFX segments at most 65,535 bytes and 64 MiB total
   decompressed; per-frame painted pixels capped at 8× the output size.
 - Clipboard text: capped at 1 MiB and sanitized before reaching the UI or OS clipboard.
+- Clipboard images (RDP): capped at 32 MiB encoded payload, 4096 pixels per side and 8,388,608 pixels in total; DIB
+  headers are parsed and bounds-checked by hand (1/4/8/24/32 bpp, no embedded JPEG/PNG) and re-encoded as PNG.
+- Audio playback (RDP `rdpsnd`): wave PDUs capped at 1 MiB, 500 ms bounded PCM ring buffer (dropping oldest whole frames
+  when full to preserve stereo L/R alignment), format changes capped at 4 per second.
 - Certificate pin store: up to 256 pinned hosts (refuses new pins when full; never evicts).
 
 ## Not yet included
 
-- RDP audio playback (`rdpsnd`), image clipboard (`CF_DIB` / `PNG`) and folder sharing (`rdpdr`) are planned in
-  follow-up work.
+- RDP folder sharing (`rdpdr`) is planned in follow-up work.
 - VNC cursor pseudo-encoding, VNC Extended Clipboard, and continuous updates are not implemented.
 - RealVNC proprietary login, UltraVNC MS-Logon, Apple Remote Desktop (macOS Remote Management), Tight and RA2 VNC
   security types are not supported; enable standard VNC password or VeNCrypt on the server.

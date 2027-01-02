@@ -13,8 +13,8 @@
 # with `RUSTC_BOOTSTRAP=1 cargo fuzz run <target> <file>`.
 #
 # Targets: tmux_parser, tmux_layout, term_stream, shell_osc, deep_link, ssh_config, ppk_header,
-# bookmark_import, bookmark_parse, vnc_session, rdp_decoders, rdp_gfx, inband_machine, remote_names, files_names,
-# mosh_packet, mosh_frame, et_stream.
+# bookmark_import, bookmark_parse, vnc_session, rdp_decoders, rdp_gfx, rdp_rdpsnd, clipboard_dib,
+# inband_machine, remote_names, files_names, mosh_packet, mosh_frame, et_stream.
 # Targets write nothing outside the system temp directory.
 # Not run on the Windows development machine (Linux and CI only). See docs/TRACKER.md (Folded item files, verify/tmux-model).
 [package]
@@ -139,6 +139,20 @@ bench = false
 [[bin]]
 name = "rdp_gfx"
 path = "fuzz_targets/rdp_gfx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rdp_rdpsnd"
+path = "fuzz_targets/rdp_rdpsnd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "clipboard_dib"
+path = "fuzz_targets/clipboard_dib.rs"
 test = false
 doc = false
 bench = false
