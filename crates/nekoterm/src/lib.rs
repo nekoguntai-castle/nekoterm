@@ -582,6 +582,20 @@ fn resolve_open_dir(open: deep_link::Open) -> deep_link::Open {
 
 #[cfg(test)]
 mod main_dir_tests {
+    #[test]
+    fn the_ssh_command_takes_mosh_and_et() {
+        use nekoterm_store::model::SshTransport;
+        let parse = |a: &[&str]| super::parse_ssh(&mut a.iter().map(|s| s.to_string()));
+        assert_eq!(parse(&["box"]).unwrap().transport, SshTransport::Ssh);
+        assert_eq!(
+            parse(&["--mosh", "box"]).unwrap().transport,
+            SshTransport::Mosh
+        );
+        assert_eq!(
+            parse(&["box", "--et"]).unwrap().transport,
+            SshTransport::EternalTerminal
+        );
+    }
     use super::resolve_open_dir;
     use crate::deep_link::Open;
 

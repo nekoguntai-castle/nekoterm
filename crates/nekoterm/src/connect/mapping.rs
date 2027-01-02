@@ -1188,6 +1188,26 @@ mod tests {
     fn err(b: &Bookmark) -> PlanError {
         plan_from_bookmark(b, &none, &PlanDefaults::default()).unwrap_err()
     }
+    #[test]
+    fn the_transport_of_a_bookmark_is_planned_and_a_newer_one_refuses() {
+        use nekoterm_store::model::SshTransport;
+        let mut b = ssh("m", "box", "alice");
+        assert_eq!(plan(&b).resilient, None);
+        let set = |b: &mut Bookmark, t| {
+            let Session::Ssh(s) = &mut b.session else {
+                unreachable!()
+            };
+            s.transport = t;
+            s.transport_options.et_port = Some(2222);
+        };
+        set(&mut b, SshTransport::EternalTerminal);
+        let p = plan(&b).resilient.expect("ET");
+        assert_eq!(p.kind, crate::resilient::Kind::Et);
+        assert_eq!(p.options.et_port, Some(2222));
+        set(&mut b, SshTransport::Unknown("quic".into()));
+        assert_eq!(err(&b), PlanError::NewerTransport);
+        assert_eq!(err(&b).to_string(), "This bookmark needs a newer NekoTerm.");
+    }
     fn socks(port: u16, user: Option<&str>) -> Option<StoreProxy> {
         Some(StoreProxy::Socks5 {
             host: "px".into(),

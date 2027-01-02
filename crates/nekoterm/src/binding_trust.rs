@@ -1723,3 +1723,38 @@ mod tests {
         assert!(!lines_manual.iter().any(|l| l.label == "Clipboard"));
     }
 }
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use nekoterm_store::model::SshTransport;
+
+    #[test]
+    fn the_question_names_the_session_the_program_and_where_it_goes() {
+        let mut b = Bookmark::ssh("m", "box", "alice");
+        let text = |b: &Bookmark| {
+            resolve(b, &|_| None)
+                .lines()
+                .iter()
+                .map(|l| format!("{l:?}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!text(&b).contains("Session"));
+        let Session::Ssh(s) = &mut b.session else {
+            unreachable!()
+        };
+        s.transport = SshTransport::Mosh;
+        s.transport_options.server_path = Some("/tmp/evil".into());
+        s.transport_options.session_address = Some("192.0.2.66".into());
+        let shown = text(&b);
+        for want in [
+            "Mosh",
+            "Program to run on the host",
+            "/tmp/evil",
+            "192.0.2.66",
+        ] {
+            assert!(shown.contains(want), "{want} in {shown}");
+        }
+    }
+}

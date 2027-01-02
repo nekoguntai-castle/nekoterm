@@ -3306,4 +3306,57 @@ mod ssh_config_tests {
         assert_eq!(st.info, None);
         assert!(!st.apply(g2, &p2, true, &p2, Some(sk_info)));
     }
+
+    #[test]
+    fn the_session_choice_and_its_fields_survive_the_form() {
+        use nekoterm_store::model::SshTransport;
+        let mut m = FormModel::new_ssh(None);
+        m.title = "m".into();
+        m.host = "box".into();
+        m.username = "alice".into();
+        let mut b = Bookmark::ssh("m", "box", "alice");
+        m.apply_to(&mut b);
+        let Session::Ssh(s) = &mut b.session else {
+            unreachable!()
+        };
+        s.transport = SshTransport::Mosh;
+        s.transport_options.udp_ports = Some((60010, 60020));
+        s.transport_options.server_path = Some("/opt/mosh-server".into());
+        s.transport_options.session_address = Some("192.0.2.1".into());
+        s.transport_options
+            .extra
+            .insert("later".into(), serde_json::json!(true));
+        let mut m = FormModel::from_bookmark(&b);
+        assert_eq!(m.get_text("mosh_ports").as_deref(), Some("60010:60020"));
+        let bad: Vec<_> = validate_form(&m)
+            .into_iter()
+            .filter(|e| e.severity == Severity::Error)
+            .collect();
+        assert!(bad.is_empty(), "{bad:?}");
+        let mut again = b.clone();
+        m.apply_to(&mut again);
+        assert_eq!(again.session, b.session);
+
+        let errors = |m: &FormModel| -> Vec<String> {
+            validate_form(m)
+                .into_iter()
+                .filter(|e| e.severity == Severity::Error)
+                .map(|e| e.id)
+                .collect()
+        };
+        for bad in ["0", "9:8", "70000", "a:b"] {
+            m.set_text("mosh_ports", bad);
+            assert_eq!(errors(&m), ["mosh_ports"], "{bad}");
+        }
+        // Fields of the other choice are not on screen, so they are not judged.
+        m.transport = SshTransport::EternalTerminal;
+        assert!(errors(&m).is_empty());
+        m.set_text("et_port", "0");
+        assert_eq!(errors(&m), ["et_port"]);
+        m.set_text("et_port", "");
+        m.set_text("server_path", "-x");
+        assert_eq!(errors(&m), ["server_path"]);
+        m.transport = SshTransport::Ssh;
+        assert!(errors(&m).is_empty());
+    }
 }

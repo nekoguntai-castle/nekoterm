@@ -457,6 +457,17 @@ pub fn spawn_countdown<V: AutoReconnectHost>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ended_mosh_or_et_session_is_never_retried() {
+        let end = SessionEnd::Lost("gone".into());
+        let reason = Reason::ConnectionLost("gone".into());
+        assert!(is_retryable_end(Transport::Ssh, &end, &reason));
+        for t in [Transport::Mosh, Transport::Et] {
+            assert!(!is_retryable_end(t, &end, &reason));
+            assert!(!is_retryable_reason_for(t, &reason));
+        }
+    }
+
     use super::*;
 
     #[test]
