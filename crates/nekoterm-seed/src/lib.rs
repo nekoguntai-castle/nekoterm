@@ -516,4 +516,40 @@ mod tests {
             .expect("log settings");
         store.vault().lock();
     }
+
+    /// Bookmarks for `scripts/e2e-resilient.sh`: "Mosh" and "Eternal" (the resilient fixture) and "Deaf", a Mosh
+    /// bookmark on a UDP port nothing forwards, so its server never gets a datagram. They log in with the user's
+    /// ssh_config (the script's own, with the fixture's key).
+    #[test]
+    #[ignore = "writes bookmarks to $NEKOTERM_DATA_DIR"]
+    fn seed_resilient_bookmarks() {
+        use nekoterm_store::model::SshTransport;
+        let dir = std::env::var_os("NEKOTERM_DATA_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("set NEKOTERM_DATA_DIR");
+        let num = |name: &str| -> u16 {
+            std::env::var(name)
+                .expect("port variable")
+                .parse()
+                .expect("port number")
+        };
+        let (ssh, et) = (num("NEKOTERM_SEED_PORT"), num("NEKOTERM_SEED_ET_PORT"));
+        let udp = (num("NEKOTERM_SEED_UDP_LOW"), num("NEKOTERM_SEED_UDP_HIGH"));
+        let deaf = udp.1 + 1;
+        let store = open_store(&dir);
+        for (title, transport, ports) in [
+            ("Mosh", SshTransport::Mosh, Some(udp)),
+            ("Eternal", SshTransport::EternalTerminal, None),
+            ("Deaf", SshTransport::Mosh, Some((deaf, deaf))),
+        ] {
+            let mut b = Bookmark::ssh(title, "127.0.0.1", "tester");
+            if let nekoterm_store::Session::Ssh(s) = &mut b.session {
+                s.port = ssh;
+                s.transport = transport;
+                s.transport_options.udp_ports = ports;
+                s.transport_options.et_port = (ports.is_none()).then_some(et);
+            }
+            store.create_bookmark(b).expect("bookmark");
+        }
+    }
 }
