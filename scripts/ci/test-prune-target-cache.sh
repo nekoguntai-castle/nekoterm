@@ -139,17 +139,44 @@ expect_absent "T2 ci-test/deps/nekoterm-<hex>" "$T2/ci-test/deps/nekoterm-abcdef
 expect_present "T2 ci-test/deps/libnekoterm_core.rlib" "$T2/ci-test/deps/libnekoterm_core-1111222233334444.rlib"
 expect_present "T2 .ci-tree-stamp-crate-nekoterm-core" "$T2/.ci-tree-stamp-crate-nekoterm-core"
 
-# 4. Stale duplicate-hash sweeping: older hash (>300s behind newest) is pruned, while
-#    a concurrent hash built in the same job (<300s behind newest) is preserved.
+# 4. Stale duplicate-hash sweeping:
+#    - Extensionless test executables: keep only the newest hash per stem (and prune older hash + `.d`).
+#    - Library .rlib/.rmeta: warm-restore dual/triple active hashes (even from yesterday) are PRESERVED;
+#      only excess hashes beyond the 3 newest AND >7 days old are pruned.
 T3=$TMP_DIR/target-stale
 mkdir -p "$T3/ci-unit/deps"
-printf 'old\n' > "$T3/ci-unit/deps/libnekoterm_core-1111111111111111.rlib"
-printf 'new1\n' > "$T3/ci-unit/deps/libnekoterm_core-2222222222222222.rlib"
-printf 'new2\n' > "$T3/ci-unit/deps/libnekoterm_core-3333333333333333.rlib"
-touch -d '2020-01-01T00:00:00Z' "$T3/ci-unit/deps/libnekoterm_core-1111111111111111.rlib"
+printf 'old-bin\n' > "$T3/ci-unit/deps/sftp_suite-1111111111111111"
+chmod +x "$T3/ci-unit/deps/sftp_suite-1111111111111111"
+printf 'old-d\n' > "$T3/ci-unit/deps/sftp_suite-1111111111111111.d"
+printf 'new-bin\n' > "$T3/ci-unit/deps/sftp_suite-2222222222222222"
+chmod +x "$T3/ci-unit/deps/sftp_suite-2222222222222222"
+printf 'new-d\n' > "$T3/ci-unit/deps/sftp_suite-2222222222222222.d"
+touch -d '2026-01-01T00:00:00Z' "$T3/ci-unit/deps/sftp_suite-1111111111111111"
+touch -d '2026-01-02T00:00:00Z' "$T3/ci-unit/deps/sftp_suite-2222222222222222"
+
+# Warm restore: 2 active dual-hash rlibs where hash A is from yesterday (24h old) and hash B was rebuilt today.
+printf 'active-a\n' > "$T3/ci-unit/deps/libgpui-aaaaaaaaaaaaaaaa.rlib"
+printf 'active-b\n' > "$T3/ci-unit/deps/libgpui-bbbbbbbbbbbbbbbb.rlib"
+touch -d '2026-01-01T00:00:00Z' "$T3/ci-unit/deps/libgpui-aaaaaaaaaaaaaaaa.rlib"
+touch -d '2026-01-02T00:00:00Z' "$T3/ci-unit/deps/libgpui-bbbbbbbbbbbbbbbb.rlib"
+
+# Multi-week drift: 4 hashes of the same rlib where the 4th is >7 days behind newest -> only the 4th is pruned.
+for idx_h in "1:1111111111111111:2020-01-01T00:00:00Z" "2:2222222222222222:2026-01-01T00:00:00Z" "3:3333333333333333:2026-01-02T00:00:00Z" "4:4444444444444444:2026-01-03T00:00:00Z"; do
+  IFS=: read -r _ h ts <<< "$idx_h"
+  printf 'lib\n' > "$T3/ci-unit/deps/libnekoterm_core-${h}.rlib"
+  touch -d "$ts" "$T3/ci-unit/deps/libnekoterm_core-${h}.rlib"
+done
+
 bash "$PRUNE" "$T3" >/dev/null
-expect_absent "stale duplicate-hash rlib (>300s older)" "$T3/ci-unit/deps/libnekoterm_core-1111111111111111.rlib"
-expect_present "newest duplicate-hash rlib #1" "$T3/ci-unit/deps/libnekoterm_core-2222222222222222.rlib"
-expect_present "same-build duplicate-hash rlib #2 (<300s)" "$T3/ci-unit/deps/libnekoterm_core-3333333333333333.rlib"
+expect_absent "older duplicate test binary pruned" "$T3/ci-unit/deps/sftp_suite-1111111111111111"
+expect_absent "older duplicate test binary .d pruned" "$T3/ci-unit/deps/sftp_suite-1111111111111111.d"
+expect_present "newest test binary preserved" "$T3/ci-unit/deps/sftp_suite-2222222222222222"
+expect_present "newest test binary .d preserved" "$T3/ci-unit/deps/sftp_suite-2222222222222222.d"
+expect_present "warm-restore dual-hash rlib A (yesterday) preserved" "$T3/ci-unit/deps/libgpui-aaaaaaaaaaaaaaaa.rlib"
+expect_present "warm-restore dual-hash rlib B (today) preserved" "$T3/ci-unit/deps/libgpui-bbbbbbbbbbbbbbbb.rlib"
+expect_absent "excess >7d-old 4th rlib hash pruned" "$T3/ci-unit/deps/libnekoterm_core-1111111111111111.rlib"
+expect_present "newest 3 rlib hashes preserved (#2)" "$T3/ci-unit/deps/libnekoterm_core-2222222222222222.rlib"
+expect_present "newest 3 rlib hashes preserved (#3)" "$T3/ci-unit/deps/libnekoterm_core-3333333333333333.rlib"
+expect_present "newest 3 rlib hashes preserved (#4)" "$T3/ci-unit/deps/libnekoterm_core-4444444444444444.rlib"
 
 exit "$fail"

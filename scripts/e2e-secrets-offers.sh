@@ -87,7 +87,9 @@ reseed
 start_app
 $XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
 $XI seq key Tab sleep 0.2 key Return sleep 0.6
-$XI seq type "$MASTER" key Return sleep 1.5
+M1_EV=$(log_count "E2E_EVENT modals n=1")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT modals n=1" "$M1_EV" 15; sleep 0.3
 key Escape 0.5
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
@@ -119,11 +121,11 @@ check "F: no password was saved for a bookmark that now points to another host" 
 stop_app
 
 # --- G: Save password with a locked vault does not throw the password away: the offer stays, Save goes
-# through the unlock dialog, and the 4 s countdown (set here; 2 minutes normally) does not run while that
+# through the unlock dialog, and the 6 s countdown (set here; 2 minutes normally) does not run while that
 # dialog is open.
 reseed
 # Host key is already in $OUT/known_hosts from scenario E, so Typed goes straight to the password prompt.
-NEKOTERM_OFFER_SECONDS=4 start_app
+NEKOTERM_OFFER_SECONDS=6 start_app
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
@@ -133,7 +135,7 @@ wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.5
 shot g40-offer-with-the-vault-locked
 $XI click $((WX+876)) $((WY+612)); sleep 0.8
 shot g41-save-asks-for-the-master-password
-sleep 5.5
+sleep 7.0
 shot g42-countdown-did-not-run-while-the-dialog-is-open
 $XI seq type "$MASTER" key Return
 until_ok '[ -n "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]' 15; sleep 0.2
@@ -144,7 +146,7 @@ stop_app
 
 # --- H: cancelling that unlock leaves the offer in place (and the countdown, when it runs out, removes it).
 reseed
-NEKOTERM_OFFER_SECONDS=4 start_app
+NEKOTERM_OFFER_SECONDS=6 start_app
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
 wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
@@ -159,13 +161,15 @@ stop_app
 
 # --- I: lock the vault while "Save password" is still saving. The save finds the vault locked when it finally runs;
 # the offer is gone by then (the lock withdrew it), so no Unlock dialog may open for it (it used to, and kept the keyboard).
-# The database's write lock is held for 3.0 s to keep the save in the background long enough to lock in the middle.
+# The database's write lock is held for 4.5 s to keep the save in the background long enough to lock in the middle.
 reseed
 docker exec "$BASTION_CONTAINER" sh -c "rm -f /home/*/i-ok" >/dev/null 2>&1
 start_app
 $XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
 $XI seq key Tab sleep 0.2 key Return sleep 0.6
-$XI seq type "$MASTER" key Return sleep 1.5
+M1_EV=$(log_count "E2E_EVENT modals n=1")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT modals n=1" "$M1_EV" 15; sleep 0.3
 key Escape 0.5
 PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
 $XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
@@ -174,15 +178,17 @@ CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
 $XI seq type "$PASSWORD" key Return
 wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.5
 shot i60-offer-bar-vault-unlocked
-python3 -I - "$DATA/nekoterm.db" <<'PY' &
+rm -f "$OUT/lock-ready"
+python3 -I - "$DATA/nekoterm.db" "$OUT/lock-ready" <<'PY' &
 import sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0)
 c.execute("BEGIN IMMEDIATE")
-time.sleep(3.0)
+open(sys.argv[2], "w").close()
+time.sleep(4.5)
 c.execute("ROLLBACK")
 PY
 HOLD=$!
-sleep 0.4
+wait_file "$OUT/lock-ready" 5
 $XI click $((WX+876)) $((WY+612)); sleep 0.4
 shot i61-saving-the-database-is-busy
 $XI seq key ctrl+shift+p sleep 0.4 type "lock the" sleep 0.3 key Return sleep 0.3

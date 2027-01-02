@@ -18,8 +18,8 @@
 # Every script of the group runs even after one failed; the exit status is non-zero if any did.
 #
 # Set E2E_JOBS (default 1) to run up to that many scripts concurrently within the group. When > 1,
-# each script gets its own worker slot fixture id (worker_fixture_id), fixture images are pre-built
-# once before launching workers, launches are staggered by 2s to reduce Xvfb display-picking races,
+# each script gets its own worker slot fixture id (worker_fixture_id) and disjoint Xvfb display
+# (NEKOTERM_E2E_DISPLAY), fixture images are pre-built or pulled once before launching workers,
 # and each script's grouped output is printed once it finishes.
 #
 # With E2E_FIXTURES=1 (docker-socket runners) the fixtures use scripts/ci/docker-publish-all.sh as
@@ -284,11 +284,10 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   export NEKOTERM_FIXTURE_IMAGE="${NEKOTERM_FIXTURE_IMAGE:-nekoterm-sshd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
   export NEKOTERM_TELNET_IMAGE="${NEKOTERM_TELNET_IMAGE:-nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
   export NEKOTERM_RESILIENT_IMAGE="${NEKOTERM_RESILIENT_IMAGE:-nekoterm-resilient-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
-  # Only reuse the built image when tagged with a unique per-run id or digest-pinned.
-  if [ -n "${NEKOTERM_FIXTURE_ID:-}" ] || [[ "$NEKOTERM_FIXTURE_IMAGE" == *@sha256:* ]] \
-      || [[ "$NEKOTERM_TELNET_IMAGE" == *@sha256:* ]] || [[ "$NEKOTERM_RESILIENT_IMAGE" == *@sha256:* ]]; then
-    export NEKOTERM_FIXTURE_REUSE_IMAGE=1
-  fi
+  # Only reuse locally-built images when tagged with a unique per-run id (removed by cleanup).
+  # Digest-pinned @sha256:* refs are handled individually by each fixture script without needing
+  # NEKOTERM_FIXTURE_REUSE_IMAGE=1, so a drifted fixture falling back to a static :e2e tag still rebuilds.
+  [ -z "${NEKOTERM_FIXTURE_ID:-}" ] || export NEKOTERM_FIXTURE_REUSE_IMAGE=1
   export NEKOTERM_FIXTURE_MODERN_ONLY=${NEKOTERM_FIXTURE_MODERN_ONLY:-1}
 fi
 BASE_FID=${NEKOTERM_FIXTURE_ID:-}

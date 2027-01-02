@@ -413,6 +413,7 @@ while IFS= read -r f || [ -n "$f" ]; do
     | scripts/ci/core-features.sh \
     | scripts/ci/lookup-test-bin.py \
     | scripts/ci/prebaked-fixture-env.sh \
+    | scripts/ci/fetch-merge-base.sh \
     | scripts/ci/test-ci-helpers.sh \
     | scripts/ci/classify-changes.sh \
     | scripts/ci/test-classify-changes.sh \

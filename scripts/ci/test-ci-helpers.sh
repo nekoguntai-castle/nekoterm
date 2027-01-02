@@ -4,7 +4,9 @@
 #   - scripts/ci/check-no-doctests.sh
 #   - scripts/ci/core-features.sh
 #   - scripts/ci/lookup-test-bin.py
-#   - scripts/ci/e2e-run.sh cleanup preservation of @sha256: pre-baked images
+#   - scripts/ci/fetch-merge-base.sh
+#   - scripts/ci/e2e-run.sh cleanup preservation of @sha256: pre-baked images & reuse-image scoping
+#   - scripts/e2e-telnet.sh fixed-string wf() vs regex wfe() guard
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -67,24 +69,56 @@ cat > "$doc_ok/crates/demo/src/lib.rs" <<'EOF'
 /// ```text
 /// plain diagram
 /// ```
+/// ~~~sh
+/// echo hi
+/// ~~~
 pub fn f() {}
 EOF
 bash "$ROOT/scripts/ci/check-no-doctests.sh" "$doc_ok" >/dev/null
-check "check-no-doctests: allows ignore and text fences" "0" "$?"
+check "check-no-doctests: allows ignore, text, and ~~~sh fences" "0" "$?"
 
-doc_bad="$TMP/doc_bad"
-mkdir -p "$doc_bad/crates/demo/src"
-cat > "$doc_bad/crates/demo/src/lib.rs" <<'EOF'
-/// ```rust
+expect_doctest_fail() {
+  local label=$1 body=$2
+  local d="$TMP/doc_bad_$(printf '%s' "$label" | tr -cs 'a-zA-Z0-9' '_')"
+  mkdir -p "$d/crates/demo/src"
+  printf '%s\n' "$body" > "$d/crates/demo/src/lib.rs"
+  set +e
+  bash "$ROOT/scripts/ci/check-no-doctests.sh" "$d" >/dev/null 2>&1
+  local rc=$?
+  set -e
+  check "check-no-doctests: rejects $label" "1" "$rc"
+}
+
+expect_doctest_fail "backtick rust fence" '/// ```rust
 /// assert_eq!(1 + 1, 2);
 /// ```
-pub fn f() {}
-EOF
-set +e
-bash "$ROOT/scripts/ci/check-no-doctests.sh" "$doc_bad" >/dev/null 2>&1
-rc=$?
-set -e
-check "check-no-doctests: fails on runnable doctest" "1" "$rc"
+pub fn f() {}'
+
+expect_doctest_fail "tilde rust fence" '/// ~~~
+/// assert_eq!(1 + 1, 2);
+/// ~~~
+pub fn f() {}'
+
+expect_doctest_fail "block doc comment fence" '/**
+ * ```rust
+ * assert_eq!(1 + 1, 2);
+ * ```
+ */
+pub fn f() {}'
+
+expect_doctest_fail "4-space indented code block" '/// Example:
+///
+///     let x = 1;
+pub fn f() {}'
+
+expect_doctest_fail "runnable fence after unclosed fence in earlier item" '/// ```text
+/// unclosed
+pub fn first() {}
+
+/// ```rust
+/// assert_eq!(2, 2);
+/// ```
+pub fn second() {}'
 
 # --- 3. core-features.sh ---
 f_base=$(bash "$ROOT/scripts/ci/core-features.sh")
@@ -106,23 +140,67 @@ esac
 fake_json="$TMP/artifacts.json"
 fake_lib="$TMP/fake_lib_bin"
 fake_test="$TMP/fake_test_bin"
+fake_nonexec="$TMP/fake_nonexec_bin"
 printf '#!/bin/sh\nexit 0\n' > "$fake_lib"
 printf '#!/bin/sh\nexit 0\n' > "$fake_test"
+printf 'not exec\n' > "$fake_nonexec"
 chmod +x "$fake_lib" "$fake_test"
 cat > "$fake_json" <<EOF
 not json
-{"reason":"compiler-artifact","target":{"name":"nekoterm_core","kind":["lib"]},"profile":{"test":true},"executable":"$fake_lib"}
-{"reason":"compiler-artifact","target":{"name":"telnet_docker","kind":["test"]},"profile":{"test":true},"executable":"$fake_test"}
+{"reason":"compiler-message","message":{"rendered":"error[E0001]: sample diag\n"}}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/crates/nekoterm-core#0.2.3","target":{"name":"nekoterm_core","kind":["lib"]},"profile":{"test":true},"executable":"$fake_lib"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/crates/nekoterm-core#0.2.3","target":{"name":"telnet_docker","kind":["test"]},"profile":{"test":true},"executable":"$fake_test"}
+{"reason":"compiler-artifact","package_id":"path+file:///repo/crates/nekoterm-core#0.2.3","target":{"name":"nonexec","kind":["test"]},"profile":{"test":true},"executable":"$fake_nonexec"}
 EOF
 check "lookup-test-bin: resolves lib target" "$fake_lib" "$(python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$fake_json" lib nekoterm_core)"
-check "lookup-test-bin: resolves test target" "$fake_test" "$(python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$fake_json" test telnet_docker)"
+check "lookup-test-bin: resolves test target with --package" "$fake_test" "$(python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$fake_json" test telnet_docker --package nekoterm-core)"
 set +e
-python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$fake_json" test nonexistent >/dev/null 2>&1
-rc=$?
+python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$fake_json" test nonexistent >/dev/null 2>&1; rc_miss=$?
+python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$fake_json" test nonexec >/dev/null 2>&1; rc_noexec=$?
 set -e
-check "lookup-test-bin: fails on missing target" "1" "$rc"
+check "lookup-test-bin: fails on missing target" "1" "$rc_miss"
+check "lookup-test-bin: fails on non-executable binary" "1" "$rc_noexec"
+err_out=$(python3 "$ROOT/scripts/ci/lookup-test-bin.py" --render-errors "$fake_json" 2>&1)
+check "lookup-test-bin: --render-errors prints diagnostics" "error[E0001]: sample diag" "$err_out"
 
-# --- 5. e2e-run.sh cleanup preserves @sha256: pre-baked images ---
+# --- 5. fetch-merge-base.sh on shallow clone + detached PR ref ---
+bare="$TMP/remote.git"
+seed="$TMP/seed"
+shallow="$TMP/shallow"
+git init -q --bare "$bare"
+git clone -q "$bare" "$seed"
+(
+  cd "$seed"
+  git config user.name test
+  git config user.email test@example.com
+  git checkout -q -b main
+  echo base > a.txt && git add a.txt && git commit -q -m "base"
+  base_sha=$(git rev-parse HEAD)
+  echo m2 > b.txt && git add b.txt && git commit -q -m "main-2"
+  git push -q origin main
+  git checkout -q -b feat "$base_sha"
+  echo f1 > c.txt && git add c.txt && git commit -q -m "feat-1"
+  echo f2 > d.txt && git add d.txt && git commit -q -m "feat-2"
+  git push -q origin HEAD:refs/pull/1/head
+  git symbolic-ref HEAD refs/heads/main
+)
+git --git-dir="$bare" symbolic-ref HEAD refs/heads/main
+mkdir -p "$shallow"
+(
+  cd "$shallow"
+  git init -q
+  git remote add origin "$bare"
+  git fetch -q --depth=1 origin refs/pull/1/head
+  git checkout -q FETCH_HEAD
+  base_sha=$(git --git-dir="$bare" rev-parse main~1)
+  main_sha=$(git --git-dir="$bare" rev-parse main)
+  bash "$ROOT/scripts/ci/fetch-merge-base.sh" "$main_sha"
+  mb=$(git merge-base "$main_sha" HEAD)
+  [ "$mb" = "$base_sha" ]
+)
+check "fetch-merge-base: resolves merge-base on shallow detached PR ref" "0" "$?"
+
+# --- 6. e2e-run.sh cleanup preserves @sha256: pre-baked images & does not leak REUSE_IMAGE ---
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -143,5 +221,9 @@ env -i PATH="$TMP/bin:$PATH" \
 check "e2e-run cleanup: preserves digest-pinned sshd image" "0" "$(grep -c 'rmi.*nekoterm-sshd-fixture@sha256:' "$DOCKER_LOG" || true)"
 check "e2e-run cleanup: preserves digest-pinned resilient image" "0" "$(grep -c 'rmi.*nekoterm-resilient-fixture@sha256:' "$DOCKER_LOG" || true)"
 check "e2e-run cleanup: removes ephemeral tagged telnet image" "1" "$(grep -c 'rmi -f nekoterm-telnetd-fixture:test-preserve' "$DOCKER_LOG" || true)"
+
+# --- 7. e2e-telnet.sh never passes regex alternation '|' to fixed-string wf() ---
+bad_wf=$(grep -nE '^[[:space:]]*wf[[:space:]].*\|' "$ROOT/scripts/e2e-telnet.sh" | grep -v '||' || true)
+check "e2e-telnet.sh: fixed-string wf() never receives regex alternation" "" "$bad_wf"
 
 exit "$fail"

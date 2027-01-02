@@ -3,8 +3,10 @@
 # writing Cargo `--message-format=json` lines to the requested output path (or /dev/null if omitted).
 #
 # Skips:
-#   - `nekoterm` integration tests (`non_unicode_arg` runs in `build` against the GUI binary so
-#     `test` avoids compiling a duplicate 282 MiB `libnekoterm.rlib` + 176 MiB `nekoterm` binary);
+#   - `nekoterm` integration tests (explicitly guarded to only `non_unicode_arg`, which runs in
+#     `build` against the already-built GUI binary so `test` avoids compiling a duplicate
+#     282 MiB `libnekoterm.rlib` + 176 MiB `nekoterm` binary; adding any other file under
+#     `crates/nekoterm/tests/` fails loudly here so nothing is ever silently dropped);
 #   - Docker-only / benchmark `nekoterm-core` integration test binaries (compiled and run in `docker`).
 #
 # Usage: scripts/ci/compile-unit-tests.sh [artifacts.json]
@@ -28,20 +30,7 @@ run_cargo() {
   local tmp_err
   tmp_err=$(mktemp)
   if ! "$@" --no-run --message-format=json > "$tmp_err"; then
-    python3 - "$tmp_err" <<'PY' || true
-import json, sys
-with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-    for l in f:
-        if l.startswith("{"):
-            try:
-                d = json.loads(l)
-            except ValueError:
-                continue
-            if d.get("reason") == "compiler-message":
-                m = d.get("message", {}).get("rendered")
-                if m:
-                    sys.stderr.write(m)
-PY
+    python3 "$ROOT/scripts/ci/lookup-test-bin.py" --render-errors "$tmp_err" || true
     rm -f "$tmp_err"
     return 1
   fi
@@ -52,8 +41,50 @@ PY
 # 1. All workspace library and binary unit-test targets (nekoterm [[bin]] has test = false).
 run_cargo cargo test --profile "$PROFILE" --workspace --lib --bins
 
-# 2. All nekoterm-store integration tests (none require Docker).
-run_cargo cargo test --profile "$PROFILE" -p nekoterm-store --tests
+# Inspect workspace integration test targets once via cargo metadata so newly added integration
+# tests in ANY crate are automatically compiled and never silently skipped.
+meta_json=$(mktemp)
+trap 'rm -f "$meta_json" ${TMP_OUT:+"$TMP_OUT"}' EXIT
+cargo metadata --format-version 1 --no-deps > "$meta_json"
+
+# Guard: crates/nekoterm/tests/ must only contain non_unicode_arg (covered in `build`).
+python3 - "$meta_json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    meta = json.load(f)
+for p in meta["packages"]:
+    if p["name"] == "nekoterm":
+        tests = sorted(t["name"] for t in p["targets"] if "test" in t["kind"])
+        unexpected = [t for t in tests if t != "non_unicode_arg"]
+        if unexpected:
+            sys.stderr.write(
+                "FAIL: unexpected integration test(s) in crates/nekoterm/tests/: "
+                + ", ".join(unexpected)
+                + "\ncompile-unit-tests.sh skips nekoterm --tests; either move them to a unit/core test or compile them explicitly.\n"
+            )
+            sys.exit(1)
+PY
+
+# 2. All integration tests for every non-core, non-nekoterm workspace crate that has any.
+other_pkgs=()
+while IFS= read -r pkg; do
+  [ -n "$pkg" ] || continue
+  other_pkgs+=(-p "$pkg")
+done < <(
+  python3 - "$meta_json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    meta = json.load(f)
+for p in meta["packages"]:
+    if p["name"] in ("nekoterm", "nekoterm-core"):
+        continue
+    if any("test" in t["kind"] for t in p["targets"]):
+        print(p["name"])
+PY
+)
+if [ "${#other_pkgs[@]}" -gt 0 ]; then
+  run_cargo cargo test --profile "$PROFILE" "${other_pkgs[@]}" --tests
+fi
 
 # 3. Dynamically discover all non-Docker nekoterm-core integration test targets so newly added
 #    unit/integration tests are automatically included without compiling skipped Docker suites.
@@ -77,14 +108,16 @@ while IFS= read -r tname; do
   fi
   core_test_args+=(--test "$tname")
 done < <(
-  cargo metadata --format-version 1 --no-deps | python3 -c '
+  python3 - "$meta_json" <<'PY'
 import json, sys
-for p in json.load(sys.stdin)["packages"]:
+with open(sys.argv[1], encoding="utf-8") as f:
+    meta = json.load(f)
+for p in meta["packages"]:
     if p["name"] == "nekoterm-core":
         for t in p["targets"]:
             if "test" in t["kind"]:
                 print(t["name"])
-'
+PY
 )
 
 if [ "${#core_test_args[@]}" -gt 0 ]; then

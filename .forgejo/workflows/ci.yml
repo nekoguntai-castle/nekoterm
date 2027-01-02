@@ -129,40 +129,22 @@ jobs:
             is_mq_push=true
           fi
 
-          fetch_merge_base() {
-            local target=$1 depth
-            for depth in 50 200; do
-              git fetch --filter=blob:none --no-tags --depth="$depth" origin "$target" 2>/dev/null || true
-              git fetch --filter=blob:none --no-tags --depth="$depth" origin HEAD 2>/dev/null || true
-              if git merge-base "$target" HEAD >/dev/null 2>&1; then
-                return 0
-              fi
-            done
-            git fetch --filter=blob:none --no-tags --unshallow 2>/dev/null || true
-            git fetch --filter=blob:none --no-tags origin "$target" 2>/dev/null || true
-          }
-
           files=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
             mkdir -p "$HOME"
             printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
-            fetch_merge_base "$BASE_SHA"
+            bash scripts/ci/fetch-merge-base.sh "$BASE_SHA"
             files=$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA...HEAD" 2>/dev/null \
               || git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" HEAD 2>/dev/null || true)
           elif [ "$is_mq_push" = "true" ]; then
             mkdir -p "$HOME"
             printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
-            git fetch --filter=blob:none --no-tags --depth=50 origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null || true
-            git fetch --filter=blob:none --no-tags --depth=50 origin HEAD 2>/dev/null || true
-            if ! git merge-base origin/main HEAD >/dev/null 2>&1; then
-              git fetch --filter=blob:none --no-tags --unshallow 2>/dev/null || true
-              git fetch --filter=blob:none --no-tags origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null || true
-            fi
+            bash scripts/ci/fetch-merge-base.sh origin/main +refs/heads/main:refs/remotes/origin/main
             files=$(git -c core.quotepath=false diff --no-renames --name-only "origin/main...HEAD" 2>/dev/null || true)
           elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             mkdir -p "$HOME"
             printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
-            fetch_merge_base "$BEFORE_SHA"
+            bash scripts/ci/fetch-merge-base.sh "$BEFORE_SHA"
             files=$(git -c core.quotepath=false diff --no-renames --name-only "$BEFORE_SHA..HEAD" 2>/dev/null || true)
           fi
 
@@ -233,12 +215,14 @@ jobs:
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
+      # Keep `lint` on pure stable Rust (no --threads / RUSTC_BOOTSTRAP=1) so every PR
+      # enforces that no unstable `#![feature(...)]` or nightly-only APIs sneak in.
       - name: Configure CI build environment
         env:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -362,7 +346,8 @@ jobs:
             [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
             cp "$fix_bin" "$STAGE_DIR/nekoterm-update-fixture"
           fi
-          # Strip symbol tables from staged binaries (~40% smaller upload + 5x downloads).
+          # Strip symbol tables from staged binaries (~40% smaller upload + 5x downloads;
+          # note: panics in selftest/e2e will show addresses rather than function names).
           strip --strip-all "$STAGE_DIR"/* || true
 
       - name: Upload GUI binary
@@ -375,6 +360,27 @@ jobs:
       - name: Run update-hooks tests
         shell: bash
         run: NEKOTERM_HOOKS_TARGET="$PWD/target" NEKOTERM_TEST_PROFILE=ci-test NEKOTERM_CORE_UNIFIED_FEATURES=1 scripts/test-update-hooks.sh
+
+      # Refresh trixie-build-v9 on scheduled/manual runs so nekoterm-core/store edits stay warm
+      # without blocking PR or merge-queue downstream E2E jobs on a multi-GB cache upload.
+      - name: Stamp third_party trees
+        if: "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Prune target cache
+        if: "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        run: bash scripts/ci/prune-target-cache.sh target
+
+      - name: Save cargo and target cache
+        if: "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && !startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index
+            /usr/local/cargo/registry/cache
+            /usr/local/cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Show sccache stats
         if: always()
@@ -566,12 +572,14 @@ jobs:
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
 
+      # Keep `lint` on pure stable Rust (no --threads / RUSTC_BOOTSTRAP=1) so every PR
+      # enforces that no unstable `#![feature(...)]` or nightly-only APIs sneak in.
       - name: Configure CI build environment
         env:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
 
       - name: Check cargo-xwin
         run: scripts/ci/setup-xwin.sh
@@ -654,7 +662,7 @@ jobs:
       - name: Audit Cargo.lock
         run: |
           # Prefer pre-baked cargo-audit 0.23.0 from nekoterm-ci-linux; fall back to source build if absent.
-          if command -v cargo-audit >/dev/null 2>&1 && cargo audit --version | grep -q '0\.23\.0'; then
+          if command -v cargo-audit >/dev/null 2>&1 && cargo audit --version | grep -qE '(^|[[:space:]])0\.23\.0($|[[:space:]])'; then
             cargo audit
           else
             cargo install cargo-audit --version 0.23.0 --locked --root "/tmp/audit-tools"
@@ -809,7 +817,10 @@ jobs:
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
-          cargo test --profile "$NEKOTERM_DOCKER_PROFILE" -p nekoterm-core --no-default-features --features "$CORE_FEATS" "${test_args[@]}" --no-run --message-format=json > "$RUNNER_TEMP/docker-artifacts.json"
+          if ! cargo test --profile "$NEKOTERM_DOCKER_PROFILE" -p nekoterm-core --no-default-features --features "$CORE_FEATS" "${test_args[@]}" --no-run --message-format=json > "$RUNNER_TEMP/docker-artifacts.json"; then
+            python3 scripts/ci/lookup-test-bin.py --render-errors "$RUNNER_TEMP/docker-artifacts.json" || true
+            exit 1
+          fi
 
       - name: Stamp third_party trees
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''

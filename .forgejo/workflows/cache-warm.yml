@@ -14,6 +14,10 @@ on:
       - 'scripts/ci/images/**'
       - 'scripts/ci/setup-xwin.sh'
       - 'scripts/ci/xwin-sysroot.sha256'
+      - 'scripts/ci/compile-unit-tests.sh'
+      - 'scripts/ci/core-features.sh'
+      - 'scripts/ci/setup-ci-build-env.sh'
+      - 'scripts/ci/prune-target-cache.sh'
   workflow_dispatch:
 
 concurrency:
@@ -75,7 +79,7 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -365,7 +369,7 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
 
       - name: Check cargo-xwin
         run: scripts/ci/setup-xwin.sh

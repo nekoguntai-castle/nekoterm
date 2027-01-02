@@ -34,6 +34,7 @@ seed NEKOTERM_SEED_TELNET_PORT="$TELNET_PORT" NEKOTERM_SEED_TELNET_PASSWORD=secr
 log() { echo "$LOGS/telnet_$1.log"; }
 # A reconnect is a new session and writes a new file (a name that is taken gets a unique part): search them all.
 wf() { for _ in $(seq 40); do grep -aqF -- "$2" $1 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+wfe() { for _ in $(seq 80); do grep -aqE -- "$2" $1 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 # Kill the server side of the running session (the fixture container's telnetd child shells).
 # The banner's letters (and Enter) count only after a quiet second (disconnect.rs LetterGate): wait until the app's
 # connection is really gone, then past the quiet period, so the Enter that follows is a deliberate one on a slow runner.
@@ -55,7 +56,7 @@ check "A: the tab is connected to the server" '[ "$(conns "$TELNET_PORT")" = 1 ]
 $XI seq type "tester" key Return
 wf "$LOGS/telnet_*.log" "assword"
 $XI seq type "secret-pw" key Return
-wf "$LOGS/telnet_*.log" 'Welcome to Alpine|bash-|\$ ' || sleep 0.8
+wfe "$LOGS/telnet_*.log" 'Welcome to Alpine|bash-|\$ ' || sleep 0.8
 $XI seq type 'echo A_$((6*7))_DONE' key Return sleep 0.3 type 'stty size' key Return
 wf "$LOGS/telnet_*.log" "A_42_DONE"
 sleep 0.3

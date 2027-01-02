@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Print comma-separated nekoterm-core feature list from crates/nekoterm/Cargo.toml.
-# Usage: scripts/ci/core-features.sh [--with-update-hooks]
+# Print the exact comma-separated `nekoterm-core` feature set declared by `crates/nekoterm/Cargo.toml`
+# (optionally appending `update-test-hooks` when `--with-update-hooks` is passed).
+# Using this shared feature set across `build`, `test-update-hooks`, and `docker` lets Cargo and
+# WebDAV sccache reuse a single `libnekoterm_core` compilation instead of rebuilding it 3-5 times.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -13,16 +15,17 @@ for arg in "$@"; do
 done
 
 python3 - "$ROOT/crates/nekoterm/Cargo.toml" "$with_hooks" <<'PY'
-import re, sys
-txt = open(sys.argv[1], encoding="utf-8").read()
-with_hooks = sys.argv[2] == "1"
-m = re.search(r'nekoterm-core\s*=\s*\{[^}]*features\s*=\s*\[([^\]]*)\]', txt, re.S)
-if not m:
-    sys.stderr.write("core-features: could not locate nekoterm-core features in crates/nekoterm/Cargo.toml\n")
+import sys, tomllib
+path, with_hooks = sys.argv[1], sys.argv[2] == "1"
+with open(path, "rb") as f:
+    data = tomllib.load(f)
+dep = (data.get("dependencies") or {}).get("nekoterm-core")
+if not isinstance(dep, dict) or not isinstance(dep.get("features"), list):
+    sys.stderr.write(f"core-features: could not find dependencies.nekoterm-core.features in {path}\n")
     sys.exit(1)
-feats = re.findall(r'"([^"]+)"', m.group(1))
+feats = [str(x) for x in dep["features"]]
 if not feats:
-    sys.stderr.write("core-features: extracted 0 features\n")
+    sys.stderr.write(f"core-features: empty nekoterm-core feature list in {path}\n")
     sys.exit(1)
 if with_hooks and "update-test-hooks" not in feats:
     feats.append("update-test-hooks")

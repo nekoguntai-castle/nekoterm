@@ -252,4 +252,13 @@ else
   fail=1
 fi
 
+rc11d=0
+env -i PATH="$bin3" "$BASH_BIN" "$SCRIPT" --threads=00 >/dev/null 2>&1 || rc11d=$?
+if [ "$rc11d" -ne 0 ]; then
+  echo "ok: --threads=00 rejected (exit $rc11d)"
+else
+  echo "FAIL: --threads=00 unexpectedly exited 0"
+  fail=1
+fi
+
 exit "$fail"

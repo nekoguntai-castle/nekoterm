@@ -93,20 +93,26 @@ for raw_dir in "$@"; do
         fi
       done
 
-      # Sweep stale older-hash duplicates left behind across fallback cache restores.
-      # Two hashes built during the same job (e.g. host + target or lib + test) have mtimes
-      # within seconds of each other and are both kept; any older hash lagging the newest
-      # hash for the same (stem, ext) by more than STALE_AGE_SECS (default 300s) is stale.
+      # Sweep stale older-hash duplicates left behind across fallback cache restores:
+      #  1. Extensionless test executables (`<stem>-<16hex>`, executable bit set): each test
+      #     target only has one active executable per profile, so keep only the newest hash
+      #     per stem (and remove any companion `.d` file for pruned hashes).
+      #  2. Library artifacts (`.rlib`, `.rmeta`, etc.): a single job legitimately builds 2-3
+      #     active hashes of the same crate (e.g. host vs target, normal vs test-support,
+      #     or gpui vs core-only feature sets), and warm restores keep untouched active hashes
+      #     at yesterday's mtime. Only prune library hashes beyond the 3 newest AND older than
+      #     PRUNE_STALE_LIB_AGE_SECS (default 7 days = 604800s) behind the newest hash.
       if command -v python3 >/dev/null 2>&1; then
-        stale_age=${PRUNE_STALE_HASH_AGE_SECS:-300}
+        stale_lib_age=${PRUNE_STALE_LIB_AGE_SECS:-604800}
         while IFS= read -r -d '' stale_f; do
           remove_file "$stale_f"
-        done < <(python3 - "$deps_dir" "$stale_age" <<'PY'
+        done < <(python3 - "$deps_dir" "$stale_lib_age" <<'PY'
 import os, re, sys
 deps_dir = sys.argv[1]
-age = float(sys.argv[2])
+lib_age = float(sys.argv[2])
 pat = re.compile(r'^(.+?)-([0-9a-f]{16})(\..+)?$')
-groups = {}
+exec_groups = {}
+lib_groups = {}
 for name in os.listdir(deps_dir):
     m = pat.match(name)
     if not m:
@@ -114,19 +120,38 @@ for name in os.listdir(deps_dir):
     p = os.path.join(deps_dir, name)
     if not os.path.isfile(p) or os.path.islink(p):
         continue
-    key = (m.group(1), m.group(3) or "")
+    stem, h, ext = m.group(1), m.group(2), m.group(3) or ""
     try:
         mt = os.path.getmtime(p)
     except OSError:
         continue
-    groups.setdefault(key, []).append((mt, p))
-for items in groups.values():
+    if ext == "" and os.access(p, os.X_OK):
+        exec_groups.setdefault(stem, []).append((mt, h, p))
+    elif ext in (".rlib", ".rmeta"):
+        lib_groups.setdefault((stem, ext), []).append((mt, h, p))
+
+pruned = []
+for stem, items in exec_groups.items():
     if len(items) < 2:
         continue
-    newest = max(mt for mt, _ in items)
-    for mt, p in items:
-        if newest - mt > age:
-            sys.stdout.buffer.write(p.encode("utf-8", "surrogateescape") + b"\0")
+    items.sort(key=lambda t: t[0], reverse=True)
+    for _, h, p in items[1:]:
+        pruned.append(p)
+        dep = os.path.join(deps_dir, f"{stem}-{h}.d")
+        if os.path.isfile(dep) and not os.path.islink(dep):
+            pruned.append(dep)
+
+for (stem, ext), items in lib_groups.items():
+    if len(items) <= 3:
+        continue
+    items.sort(key=lambda t: t[0], reverse=True)
+    newest = items[0][0]
+    for mt, h, p in items[3:]:
+        if newest - mt > lib_age:
+            pruned.append(p)
+
+for p in pruned:
+    sys.stdout.buffer.write(p.encode("utf-8", "surrogateescape") + b"\0")
 PY
         )
       fi

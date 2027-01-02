@@ -56,8 +56,9 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
-# The engine's own limiter makes a 3 MB transfer last ~2.5 seconds, long enough to pause/cancel/fail.
-export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-1200000}
+# The engine's own limiter makes a 3 MB transfer last ~4.2 seconds, long enough to pause/cancel/fail
+# even under heavy parallel E2E load while halving /dev/urandom fixture generation cost.
+export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-750000}
 export NEKOTERM_PERF=1
 APP_ARGS="ssh fixture"
 . "$ROOT/scripts/lib-e2e.sh"

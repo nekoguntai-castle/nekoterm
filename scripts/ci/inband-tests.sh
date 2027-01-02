@@ -33,11 +33,17 @@ if [ ! -f "$FIXTURE" ]; then
 fi
 
 export NEKOTERM_FIXTURE_RUNTIME=$ROOT/scripts/ci/docker-publish-all.sh
+# Preserve digest-pinned pre-baked registry image when provided by CI; otherwise isolate per run.
+export NEKOTERM_INBAND_IMAGE="${NEKOTERM_INBAND_IMAGE:-nekoterm-inband-fixture:${NEKOTERM_FIXTURE_ID:-ci}}"
 mkdir -p "$ROOT/target"
 
 stop() {
   bash "$FIXTURE" stop >/dev/null 2>&1 || true
   remove_fixture_volumes
+  case "${NEKOTERM_INBAND_IMAGE:-}" in
+    *@sha256:*) ;;
+    ?*) docker rmi -f "$NEKOTERM_INBAND_IMAGE" >/dev/null 2>&1 || true ;;
+  esac
 }
 trap stop EXIT
 # A fixture left behind under the same name would be reused by `start` and might be unreachable
@@ -83,10 +89,13 @@ trap cleanup_work EXIT
 ARTIFACTS_JSON=${NEKOTERM_DOCKER_ARTIFACTS_JSON:-}
 if [ -z "$ARTIFACTS_JSON" ] || [ ! -r "$ARTIFACTS_JSON" ]; then
   ARTIFACTS_JSON=$WORK/artifacts.json
-  cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" \
+  if ! cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" \
     --lib \
     --test inband_suite --test inband_regress --test inband_interop \
-    --no-run --message-format=json >"$ARTIFACTS_JSON"
+    --no-run --message-format=json >"$ARTIFACTS_JSON"; then
+    python3 "$ROOT/scripts/ci/lookup-test-bin.py" --render-errors "$ARTIFACTS_JSON" || true
+    exit 1
+  fi
 fi
 
 run_bin() {
@@ -167,7 +176,7 @@ fi
 repeat=${INBAND_TEST_REPEAT:-0}
 failed=0
 for i in $(seq 1 "$repeat"); do
-  if ! cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test inband_interop --test inband_suite -- --test-threads 1 >"$ROOT/target/inband-repeat.log" 2>&1; then
+  if ! cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" --test inband_interop --test inband_suite -- --test-threads 1 >"$ROOT/target/inband-repeat.log" 2>&1; then
     failed=$((failed + 1))
     echo "inband-tests: repeat $i failed" >&2
     grep -E '^test .*FAILED|panicked' "$ROOT/target/inband-repeat.log" | head -n 20 >&2

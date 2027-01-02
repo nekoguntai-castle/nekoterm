@@ -92,7 +92,10 @@ if [ -z "$ARTIFACTS_JSON" ] || [ ! -r "$ARTIFACTS_JSON" ]; then
   ARTIFACTS_JSON=$WORK/artifacts.json
   # Pre-compile all SSH test binaries once, then run each binary concurrently in its own process
   # (their container files/markers are disjoint, and ssh_leaks checks process-local FDs/tasks).
-  cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" "${test_args[@]}" --no-run --message-format=json >"$ARTIFACTS_JSON"
+  if ! cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" "${test_args[@]}" --no-run --message-format=json >"$ARTIFACTS_JSON"; then
+    python3 "$ROOT/scripts/ci/lookup-test-bin.py" --render-errors "$ARTIFACTS_JSON" || true
+    exit 1
+  fi
 fi
 
 : >"$LOG"

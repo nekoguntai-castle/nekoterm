@@ -35,11 +35,15 @@ for arg in "$@"; do
     --threads=*)
       rustc_threads=${arg#--threads=}
       case "$rustc_threads" in
-        '' | *[!0-9]* | 0)
+        '' | *[!0-9]*)
           echo "setup-ci-build-env: --threads requires a positive integer (got '$rustc_threads')" >&2
           exit 2
           ;;
       esac
+      if [ "$((10#$rustc_threads))" -lt 1 ]; then
+        echo "setup-ci-build-env: --threads requires a positive integer (got '$rustc_threads')" >&2
+        exit 2
+      fi
       ;;
     --print)       print_mode=1 ;;
     -h|--help)

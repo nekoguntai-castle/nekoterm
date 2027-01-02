@@ -74,7 +74,9 @@ $XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 
 shot b05-secrets-manager
 $XI seq key Tab sleep 0.2 key Return sleep 0.6
 shot b06-unlock-for-the-manager
-$XI seq type "$MASTER" key Return sleep 1.5
+M1_EV=$(log_count "E2E_EVENT modals n=1")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT modals n=1" "$M1_EV" 15; sleep 0.3
 shot b07-manager-unlocked
 check "B: the app is still running" alive
 check "B: unlocking for the saved-passwords manager did not start the cancelled connection" '[ "$(connections)" = 0 ]'
@@ -216,7 +218,9 @@ reseed
 start_app
 $XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
 $XI seq key Tab sleep 0.2 key Return sleep 0.6
-$XI seq type "$MASTER" key Return sleep 1.5
+M1_EV=$(log_count "E2E_EVENT modals n=1")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT modals n=1" "$M1_EV" 15; sleep 0.3
 shot m90-unlocked-manager
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_NEWMASTER="another long passphrase 42" cargo test -q --release -p nekoterm-seed rekey_vault -- --ignored >"$OUT/rekey.log" 2>&1 || { cat "$OUT/rekey.log"; FAIL=1; }
 M0=$(accepted)

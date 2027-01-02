@@ -18,6 +18,10 @@ mkdir -p "$ROOT/target"
 stop() {
   bash "$FIXTURE" stop >/dev/null 2>&1 || true
   remove_fixture_volumes
+  case "${NEKOTERM_RESILIENT_IMAGE:-}" in
+    *@sha256:*) ;;
+    ?*) docker rmi -f "$NEKOTERM_RESILIENT_IMAGE" >/dev/null 2>&1 || true ;;
+  esac
 }
 trap stop EXIT
 stop

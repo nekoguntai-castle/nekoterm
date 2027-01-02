@@ -30,11 +30,17 @@ if [ ! -f "$FIXTURE" ]; then
 fi
 
 export NEKOTERM_FIXTURE_RUNTIME=$ROOT/scripts/ci/docker-publish-all.sh
+# Preserve digest-pinned pre-baked registry image when provided by CI; otherwise isolate per run.
+export NEKOTERM_TELNET_IMAGE="${NEKOTERM_TELNET_IMAGE:-nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-ci}}"
 mkdir -p "$ROOT/target"
 
 stop() {
   bash "$FIXTURE" stop >/dev/null 2>&1 || true
   remove_fixture_volumes
+  case "${NEKOTERM_TELNET_IMAGE:-}" in
+    *@sha256:*) ;;
+    ?*) docker rmi -f "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1 || true ;;
+  esac
 }
 trap stop EXIT
 # A fixture left behind under the same name (an earlier attempt of this job, an interrupted job, or one started with another
@@ -105,7 +111,15 @@ fi
 repeat=${TELNET_TEST_REPEAT:-0}
 failed=0
 for i in $(seq 1 "$repeat"); do
-  if ! cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test telnet_docker all_256_byte_values -- --test-threads 1 >"$ROOT/target/telnet-repeat.log" 2>&1; then
+  if [ -n "$ARTIFACTS_JSON" ] && [ -r "$ARTIFACTS_JSON" ] && [ -n "${exe:-}" ]; then
+    (cd "$ROOT/crates/nekoterm-core" && CARGO_MANIFEST_DIR="$ROOT/crates/nekoterm-core" CARGO_PKG_NAME="nekoterm-core" \
+      "$exe" all_256_byte_values --test-threads 1) >"$ROOT/target/telnet-repeat.log" 2>&1
+    rc=$?
+  else
+    cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" --test telnet_docker all_256_byte_values -- --test-threads 1 >"$ROOT/target/telnet-repeat.log" 2>&1
+    rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
     failed=$((failed + 1))
     echo "telnet-tests: repeat $i failed" >&2
     tail -n 20 "$ROOT/target/telnet-repeat.log" >&2

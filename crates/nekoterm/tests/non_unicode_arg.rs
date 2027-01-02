@@ -1,6 +1,11 @@
 //! A command-line argument that is not valid Unicode (Explorer "Open in NekoTerm here" on a
 //! folder name with an unpaired surrogate, a non-UTF-8 `--dir` on Linux) must be refused with a
 //! message and exit code 2, not panic inside `std::env::args()`.
+//!
+//! Note: CI `test` skips compiling `nekoterm --tests` (via `scripts/ci/compile-unit-tests.sh`,
+//! which fails if any additional file is added under `crates/nekoterm/tests/`) and instead runs
+//! the equivalent check against the GUI binary inside `.forgejo/workflows/ci.yml` (`build`). Keep
+//! that check in sync if assertions here change.
 
 use std::ffi::OsString;
 use std::process::Command;
