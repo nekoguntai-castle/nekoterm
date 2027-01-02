@@ -20,6 +20,8 @@ Xvnc :1 \
   -AlwaysShared \
   -AcceptSetDesktopSize=1 \
   -localhost=0 \
+  -BlacklistThreshold=0 \
+  -BlacklistTimeout=0 \
   -nolisten tcp \
   >/tmp/xvnc.log 2>&1 &
 

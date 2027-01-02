@@ -51,7 +51,7 @@ start() {
     p4=$(port_of 3390/tcp 2>/dev/null || true)
     if [ -n "$p1" ] && [ -n "$p2" ] && [ -n "$p3" ] && [ -n "$p4" ] \
         && $RT exec "$NAME" bash -c \
-          '(exec 3<>/dev/tcp/127.0.0.1/5901 && head -c4 <&3 | grep -q "RFB ") && (exec 4<>/dev/tcp/127.0.0.1/5902 && head -c4 <&4 | grep -q "RFB ") && (exec 5<>/dev/tcp/127.0.0.1/3389) && (exec 6<>/dev/tcp/127.0.0.1/3390)' \
+          '(exec 5<>/dev/tcp/127.0.0.1/3389) && (exec 6<>/dev/tcp/127.0.0.1/3390) && (exec 3<>/dev/tcp/127.0.0.1/5901 && head -c4 <&3 | grep -q "RFB ") && (exec 4<>/dev/tcp/127.0.0.1/5902 && head -c4 <&4 | grep -q "RFB ")' \
           >/dev/null 2>&1; then
       return 0
     fi
