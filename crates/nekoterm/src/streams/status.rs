@@ -26,6 +26,8 @@ pub struct StreamStatus {
     pub negotiated: Option<Negotiated>,
     /// Telnet: where login automation is.
     pub login: Option<LoginState>,
+    /// Mosh and Eternal Terminal: where the link is, as the engine last said.
+    pub link_phase: Option<nekoterm_core::resilient::LinkPhase>,
 }
 
 impl StreamStatus {
@@ -41,6 +43,7 @@ impl StreamStatus {
             StateChange::LinkUp => self.link = LinkState::Connected { relinked: true },
             StateChange::Negotiated(n) => self.negotiated = Some(*n),
             StateChange::Login(l) => self.login = Some(*l),
+            StateChange::Link(p) => self.link_phase = Some(p.clone()),
             _ => {}
         }
     }

@@ -54,7 +54,7 @@ pub use connection::{PaneHold, PaneHolders, SshConnection};
 pub use error::SshError;
 pub use exec::{
     DEFAULT_EXEC_MAX_BYTES, DEFAULT_EXEC_TIMEOUT, ExecOptions, ExecOutput, MAX_EXEC_MAX_BYTES,
-    MAX_EXEC_TIMEOUT,
+    MAX_EXEC_TIMEOUT, SecretExecOutput,
 };
 pub use flow::ChannelIo;
 pub use forward::{

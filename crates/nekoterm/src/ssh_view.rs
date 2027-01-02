@@ -36,6 +36,7 @@ use gpui::{
     IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, px,
 };
+use nekoterm_core::resilient::LinkPhase;
 use nekoterm_core::ssh::sftp::{SftpClient, SftpOptions};
 use nekoterm_core::ssh::{
     AcquireStatus, AuthMaterial, ChangedHostKey, ConnectOptions, KbdIntRequest, PassphraseRequest,
@@ -217,6 +218,10 @@ pub struct SshStart {
     /// The address of a tab opened with `nekoterm ssh -i key ...`. A split goes there with the same keys;
     /// nothing else opens it again from the text alone, which does not name the keys.
     pub keyed_address: Option<String>,
+    /// The bookmark asks for Mosh or Eternal Terminal: SSH only starts the session. A Files pane never does.
+    pub resilient: Option<crate::resilient::Plan>,
+    /// This tab was opened to be plain SSH whatever the bookmark says.
+    pub plain: bool,
 }
 
 /// The "Edit and retry" count of an [`SshStart`]. Made as `Default` (none); only
@@ -296,6 +301,10 @@ impl SshStart {
         self.degraded_secrets = false;
         self.force_new_connection = true;
         self.reuse_lease = None;
+        // The other host keeps the kind of session, not what was set for this one.
+        if let Some(p) = self.resilient.as_mut() {
+            p.options = Default::default();
+        }
         self.label = format!("{}@{}", t.user, t.host);
         self.retargets = Retargets(self.retargets.0.wrapping_add(1));
     }
@@ -369,6 +378,8 @@ impl SshStart {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         })
     }
 }
@@ -446,6 +457,12 @@ enum UiMsg {
     ),
     /// The engine's latest agent-forwarding status (sent at most once per throttle window).
     AgentFwdStatus(Box<nekoterm_core::ssh::AgentForwardStatus>),
+    /// A Mosh or Eternal Terminal session was started over SSH, or could not be.
+    Started(
+        Result<Box<crate::resilient::Opened>, Box<Reason>>,
+        u16,
+        u16,
+    ),
     Connected(
         Result<
             (
@@ -727,6 +744,8 @@ pub enum SshEvent {
     /// "Use a separate connection" on the Shared chip: the root asks, then reconnects this pane on
     /// its own connection.
     SeparateConnection,
+    /// "Open forwards over SSH": a plain SSH tab beside a Mosh or Eternal Terminal session.
+    OpenPlain(Box<SshStart>),
     /// The terminal inside sent what the user typed (broadcast typing may pass it on).
     Typed(Typed),
     /// The user asked to paste this text into the terminal inside.
@@ -1270,6 +1289,14 @@ pub struct SshView {
     x11_conn: Option<std::sync::Weak<dyn crate::x11::HaltForwarding + Send + Sync>>,
     /// Live SSH connection handle for port-forwards (`Weak`-backed for real pooled connections).
     ssh_conn: Option<LiveConn>,
+    /// The Mosh or Eternal Terminal session of the current attempt. Reset by `start_connect`.
+    link: Option<Link>,
+    /// "Connect with plain SSH" was chosen: holds for every later attempt of this tab.
+    plain_override: bool,
+    /// The bookmark's forwards were not started: the notice offers a plain SSH tab for them.
+    forwards_offer: bool,
+    /// Redraws the status line while the link is gone, for its count of seconds.
+    _link_tick: Option<gpui::Task<()>>,
     /// The connection this pane was on when its session dropped (cleared by the next attempt):
     /// panes that dropped on the same one reconnect together (`reconnect_group`).
     dropped_conn: Option<u64>,
@@ -1403,6 +1430,17 @@ pub enum OfferResult {
     UnlockCancelled,
 }
 
+/// What a tab knows about its Mosh or Eternal Terminal session.
+struct Link {
+    kind: crate::resilient::Kind,
+    addr: std::net::SocketAddr,
+    phase: LinkPhase,
+    /// The server answered once. Never goes back: the tab is then a session, not an attempt.
+    contact: bool,
+    /// Typed into the shell at the first contact.
+    typed: Option<String>,
+}
+
 /// What a timer firing does to an offer.
 pub fn offer_expires(saving: bool) -> bool {
     !saving
@@ -1428,7 +1466,7 @@ impl Focusable for SshView {
         {
             return h;
         }
-        match (&self.term, &self.files) {
+        match (self.shown_term(), &self.files) {
             (Some(t), _) => t.read(cx).focus_handle(cx),
             (None, Some((_, f))) => f.read(cx).focus_handle(cx),
             (None, None) => self.focus.clone(),
@@ -2006,6 +2044,8 @@ impl SshView {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         };
         let theme = Arc::new(Theme::from_store(
             &nekoterm_store::theme::builtin_themes()[0],
@@ -2014,6 +2054,10 @@ impl SshView {
             x11: crate::x11::PaneX11::new(start.x11),
             x11_conn: None,
             ssh_conn: Some(LiveConn::with_conn(conn)),
+            link: None,
+            plain_override: false,
+            forwards_offer: false,
+            _link_tick: None,
             dropped_conn: None,
             kept: None,
             x11_waiting: false,
@@ -2113,6 +2157,10 @@ impl SshView {
             x11,
             x11_conn: None,
             ssh_conn: None,
+            link: None,
+            plain_override: false,
+            forwards_offer: false,
+            _link_tick: None,
             dropped_conn: None,
             kept: None,
             x11_waiting: false,
@@ -2204,6 +2252,10 @@ impl SshView {
             x11,
             x11_conn: None,
             ssh_conn: None,
+            link: None,
+            plain_override: false,
+            forwards_offer: false,
+            _link_tick: None,
             dropped_conn: None,
             kept: None,
             x11_waiting: false,
@@ -2344,6 +2396,10 @@ impl SshView {
             x11,
             x11_conn: None,
             ssh_conn: None,
+            link: None,
+            plain_override: false,
+            forwards_offer: false,
+            _link_tick: None,
             dropped_conn: None,
             kept: None,
             x11_waiting: false,
@@ -2446,6 +2502,8 @@ impl SshView {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         };
         let queue = nekoterm_core::ssh::sftp::TransferQueue::new(Default::default()).expect("q");
         let files_view = cx.new(|cx| FilesView::new(host.into(), queue, false, None, cx));
@@ -2484,9 +2542,15 @@ impl SshView {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         };
         let mut v = SshView {
             ssh_conn: None,
+            link: None,
+            plain_override: false,
+            forwards_offer: false,
+            _link_tick: None,
             dropped_conn: None,
             x11: crate::x11::PaneX11::new(crate::x11::Plan::QUICK),
             x11_conn: None,
@@ -2820,6 +2884,10 @@ impl SshView {
     fn maybe_schedule_auto_reconnect(&mut self, reason: &Reason, cx: &mut Context<Self>) {
         let enabled = crate::reconnect::enabled(&crate::app::settings(cx));
         let now = std::time::Instant::now();
+        if self.link.is_some() || self.start.resilient.is_some() && !self.files_mode {
+            self._auto_reconnect_task = None;
+            return;
+        }
         let Some((generation, delay)) = self.auto_reconnect.on_disconnect(
             Transport::Ssh,
             reason,
@@ -2896,6 +2964,11 @@ impl SshView {
             obs.detach();
         }
         self.clear_share_state();
+    }
+
+    /// This tab was made plain SSH although its bookmark names another transport: a split of it is too.
+    pub fn is_plain_override(&self) -> bool {
+        self.plain_override || self.start.plain
     }
 
     /// True if this pane is running an explicitly independent connection that must not pool or
@@ -3492,6 +3565,9 @@ impl SshView {
 
     /// The address the server answered on, when this side connected to it itself.
     pub(crate) fn flight_peer_ip(&self) -> Option<String> {
+        if let Some(l) = &self.link {
+            return Some(l.addr.ip().to_string());
+        }
         let live = self.ssh_conn.as_ref()?;
         let conn = live.conn.upgrade_ssh_connection()?;
         conn.peer_ip().map(|ip| ip.to_string())
@@ -3763,6 +3839,16 @@ impl SshView {
         self._term_sub = None;
         self._watch = None;
         self.conn = None;
+        self.link = None;
+        self.forwards_offer = false;
+        self._link_tick = None;
+        self.plain_override |= self.start.plain;
+        if self.plain_override {
+            self.start.resilient = None;
+        }
+        let resilient = (!self.files_mode)
+            .then(|| self.start.resilient.clone())
+            .flatten();
         self.metrics = None;
         self.metrics_unsupported = false;
         self._metrics = None;
@@ -3816,6 +3902,15 @@ impl SshView {
             .iter()
             .map(|n| crate::ui::display::message_text(n))
             .collect();
+        if let Some(p) = &resilient
+            && let Some(n) = crate::resilient::dropped_notice(
+                p.kind,
+                self.start.x11.mode != nekoterm_store::model::X11Mode::Off,
+                self.start.agent_forwarding.enabled,
+            )
+        {
+            self.notices.push(n);
+        }
         let content = self.content_size(window, cx);
         let (cols, rows) = estimate_grid_for(
             window,
@@ -3826,12 +3921,17 @@ impl SshView {
         let mut opts = self.start.opts.clone();
         opts.cols = cols;
         opts.rows = rows;
+        if resilient.is_some() {
+            opts.forwards.clear();
+        }
         // X11: the plan says what is asked for; whether it is forwarded depends on a local display
         // (decided now), and trusted or restricted on the host key (decided after connecting).
         // A Files pane opens no shell, so its connection never forwards X11, whatever the bookmark
         // says: the plan is off (no forwarder, no chip, no trusted question).
         self.halt_x11_on_end();
-        let plan = x11_plan_for(self.files_mode, self.start.x11);
+        // A Mosh or Eternal Terminal session has no SSH connection to forward over.
+        let no_forwarding = self.files_mode || resilient.is_some();
+        let plan = x11_plan_for(no_forwarding, self.start.x11);
         self.x11 = crate::x11::PaneX11::new(plan);
         self.x11_conn = None;
         self.stop_and_clear_forwards();
@@ -3868,7 +3968,7 @@ impl SshView {
 
         // SSH agent forwarding: never forwarded unless enabled by bookmark and confirmed after the
         // host key is verified. Files panes never forward agent.
-        let agent_plan = agent_fwd_plan_for(self.files_mode, self.start.agent_forwarding);
+        let agent_plan = agent_fwd_plan_for(no_forwarding, self.start.agent_forwarding);
         self.agent_fwd = crate::agent_fwd::PaneAgentFwd::new(agent_plan);
         self.agent_fwd_conn = None;
         self.agent_fwd_waiting = false;
@@ -3896,6 +3996,7 @@ impl SshView {
         };
 
         let host_label = format!("{}:{}", opts.target.host, opts.target.port);
+        let server_host = crate::ui::display::title_text(&opts.target.host, "the host");
         let title = self.start.label.clone();
         let agent_title = title.clone();
         let agent_host_label = host_label.clone();
@@ -4140,6 +4241,40 @@ impl SshView {
                 let _ = tx.unbounded_send(match r {
                     Ok((ready, f)) => UiMsg::FilesConnected(Ok(ready), f),
                     Err(e) => UiMsg::FilesConnected(Err(e), Vec::new()),
+                });
+                return;
+            }
+            if let Some(plan) = resilient {
+                use crate::resilient::{OpenError, Request, open};
+                let r = async {
+                    let (lease, reused, _) = acquire_lease.await.map_err(OpenError::Ssh)?;
+                    let _ = tx.unbounded_send(UiMsg::Status(format!(
+                        "Starting {} on {server_host}...",
+                        crate::resilient::name(plan.kind)
+                    )));
+                    let request = || Request {
+                        plan: &plan,
+                        opts: &opts,
+                        post_login: post_login.as_deref(),
+                        detect_inband,
+                        tmux_mode,
+                    };
+                    match open(lease, request()).await {
+                        // A borrowed connection that had gone away: once more on a new one.
+                        Err(OpenError::Ssh(e)) if reused && !matches!(e, SshError::Cancelled) => {
+                            let conn = SshConnection::connect(&opts, prompter.clone())
+                                .await
+                                .map_err(OpenError::Ssh)?;
+                            open(SharedSshLease::unpooled(Arc::new(conn)), request()).await
+                        }
+                        r => r,
+                    }
+                }
+                .await;
+                let _ = tx.unbounded_send(match r {
+                    Ok(opened) => UiMsg::Started(Ok(Box::new(opened)), cols, rows),
+                    Err(OpenError::Other(reason)) => UiMsg::Started(Err(reason), cols, rows),
+                    Err(OpenError::Ssh(e)) => UiMsg::Connected(Err(e), cols, rows, Vec::new()),
                 });
                 return;
             }
@@ -4559,6 +4694,18 @@ impl SshView {
         // Normally empty (a connect starts by clearing it); if not, the old one lets go properly.
         self.stop_and_clear_forwards();
         self.ssh_conn = conn;
+        self.build_terminal(connected, cols, rows, cx);
+        self.mark_connected(failures, cx);
+    }
+
+    /// The terminal of a new session and its events.
+    fn build_terminal(
+        &mut self,
+        connected: crate::session::Connected,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) {
         let (settings, theme, title) = (
             self.settings.clone(),
             self.theme.clone(),
@@ -4591,6 +4738,7 @@ impl SshView {
             ViewEvent::Bell => cx.emit(SshEvent::Bell),
             // A local shell's: this view reports its own sessions.
             ViewEvent::Restarted => {}
+            ViewEvent::Link(phase) => this.on_link(phase.clone(), cx),
             ViewEvent::PasteRequested {
                 text,
                 hidden,
@@ -4680,10 +4828,17 @@ impl SshView {
             ViewEvent::Tmux(msg) => cx.emit(SshEvent::Tmux(msg.clone())),
         }));
         self.term = Some(view);
+    }
+
+    /// The session is up: what follows a successful login.
+    fn mark_connected(&mut self, failures: Vec<String>, cx: &mut Context<Self>) {
         self.set_state(State::Running);
         self.sync_metrics_poller(cx);
         self.saw_interactive_prompt = false;
-        self.auto_reconnect.on_connected();
+        // A Mosh or ET session reconnects itself; a tab of one is never retried on a timer.
+        if self.link.is_none() {
+            self.auto_reconnect.on_connected();
+        }
         self._auto_reconnect_task = None;
         for f in failures {
             if let Some(f) = crate::ui::display::push_notice(&mut self.notices, &f) {
@@ -4751,6 +4906,258 @@ impl SshView {
         eprintln!("E2E_EVENT ssh_state=connected");
         cx.emit(SshEvent::TitleChanged);
         cx.notify();
+    }
+
+    /// The server started: attach, and wait for its first answer with the login log still on screen.
+    fn on_started(
+        &mut self,
+        opened: crate::resilient::Opened,
+        cols: u16,
+        rows: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plan) = self.start.resilient.clone() else {
+            return;
+        };
+        self.ext_line = None;
+        if let Some(mut p) = self.prompt.take() {
+            p.finish(false, cx);
+        }
+        self.link = Some(Link {
+            kind: plan.kind,
+            addr: opened.addr,
+            phase: LinkPhase::AwaitingFirstContact {
+                since: std::time::Instant::now(),
+            },
+            contact: false,
+            typed: opened.typed,
+        });
+        let opts = &self.start.opts;
+        if (!opts.jumps.is_empty() || opts.proxy.is_some())
+            && plan.options.session_address.is_none()
+        {
+            let n = crate::resilient::jump_notice(plan.kind, &opts.target.host);
+            if let Some(n) = crate::ui::display::push_notice(&mut self.notices, &n) {
+                cx.emit(SshEvent::Notice(n));
+            }
+        }
+        self.log_ours(format!(
+            "Waiting for the {} server to answer...",
+            crate::resilient::name(plan.kind)
+        ));
+        self.build_terminal(opened.connected, cols, rows, cx);
+        self.set_state(State::Connecting);
+        cx.emit(SshEvent::WantsFocus);
+        cx.emit(SshEvent::TitleChanged);
+        cx.notify();
+    }
+
+    /// The engine says where the link is.
+    fn on_link(&mut self, phase: LinkPhase, cx: &mut Context<Self>) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        let answered = matches!(
+            phase,
+            LinkPhase::Connected | LinkPhase::NoContact { .. } | LinkPhase::Reconnecting { .. }
+        );
+        link.phase = phase;
+        if !link.contact && answered {
+            link.contact = true;
+            let typed = link.typed.take();
+            if let (Some(typed), Some(term)) = (typed, self.term.clone()) {
+                term.update(cx, |v, _| v.send_first_input(typed.as_bytes()));
+            }
+            self.forwards_offer = !self.start.opts.forwards.is_empty();
+            self.mark_connected(Vec::new(), cx);
+        }
+        self.sync_link_tick(cx);
+        cx.notify();
+    }
+
+    /// Redraw each second while the status line counts.
+    fn sync_link_tick(&mut self, cx: &mut Context<Self>) {
+        let wanted = matches!(self.state, State::Running)
+            && self.link.as_ref().is_some_and(|l| {
+                crate::resilient::status_line(&l.phase, std::time::Instant::now()).is_some()
+            });
+        if !wanted {
+            self._link_tick = None;
+        } else if self._link_tick.is_none() {
+            self._link_tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// The Mosh or ET session did not come up. The SSH login itself succeeded.
+    fn fail_start(&mut self, reason: Reason, cx: &mut Context<Self>) {
+        if let Some(mut p) = self.prompt.take() {
+            p.finish(false, cx);
+        }
+        self.term = None;
+        self._term_sub = None;
+        self.ext_line = None;
+        self.pending_kept_pw = None;
+        self._link_tick = None;
+        self.set_state(State::Failed(reason));
+        if let Ok(mut c) = self.capture.lock() {
+            drop(c.take());
+        }
+        self.cancel_auto_reconnect(cx);
+        self.cancel_pending_drop_uploads(cx);
+        #[cfg(feature = "test-hooks")]
+        eprintln!("E2E_EVENT ssh_state=failed");
+        cx.emit(SshEvent::ConnectFailed);
+        cx.emit(SshEvent::WantsFocus);
+        cx.emit(SshEvent::TitleChanged);
+        cx.notify();
+    }
+
+    /// The terminal, once it may be seen: not before a Mosh or ET server answered.
+    fn shown_term(&self) -> Option<&Entity<TerminalView>> {
+        if self.link.as_ref().is_some_and(|l| !l.contact) {
+            None
+        } else {
+            self.term.as_ref()
+        }
+    }
+
+    /// How this tab's session is transported.
+    fn transport(&self) -> Transport {
+        self.link.as_ref().map_or(Transport::Ssh, |l| {
+            crate::resilient::disconnect_transport(l.kind)
+        })
+    }
+
+    /// Why a session that ended did.
+    fn end_reason(&self, end: &SessionEnd) -> Reason {
+        match (&self.link, end) {
+            (Some(l), SessionEnd::Failed(why)) => Reason::Session {
+                headline: format!("The {} session ended.", crate::resilient::name(l.kind)),
+                explain: Vec::new(),
+                server: Some(why.clone()),
+            },
+            _ => Reason::from_end(self.transport(), end, true),
+        }
+    }
+
+    /// "Connect with plain SSH" on the banner of a session that did not start: this tab stays plain SSH.
+    fn connect_plain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.down() {
+            return;
+        }
+        self.plain_override = true;
+        self.start.resilient = None;
+        self.down_state.answer_banner(self.down());
+        self.request_reconnect(window, cx);
+    }
+
+    /// "Start a new session" on the status line: the old one is closed when the new attempt starts.
+    fn start_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mark_reconnect();
+        self.request_reconnect(window, cx);
+    }
+
+    /// What a tab with a Mosh or ET session shows over its terminal.
+    fn link_strips(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let link = self.link.as_ref()?;
+        if !matches!(self.state, State::Running) {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let bar = || {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(hsla(pal.panel))
+                .border_b_1()
+                .border_color(hsla(pal.border))
+                .text_size(px(T_BODY))
+                .text_color(hsla(pal.text))
+        };
+        let status = crate::resilient::status_line(&link.phase, now).map(|line| {
+            let mut row = bar()
+                .id("link-status")
+                .child(div().flex_1().min_w_0().child(line));
+            if crate::resilient::offers_new_session(link.kind, &link.phase, now) {
+                row = row.child(crate::ui::widgets::button(
+                    "link-new-session",
+                    "Start a new session",
+                    crate::ui::widgets::ButtonKind::Secondary,
+                    true,
+                    pal,
+                    cx.listener(|this, _e, window, cx| this.start_new_session(window, cx)),
+                ));
+            }
+            row
+        });
+        let forwards = self.forwards_offer.then(|| {
+            bar()
+                .id("link-forwards")
+                .child(div().flex_1().min_w_0().child(format!(
+                    "The saved port forwards are not started in this {} session.",
+                    crate::resilient::name(link.kind)
+                )))
+                .child(crate::ui::widgets::button(
+                    "link-open-forwards",
+                    "Open forwards over SSH",
+                    crate::ui::widgets::ButtonKind::Secondary,
+                    true,
+                    pal,
+                    cx.listener(|this, _e, _w, cx| {
+                        this.forwards_offer = false;
+                        cx.emit(SshEvent::OpenPlain(Box::new(this.plain_start())));
+                        cx.notify();
+                    }),
+                ))
+                .child(crate::ui::widgets::button(
+                    "link-forwards-dismiss",
+                    "Dismiss",
+                    crate::ui::widgets::ButtonKind::Ghost,
+                    true,
+                    pal,
+                    cx.listener(|this, _e, _w, cx| {
+                        this.forwards_offer = false;
+                        cx.notify();
+                    }),
+                ))
+        });
+        if status.is_none() && forwards.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .flex()
+                .flex_col()
+                .children(status)
+                .children(forwards)
+                .into_any_element(),
+        )
+    }
+
+    /// This tab's start as plain SSH, for a tab of its own.
+    fn plain_start(&self) -> SshStart {
+        let mut start = self.start.clone();
+        start.resilient = None;
+        start.plain = true;
+        start.reuse_lease = None;
+        start
     }
 
     fn on_msg(&mut self, m: UiMsg, cx: &mut Context<Self>) {
@@ -4880,6 +5287,8 @@ impl SshView {
             UiMsg::ShareReady(info) => {
                 self.apply_share_ready(*info, cx);
             }
+            UiMsg::Started(Ok(opened), cols, rows) => self.on_started(*opened, cols, rows, cx),
+            UiMsg::Started(Err(reason), ..) => self.fail_start(*reason, cx),
             UiMsg::Connected(Ok((connected, conn, hold)), cols, rows, failures) => {
                 self.ext_line = None;
                 self.conn = Some(conn.clone());
@@ -5270,6 +5679,27 @@ impl SshView {
             return;
         }
         self.touch_waiting = None;
+        // Over before the server answered: the attempt failed.
+        if let Some(l) = self.link.as_ref().filter(|l| !l.contact)
+            && end != SessionEnd::ClosedLocally
+        {
+            let ports = self
+                .start
+                .resilient
+                .as_ref()
+                .and_then(|p| p.options.udp_ports)
+                .unwrap_or(nekoterm_store::model::DEFAULT_MOSH_PORTS);
+            let reason = crate::resilient::no_contact_reason(
+                l.kind,
+                &self.start.opts.target.host,
+                l.addr,
+                &end,
+                ports,
+            );
+            self.fail_start(reason, cx);
+            return;
+        }
+        self._link_tick = None;
         self.halt_x11_on_end();
         // Which connection this pane dropped with, before it is let go (B1-6).
         self.dropped_conn = self
@@ -5284,7 +5714,13 @@ impl SshView {
         self.clear_share_state();
         // Always: the roster drops this pane, and the other tabs' chips follow.
         cx.emit(SshEvent::TitleChanged);
-        if end.is_clean() {
+        // A Mosh server says only that the session is over, also when the shell ran to its end.
+        let mosh_ended = end == SessionEnd::ClosedByRemote
+            && self
+                .link
+                .as_ref()
+                .is_some_and(|l| l.kind == crate::resilient::Kind::Mosh);
+        if end.is_clean() || mosh_ended {
             self.forward_memory.forget();
             self.cancel_auto_reconnect(cx);
             self.set_state(State::Closed);
@@ -5292,8 +5728,8 @@ impl SshView {
             eprintln!("E2E_EVENT ssh_state=closed");
             cx.emit(SshEvent::Close);
         } else {
-            let reason = Reason::from_end(Transport::Ssh, &end, true);
-            let retryable = crate::reconnect::is_retryable_end(Transport::Ssh, &end, &reason);
+            let reason = self.end_reason(&end);
+            let retryable = crate::reconnect::is_retryable_end(self.transport(), &end, &reason);
             self.set_state(State::Ended(end));
             #[cfg(feature = "test-hooks")]
             eprintln!("E2E_EVENT ssh_state=ended");
@@ -5514,6 +5950,11 @@ impl SshView {
         self.ext = None;
         self.halt_x11_on_end();
         self.clear_share_state();
+        // A session still waiting for its server is closed with the attempt.
+        if self.link.take().is_some_and(|l| !l.contact) {
+            self.term = None;
+            self._term_sub = None;
+        }
         if let Ok(mut c) = self.capture.lock() {
             drop(c.take());
         }
@@ -5636,7 +6077,7 @@ impl SshView {
                 }
             }
             (State::Connecting | State::Authenticating, "escape")
-                if accepts && self.term.is_none() && !m.control && !m.alt && !m.platform =>
+                if accepts && self.shown_term().is_none() && !m.control && !m.alt && !m.platform =>
             {
                 cx.stop_propagation();
                 self.cancel_connect(cx);
@@ -6123,7 +6564,7 @@ impl SshView {
     /// Why the session is down, if it is.
     fn reason(&self) -> Option<Reason> {
         match &self.state {
-            State::Ended(end) => Some(Reason::from_end(Transport::Ssh, end, true)),
+            State::Ended(end) => Some(self.end_reason(end)),
             State::Failed(r) => Some(r.clone()),
             _ => None,
         }
@@ -6232,6 +6673,7 @@ impl SshView {
     fn on_banner_click(&mut self, c: Click, window: &mut Window, cx: &mut Context<Self>) {
         match c {
             Click::Act(a) => self.run_action(a, None, window, cx),
+            Click::PlainSsh => self.connect_plain(window, cx),
             Click::CancelAutoReconnect => self.cancel_auto_reconnect(cx),
             Click::Submit => self.submit_edit(window, cx),
             Click::Back => self.close_edit(cx),
@@ -6283,8 +6725,14 @@ impl SshView {
             notes.push(crate::reconnect_group::waiting_line(who));
         }
         let t = &self.start.opts.target;
+        // A session that did not start: trying again, or plain SSH (nothing falls back by itself).
+        let no_start = matches!(self.state, State::Failed(Reason::Session { .. }))
+            && self.start.resilient.is_some()
+            && !self.files_mode;
         Some(f(DownBanner {
             shown: &shown,
+            try_again: no_start,
+            plain_ssh: no_start,
             notes,
             more,
             reconnect_to: disconnect::target_label(&t.host, t.port),
@@ -6729,6 +7177,9 @@ fn start_for_files_of(start: &SshStart, edited: bool, independent: bool) -> SshS
     let mut s = start.clone();
     s.files = true;
     s.agent_forwarding = crate::agent_fwd::Plan::QUICK;
+    // Files go over SSH, on a connection of their own beside a Mosh or Eternal Terminal session.
+    s.resilient = None;
+    s.plain = false;
     if edited {
         s.bookmark_id = None;
         s.destination = None;
@@ -6943,7 +7394,7 @@ impl Render for SshView {
             .touch_id()
             .and(self.touch_waiting.as_ref())
             .filter(|_| too_small.is_none());
-        match (&self.term, &self.files) {
+        match (self.shown_term().cloned(), &self.files) {
             (Some(term), _) => {
                 if self.settings.ssh_resource_bar
                     && matches!(self.state, State::Running)
@@ -7030,7 +7481,7 @@ impl Render for SshView {
                 root = root.child(col);
             }
         }
-        if self.term.is_none()
+        if self.shown_term().is_none()
             && self.files.is_some()
             && let Some(touch) = touch_shown
         {
@@ -7057,6 +7508,9 @@ impl Render for SshView {
             root = root.child(self.question_mark(k, &pal, cx));
         } else if let Some(b) = self.banner(cx) {
             root = root.child(b);
+        }
+        if let Some(s) = self.link_strips(&pal, cx) {
+            root = root.child(s);
         }
         if let Some(n) = self.notice_bar(&pal, cx) {
             root = root.child(n);
@@ -7964,6 +8418,8 @@ mod tests {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         };
         let (view, cx) = cx.add_window_view(|window, cx| {
             SshView::new(
@@ -9371,6 +9827,8 @@ mod forward_end_tests {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         };
         let (view, cx) = cx.add_window_view(|_, cx| {
             let files_view =

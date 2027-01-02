@@ -296,6 +296,117 @@ impl X11Mode {
     }
 }
 
+/// How the terminal of an SSH bookmark is carried once the host is logged in to. Stored only when not plain SSH, so
+/// an older build keeps the field (in `extra`) and connects with SSH.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SshTransport {
+    #[default]
+    Ssh,
+    /// A `mosh-server` on the host, over UDP.
+    Mosh,
+    /// Eternal Terminal, over its own TCP connection.
+    EternalTerminal,
+    /// Written by a newer version; kept as it was, never connected.
+    Unknown(String),
+}
+
+impl SshTransport {
+    pub fn is_ssh(&self) -> bool {
+        *self == SshTransport::Ssh
+    }
+
+    /// The text in the bookmark.
+    pub fn tag(&self) -> &str {
+        match self {
+            SshTransport::Ssh => "ssh",
+            SshTransport::Mosh => "mosh",
+            SshTransport::EternalTerminal => "et",
+            SshTransport::Unknown(t) => t,
+        }
+    }
+}
+
+impl From<String> for SshTransport {
+    fn from(t: String) -> Self {
+        match t.as_str() {
+            "ssh" => SshTransport::Ssh,
+            "mosh" => SshTransport::Mosh,
+            "et" => SshTransport::EternalTerminal,
+            _ => SshTransport::Unknown(t),
+        }
+    }
+}
+
+impl Serialize for SshTransport {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.tag())
+    }
+}
+
+impl<'de> Deserialize<'de> for SshTransport {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(SshTransport::from)
+    }
+}
+
+/// The UDP ports `mosh-server` picks from when a bookmark names none.
+pub const DEFAULT_MOSH_PORTS: (u16, u16) = (60000, 61000);
+/// `etserver`'s port when a bookmark names none.
+pub const DEFAULT_ET_PORT: u16 = 2022;
+
+/// Settings of [`SshTransport::Mosh`] and [`SshTransport::EternalTerminal`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TransportOptions {
+    /// Mosh: the ports the server may listen on (`None`: [`DEFAULT_MOSH_PORTS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_ports: Option<(u16, u16)>,
+    /// Eternal Terminal: the server's port (`None`: [`DEFAULT_ET_PORT`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub et_port: Option<u16>,
+    /// The `mosh-server` or `etterminal` to run, when it is not on the host's usual path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_path: Option<String>,
+    /// Where the session connects to, when not the host SSH connects to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_address: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl TransportOptions {
+    pub fn is_default(&self) -> bool {
+        *self == TransportOptions::default()
+    }
+
+    /// The reason these settings cannot be saved, if there is one.
+    pub fn problem(&self) -> Option<&'static str> {
+        if let Some((low, high)) = self.udp_ports {
+            if low == 0 || high < low {
+                return Some("UDP ports are 1 to 65535, the first not above the last");
+            }
+        }
+        if self.et_port == Some(0) {
+            return Some("the Eternal Terminal port is 1 to 65535");
+        }
+        let text = |v: &Option<String>| v.as_deref().is_some_and(crate::util::has_control_chars);
+        if text(&self.server_path) {
+            return Some("the server program must not contain control characters");
+        }
+        if text(&self.session_address) {
+            return Some("the session address must not contain control characters");
+        }
+        // It follows `env` on the command line, which would read these as its own words.
+        if self
+            .server_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with('-') || p.contains('='))
+        {
+            return Some("the server program cannot start with '-' or contain '='");
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SshSession {
     pub host: String,
@@ -347,6 +458,11 @@ pub struct SshSession {
     /// Forward the local SSH agent to the remote host (`false` when absent).
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent_forwarding: bool,
+    /// What carries the terminal after the login (plain SSH when absent).
+    #[serde(default, skip_serializing_if = "SshTransport::is_ssh")]
+    pub transport: SshTransport,
+    #[serde(default, skip_serializing_if = "TransportOptions::is_default")]
+    pub transport_options: TransportOptions,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -374,6 +490,8 @@ impl Default for SshSession {
             forwards: Vec::new(),
             x11: X11Mode::Off,
             agent_forwarding: false,
+            transport: SshTransport::Ssh,
+            transport_options: TransportOptions::default(),
             extra: Extra::new(),
         }
     }
@@ -762,6 +880,8 @@ pub enum Risk {
     PasswordWithoutEchoCheck,
     /// Names an entry of an external password manager whose value would be sent to the host.
     ExternalSecretRef,
+    /// Names the program the host runs to start a Mosh or Eternal Terminal session.
+    ServerProgram,
 }
 
 impl Risk {
@@ -776,6 +896,7 @@ impl Risk {
                 "login that sends the saved password without checking echo"
             }
             Risk::ExternalSecretRef => "password from an external password manager",
+            Risk::ServerProgram => "program to run on the host",
         }
     }
 }
@@ -1031,6 +1152,9 @@ impl Bookmark {
                 if !s.env.is_empty() {
                     out.push(Risk::Env);
                 }
+                if text(&s.transport_options.server_path) {
+                    out.push(Risk::ServerProgram);
+                }
             }
             Session::Local(l) => {
                 if text(&l.shell) || !l.args.is_empty() {
@@ -1237,6 +1361,91 @@ mod tests {
             serde_json::to_value(&on).unwrap()["agent_forwarding"],
             json!(true)
         );
+    }
+
+    #[test]
+    fn a_plain_ssh_bookmark_keeps_its_json_and_other_transports_are_read_back() {
+        let old: SshSession = serde_json::from_value(json!({"host": "h"})).unwrap();
+        assert!(old.transport.is_ssh() && old.transport_options.is_default());
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("transport"), "{text}");
+        for (tag, transport) in [
+            ("mosh", SshTransport::Mosh),
+            ("et", SshTransport::EternalTerminal),
+            ("quic", SshTransport::Unknown("quic".into())),
+        ] {
+            let src = json!({"host": "h", "transport": tag, "transport_options": {
+                "udp_ports": [1000, 2000], "et_port": 3, "server_path": "/p",
+                "session_address": "a", "later": true}});
+            let s: SshSession = serde_json::from_value(src.clone()).unwrap();
+            assert_eq!(s.transport, transport);
+            assert_eq!(s.transport_options.udp_ports, Some((1000, 2000)));
+            assert_eq!(s.transport_options.extra["later"], json!(true));
+            assert!(s.extra.is_empty(), "known fields, not extra");
+            let back = serde_json::to_value(&s).unwrap();
+            assert_eq!(back["transport"], src["transport"]);
+            assert_eq!(back["transport_options"], src["transport_options"]);
+        }
+    }
+
+    /// A build from before these fields reads them into `extra`, and what it writes reads back unchanged.
+    #[test]
+    fn an_older_build_keeps_the_transport() {
+        #[derive(Serialize, Deserialize)]
+        struct Older {
+            host: String,
+            #[serde(flatten)]
+            extra: Extra,
+        }
+        let new = SshSession {
+            host: "h".into(),
+            transport: SshTransport::Mosh,
+            transport_options: TransportOptions {
+                udp_ports: Some((1, 2)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let older: Older = serde_json::from_value(serde_json::to_value(&new).unwrap()).unwrap();
+        assert!(older.extra.contains_key("transport"));
+        let back: SshSession =
+            serde_json::from_value(serde_json::to_value(&older).unwrap()).unwrap();
+        assert_eq!(back, new);
+    }
+
+    #[test]
+    fn transport_settings_are_checked_and_a_server_program_is_a_risk() {
+        let ok = TransportOptions {
+            udp_ports: Some((60000, 60000)),
+            et_port: Some(1),
+            server_path: Some("/opt/a b/mosh-server".into()),
+            session_address: Some("10.0.0.1".into()),
+            extra: Extra::new(),
+        };
+        assert_eq!(ok.problem(), None);
+        let with = |f: &dyn Fn(&mut TransportOptions)| {
+            let mut o = ok.clone();
+            f(&mut o);
+            o.problem()
+        };
+        assert!(with(&|o| o.udp_ports = Some((0, 5))).is_some());
+        assert!(with(&|o| o.udp_ports = Some((5, 4))).is_some());
+        assert!(with(&|o| o.et_port = Some(0)).is_some());
+        assert!(with(&|o| o.server_path = Some("a\nb".into())).is_some());
+        assert!(with(&|o| o.server_path = Some("-S".into())).is_some());
+        assert!(with(&|o| o.server_path = Some("A=b".into())).is_some());
+        assert!(with(&|o| o.session_address = Some("a\u{1b}".into())).is_some());
+
+        let mut b = Bookmark::ssh("t", "h", "u");
+        assert!(b.risks().is_empty());
+        if let Session::Ssh(s) = &mut b.session {
+            s.transport = SshTransport::Mosh;
+        }
+        assert!(b.risks().is_empty());
+        if let Session::Ssh(s) = &mut b.session {
+            s.transport_options.server_path = Some("/x".into());
+        }
+        assert_eq!(b.risks(), vec![Risk::ServerProgram]);
     }
 
     #[test]

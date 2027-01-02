@@ -2524,6 +2524,9 @@ mod tests {
                 dest_port: 5432,
             }];
             x.x11 = crate::model::X11Mode::Trusted;
+            x.transport = crate::model::SshTransport::EternalTerminal;
+            x.transport_options.et_port = Some(2200);
+            x.transport_options.server_path = Some("/opt/et/etterminal".into());
         }
         b.extra.insert("future".into(), serde_json::json!(42));
         let b = s.create_bookmark(b).unwrap();
@@ -2640,7 +2643,11 @@ mod tests {
         );
         // The X11 setting travels with the bookmark.
         match &t.get_bookmark(&id).unwrap().session {
-            Session::Ssh(x) => assert_eq!(x.x11, crate::model::X11Mode::Trusted),
+            Session::Ssh(x) => {
+                assert_eq!(x.x11, crate::model::X11Mode::Trusted);
+                assert_eq!(x.transport, crate::model::SshTransport::EternalTerminal);
+                assert_eq!(x.transport_options.et_port, Some(2200));
+            }
             other => panic!("{other:?}"),
         }
     }

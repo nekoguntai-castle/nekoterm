@@ -717,6 +717,8 @@ pub enum ViewEvent {
     Bell,
     /// An ended local shell was started again.
     Restarted,
+    /// A Mosh or Eternal Terminal session's link changed (`nekoterm_core::resilient::LinkPhase`).
+    Link(nekoterm_core::resilient::LinkPhase),
     /// Something was dropped on this pane (from the desktop or the Files view): the user pointed
     /// at it, so the host makes it the active pane as for a click (`ui/focus.rs` rule 2), and
     /// Enter then runs what was pasted.
@@ -1205,6 +1207,9 @@ pub struct TerminalView {
     find: Option<find_ui::FindBar>,
     /// Active keyboard Vi / Copy Mode state (`Action::CopyMode`).
     copy_mode: Option<nekoterm_term_core::vi_mode::CopyModeState>,
+    /// The last link phase told to the host, and whether the note about scrollback was shown.
+    link_seen: Option<nekoterm_core::resilient::LinkPhase>,
+    told_no_scrollback: bool,
     /// Active Quick-Select hints overlay (`Action::QuickSelect`).
     quick_select: Option<nekoterm_term_core::quick_select::QuickSelectState>,
     /// Per-line arrival timestamp gutter mode (Serial tabs; text/divider hidden on alt-screen
@@ -1395,6 +1400,8 @@ impl TerminalView {
             local_file_links: false,
             last_mouse_pos: None,
             last_bell_seq: 0,
+            link_seen: None,
+            told_no_scrollback: false,
             bell_gen: 0,
             bell_at: None,
             bell_task: None,
@@ -3220,6 +3227,7 @@ impl TerminalView {
             fleet_token,
             exited,
             stream_dirty,
+            link_phase,
         ) = {
             let Some(s) = self.lifecycle.running_mut() else {
                 return;
@@ -3298,8 +3306,21 @@ impl TerminalView {
                 fleet_token,
                 exited,
                 stream_dirty,
+                t.shared
+                    .stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .link_phase
+                    .clone(),
             )
         };
+        // Before an end is told: the host learns first that the server had answered.
+        if link_phase != self.link_seen
+            && let Some(p) = &link_phase
+        {
+            self.link_seen = link_phase.clone();
+            cx.emit(ViewEvent::Link(p.clone()));
+        }
         if !fresh_alerts.is_empty() {
             let now = Instant::now();
             for alert in fresh_alerts {
@@ -4695,6 +4716,12 @@ impl TerminalView {
                 }
             }
             Wheel::Scrollback => {
+                if !self.told_no_scrollback
+                    && self.lifecycle.terminal().is_some_and(|t| t.screen_only())
+                {
+                    self.told_no_scrollback = true;
+                    cx.emit(ViewEvent::Notice(NO_SCROLLBACK.into()));
+                }
                 if let Some(t) = self.lifecycle.terminal() {
                     let mut term = t.term.lock();
                     term.scroll_display(Scroll::Delta(n as i32));
@@ -5707,6 +5734,23 @@ impl TerminalView {
             row.child(div().flex_none().text_color(dim).child("\u{2191}"))
                 .into_any_element(),
         )
+    }
+}
+
+/// Said at the first turn of the wheel in a Mosh session.
+pub const NO_SCROLLBACK: &str = "Mosh keeps no scrollback. Use tmux or less on the server.";
+
+impl TerminalView {
+    /// Type what a session starts with, once its server answered.
+    pub fn send_first_input(&self, data: &[u8]) {
+        if let Some(t) = self.lifecycle.terminal() {
+            t.session.write(data);
+        }
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub fn screen_only_for_test(&self) -> bool {
+        self.lifecycle.terminal().is_some_and(|t| t.screen_only())
     }
 }
 

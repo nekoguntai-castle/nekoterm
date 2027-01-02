@@ -77,6 +77,7 @@ pub fn is_retryable_reason(reason: &Reason) -> bool {
         | Reason::ServerRefusedSession
         | Reason::SerialUnplugged
         | Reason::SerialNotFound
+        | Reason::Session { .. }
         | Reason::SerialBusy
         | Reason::RdpNlaRequired
         | Reason::PasswordRejected
@@ -99,7 +100,8 @@ pub fn is_retryable_reason_for(transport: Transport, reason: &Reason) -> bool {
     match transport {
         Transport::Ssh => is_retryable_reason(reason),
         Transport::Telnet => !matches!(reason, Reason::ServerClosed) && is_retryable_reason(reason),
-        Transport::Serial => false,
+        // The engines reconnect by themselves: a session that ended is over.
+        Transport::Serial | Transport::Mosh | Transport::Et => false,
     }
 }
 

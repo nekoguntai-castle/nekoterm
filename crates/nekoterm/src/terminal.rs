@@ -1282,6 +1282,9 @@ pub struct Terminal {
     theme: Arc<Mutex<Arc<Theme>>>,
     /// The grid started with the text of an earlier session (see `history`).
     carried: bool,
+    /// A Mosh session: the server sends screens, not a stream, so there is nothing to scroll back to and it does
+    /// not speak the kitty keyboard protocol.
+    screen_only: bool,
 }
 
 /// Emulator options that can change while the terminal runs.
@@ -1304,7 +1307,20 @@ impl Default for EmuOptions {
     }
 }
 
+/// What the Mosh client sets first: its screens carry no cursor key mode of their own.
+const SCREEN_ONLY_FIRST: &[u8] = b"\x1b[?1h";
+
 impl EmuOptions {
+    /// [`EmuOptions::config`] for a session that shows screens only ([`Terminal::screen_only`]).
+    fn config_for(self, screen_only: bool) -> Config {
+        let mut c = self.config();
+        if screen_only {
+            c.scrolling_history = 0;
+            c.kitty_keyboard = false;
+        }
+        c
+    }
+
     /// Cap so a typo in the settings cannot allocate gigabytes.
     pub fn config(self) -> Config {
         Config {
@@ -1402,7 +1418,8 @@ impl Terminal {
             shared: shared.clone(),
             theme: theme.clone(),
         };
-        let config = opts.config();
+        let screen_only = connected.session.kind() == Some(nekoterm_core::stream::SessionKind::Mosh);
+        let config = opts.config_for(screen_only);
         let dims = Dims {
             cols: usize::from(cols),
             lines: usize::from(rows),
@@ -1412,7 +1429,11 @@ impl Terminal {
         if let Some(old) = carry {
             // The old emulator no longer parses (its session was closed first); a lock held by
             // its last batch is waited for. The marker line comes with the first output.
-            crate::history::carry_grid(&mut old.lock(), &mut fresh, opts.config());
+            crate::history::carry_grid(&mut old.lock(), &mut fresh, opts.config_for(screen_only));
+        }
+        if screen_only {
+            let mut first: Processor = Processor::new();
+            first.advance(&mut fresh, SCREEN_ONLY_FIRST);
         }
         shared
             .mode_bits
@@ -1445,6 +1466,7 @@ impl Terminal {
                 size: (cols, rows),
                 theme,
                 carried,
+                screen_only,
             },
             wake_rx,
         ))
@@ -1552,11 +1574,16 @@ impl Terminal {
     pub fn set_options(&self, opts: EmuOptions) {
         {
             let mut term = self.term.lock();
-            term.set_options(opts.config());
+            term.set_options(opts.config_for(self.screen_only));
             self.shared.sync_stores(&term);
             self.shared.sync_term_state(&term, true);
         }
         self.shared.notify.mark();
+    }
+
+    /// See the field of the same name.
+    pub fn screen_only(&self) -> bool {
+        self.screen_only
     }
 
     /// This terminal holds text worth handing to a successor: it printed something, or it started

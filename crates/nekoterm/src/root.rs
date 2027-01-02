@@ -449,6 +449,8 @@ enum Dest {
     NewTabBehind,
     /// Open in a new tab with its own independent SSH connection (bypasses the shared pool).
     NewTabFresh,
+    /// A new tab of the bookmark as plain SSH, whatever transport it names.
+    NewTabPlain,
     /// The active tab when it is a dead connection to the same bookmark, else a new tab.
     ActiveIfDead,
     /// A new tab that takes the place of a Reconnect tab: the placeholder is closed only after the
@@ -3757,6 +3759,8 @@ impl Root {
                     }
                     ViewEvent::Bell => {}
                     ViewEvent::Restarted => this.on_flight_link(id, true, cx),
+                    // A local shell has no link.
+                    ViewEvent::Link(_) => {}
                     ViewEvent::PasteRequested {
                         text,
                         hidden,
@@ -3866,6 +3870,7 @@ impl Root {
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     SshEvent::Bell => {}
+                    SshEvent::OpenPlain(start) => this.open_plain_ssh((**start).clone(), window, cx),
                     SshEvent::PasteRequested {
                         text,
                         hidden,
@@ -6743,6 +6748,22 @@ impl Root {
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
             flight: Default::default(),
+        }
+    }
+
+    /// "Open forwards over SSH": a plain SSH tab beside a Mosh or Eternal Terminal one. A bookmark is opened
+    /// again (its saved secrets load as for any connect); the address of a quick connect asks again.
+    fn open_plain_ssh(&mut self, start: SshStart, window: &mut Window, cx: &mut Context<Self>) {
+        match start.bookmark_id.clone() {
+            Some(id) => self.connect_bookmark_expect(id, Dest::NewTabPlain, None, window, cx),
+            None => self.open_ssh(
+                start,
+                SavedSecrets::default(),
+                Layers::default(),
+                None,
+                window,
+                cx,
+            ),
         }
     }
 
@@ -9998,6 +10019,8 @@ impl Root {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         };
         let view = cx.new(|cx| {
             SshView::new_connected_for_test(start, settings, theme, connected, window, cx)
@@ -19288,6 +19311,9 @@ impl Root {
                 let target_pane = split_target(&dest)
                     .and_then(|id| self.ws.pane(id))
                     .and_then(|ps| ps.view.as_ssh().cloned());
+                let target_plain = target_pane
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).is_plain_override());
                 let target_independent = target_pane
                     .as_ref()
                     .is_some_and(|v| v.read(cx).is_independent());
@@ -19326,6 +19352,9 @@ impl Root {
                     force_new_connection,
                     reuse_lease: None,
                     retargets: Default::default(),
+                    resilient: (!is_files).then_some(plan.resilient).flatten(),
+                    plain: matches!(dest, Dest::NewTabPlain)
+                        || target_plain,
                 };
                 if start.files
                     && !start.force_new_connection
@@ -19374,6 +19403,7 @@ impl Root {
                     Dest::NewTab
                     | Dest::NewTabBehind
                     | Dest::NewTabFresh
+                    | Dest::NewTabPlain
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)
@@ -19455,6 +19485,7 @@ impl Root {
                     Dest::NewTab
                     | Dest::NewTabBehind
                     | Dest::NewTabFresh
+                    | Dest::NewTabPlain
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)
@@ -19517,6 +19548,7 @@ impl Root {
                     Dest::NewTab
                     | Dest::NewTabBehind
                     | Dest::NewTabFresh
+                    | Dest::NewTabPlain
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)

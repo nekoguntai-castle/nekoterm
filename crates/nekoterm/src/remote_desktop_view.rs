@@ -2965,6 +2965,8 @@ impl RemoteDesktopView {
             // Only the Review window's own button; `trust_new_certificate` checks it is open.
             Click::TrustCertificate => self.trust_new_certificate(window, cx),
             Click::CloseReview => self.close_review(cx),
+            // Only an SSH pane offers it.
+            Click::PlainSsh => {}
             Click::ToggleDetails => {
                 self.down_state.details_open = !self.down_state.details_open;
                 cx.notify();
@@ -3025,6 +3027,8 @@ impl RemoteDesktopView {
             review_open: self.review_open(),
             open_pins: matches!(self.phase, Phase::Down(Reason::RdpPinDamaged(_))),
             details_open: self.down_state.details_open,
+            try_again: false,
+            plain_ssh: false,
         })
     }
 

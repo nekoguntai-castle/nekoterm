@@ -126,6 +126,9 @@ pub(crate) fn validate(
             }
             no_control("the start directory", &s.start_directory)?;
             no_control("the startup input", &s.startup_input)?;
+            if let Some(why) = s.transport_options.problem() {
+                return Err(Error::Invalid(why.into()));
+            }
             for f in &s.forwards {
                 if let Some(why) = f.problem() {
                     return Err(Error::Invalid(why.into()));
