@@ -493,7 +493,7 @@ impl<S: RemoteScreen, C: Chunk> Machine<S, C> {
     fn retransmit(&mut self, now: Instant, out: &mut Vec<Action>) {
         let mut base = self.acked;
         let mut i = 0;
-        while i < self.states.len() && self.open() {
+        while i < self.states.len() && !matches!(self.closing, Closing::Done) {
             let mut j = i;
             while self
                 .states
@@ -530,7 +530,9 @@ impl<S: RemoteScreen, C: Chunk> Machine<S, C> {
                 }
                 return;
             }
-            Closing::No | Closing::Theirs { .. } => {}
+            // The server is done: nothing of ours matters to it but the acknowledgement, which `receive` sends.
+            Closing::Theirs { .. } => return,
+            Closing::No => {}
         }
         if self.retransmit_due().is_some_and(|t| now >= t) {
             self.retransmit(now, out);
@@ -737,7 +739,7 @@ impl<S: RemoteScreen, C: Chunk> Machine<S, C> {
         match self.closing {
             Closing::Done => return self.last.mono + HEARTBEAT,
             Closing::Ours { deadline, resend } => return deadline.min(resend),
-            Closing::Theirs { deadline } => also(Some(deadline)),
+            Closing::Theirs { deadline } => return deadline,
             Closing::No => {
                 also(match self.phase {
                     LinkPhase::AwaitingFirstContact { since } => Some(since + GIVE_UP),

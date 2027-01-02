@@ -784,6 +784,20 @@ fn an_end_that_cannot_be_applied_is_still_an_end() {
 }
 
 #[test]
+fn input_the_server_never_took_does_not_keep_the_machine_busy_while_it_ends() {
+    let mut s = Sim::connected();
+    s.input(b"unheard");
+    s.run(30);
+    // Its end, without an acknowledgement of that input.
+    let i = Instruction::new(777, SHUTDOWN, 0, 0, vec![]);
+    let d = s.server.datagrams(&i, NO_TIMESTAMP).remove(0);
+    s.hear(d);
+    // `run` fails when the machine asks to be woken over and over at one moment.
+    s.run(10_000);
+    assert!(matches!(s.end, Some((_, SessionEnd::ClosedByRemote))));
+}
+
+#[test]
 fn a_screen_in_several_datagrams_is_applied_once_whole() {
     let mut s = Sim::connected();
     // Bytes that do not compress.

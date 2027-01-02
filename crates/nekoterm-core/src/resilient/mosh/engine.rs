@@ -235,3 +235,154 @@ async fn run<S: RemoteScreen>(o: MoshOptions, screen: S, mut port: Port) {
         port.finish(end).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::crypto::{Cipher, Side};
+    use super::super::wire::{self, Instruction, NO_TIMESTAMP, Packet, SHUTDOWN};
+    use crate::resilient::pb::Writer;
+    use crate::resilient::{MoshOptions, SessionKey, connect_mosh};
+    use crate::stream::{OUT_CHANNEL, SessionEnd, SessionEvent};
+    use std::net::{SocketAddr, UdpSocket};
+    use std::time::{Duration, Instant};
+
+    /// A server made of a socket and the key: it says what the test tells it to.
+    struct Server {
+        socket: UdpSocket,
+        cipher: Cipher,
+        client: SocketAddr,
+        sent: u64,
+    }
+
+    impl Server {
+        /// A server, and a session that has said hello to it.
+        fn start() -> (Server, crate::stream::SessionPair) {
+            let key = || SessionKey::new([3; 16]);
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let pair = connect_mosh(MoshOptions {
+                addr: socket.local_addr().unwrap(),
+                key: key(),
+                cols: 80,
+                rows: 24,
+            });
+            let mut buf = [0; 2048];
+            let (_, client) = socket.recv_from(&mut buf).unwrap();
+            let cipher = Cipher::new(&key(), Side::Server);
+            let server = Server {
+                socket,
+                cipher,
+                client,
+                sent: 0,
+            };
+            (server, pair)
+        }
+
+        /// State `new`, which adds `text` to state `old`.
+        fn say(&mut self, old: u64, new: u64, text: &str) {
+            let output = Writer::new().bytes(4, text.as_bytes()).finish();
+            let instruction = Writer::new().bytes(2, &output).finish();
+            let diff = Writer::new().bytes(1, &instruction).finish();
+            let i = Instruction::new(old, new, 0, 0, diff);
+            self.sent += 1;
+            for fragment in wire::fragments(self.sent, &i.encode().unwrap()) {
+                let p = Packet {
+                    timestamp: 0,
+                    reply: NO_TIMESTAMP,
+                    fragment,
+                };
+                let d = self.cipher.seal(&p.encode()).unwrap();
+                self.socket.send_to(&d, self.client).unwrap();
+            }
+        }
+
+        /// Wait until the client acknowledges `num`.
+        fn acknowledged(&mut self, num: u64) {
+            let mut buf = [0; 2048];
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(5) {
+                let (n, _) = self.socket.recv_from(&mut buf).unwrap();
+                let (_, plain) = self.cipher.open(&buf[..n]).unwrap();
+                let packet = Packet::decode(&plain).unwrap();
+                let i = Instruction::decode(&packet.fragment.bytes).unwrap();
+                if i.ack_num == num {
+                    return;
+                }
+            }
+            panic!("state {num} was never acknowledged");
+        }
+    }
+
+    #[test]
+    fn a_busy_view_does_not_stop_the_session_and_gets_the_newest_screen() {
+        let (mut server, (session, mut events)) = Server::start();
+        // Nobody reads the events. Every state is applied and acknowledged all the same.
+        for n in 1..=30 {
+            server.say(n - 1, n, &format!("m{n} "));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.acknowledged(30);
+        let mut data = Vec::new();
+        let read = |events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+                    data: &mut Vec<Vec<u8>>| {
+            std::thread::sleep(Duration::from_millis(200));
+            while let Ok(e) = events.try_recv() {
+                if let SessionEvent::Data(d) = e {
+                    data.push(d.to_vec());
+                }
+            }
+        };
+        read(&mut events, &mut data);
+        let waited = data.len();
+        assert!(waited < OUT_CHANNEL, "{waited}");
+        // With room again comes what did not fit, as one difference.
+        read(&mut events, &mut data);
+        assert_eq!(data.len(), waited + 1);
+        assert!(data.len() <= OUT_CHANNEL, "{}", data.len());
+        assert!(String::from_utf8_lossy(data.last().unwrap()).contains("m30"));
+
+        // The last words come before the end, also when the view is busy when it ends.
+        for n in 31..=45 {
+            server.say(n - 1, n, &format!("m{n} "));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.say(45, SHUTDOWN, "goodbye");
+        server.acknowledged(SHUTDOWN);
+        std::thread::sleep(Duration::from_secs(1));
+        let mut data = Vec::new();
+        let t = Instant::now();
+        let end = loop {
+            assert!(t.elapsed() < Duration::from_secs(5), "no end");
+            match events.try_recv() {
+                Ok(SessionEvent::Data(d)) => data.extend_from_slice(&d),
+                Ok(SessionEvent::End(e)) => break e,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        assert_eq!(end, SessionEnd::ClosedByRemote);
+        assert!(String::from_utf8_lossy(&data).contains("goodbye"));
+        assert_eq!(events.blocking_recv(), None);
+        assert!(session.resize(10, 10).is_err());
+    }
+
+    #[test]
+    fn dropping_the_events_says_goodbye_to_the_server() {
+        let (mut server, (_session, events)) = Server::start();
+        server.say(0, 1, "x");
+        drop(events);
+        let mut buf = [0; 2048];
+        let t = Instant::now();
+        loop {
+            assert!(t.elapsed() < Duration::from_secs(5), "no goodbye");
+            let (n, _) = server.socket.recv_from(&mut buf).unwrap();
+            let (_, plain) = server.cipher.open(&buf[..n]).unwrap();
+            let packet = Packet::decode(&plain).unwrap();
+            if Instruction::decode(&packet.fragment.bytes).unwrap().new_num == SHUTDOWN {
+                return;
+            }
+        }
+    }
+}

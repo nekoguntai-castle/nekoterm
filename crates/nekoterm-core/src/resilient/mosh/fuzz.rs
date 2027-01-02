@@ -89,11 +89,13 @@ pub fn packet(data: &[u8]) {
         if machine.has_output() {
             machine.take_output();
         }
+        if ended {
+            break;
+        }
         // Whatever arrived, the next wake is not in the past for ever.
-        let next = machine.next_deadline();
-        if !ended && next <= at(ms).mono {
+        if machine.next_deadline() <= at(ms).mono {
             machine.step(at(ms), Event::Tick);
-            assert!(machine.next_deadline() > at(ms).mono || kind == 5, "spins");
+            assert!(machine.next_deadline() > at(ms).mono, "spins");
         }
     }
 }
