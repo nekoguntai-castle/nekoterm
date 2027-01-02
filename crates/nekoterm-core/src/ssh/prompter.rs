@@ -1,6 +1,7 @@
 //! The caller's side of interactive authentication. The core never reads a
 //! terminal or blocks on UI: every question goes through this async trait.
 
+use super::options::AuthMethod;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Deserializer};
 use std::fmt;
@@ -281,6 +282,12 @@ pub enum Progress {
     Authenticating {
         user: String,
         method: &'static str,
+    },
+    /// The server took what `method` sent and wants another method too ("partial success"). A
+    /// refusal after this is not about that answer.
+    PartialSuccess {
+        hop: Hop,
+        method: AuthMethod,
     },
     /// Server banner (RFC 4252 5.4), sanitised and capped. The text is the server's, not ours.
     Banner {

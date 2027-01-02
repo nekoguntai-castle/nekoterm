@@ -232,6 +232,7 @@ impl Prompter for Script {
             } => format!("connecting {host} {}/{hops}", hop + 1),
             Progress::Handshake { .. } => "handshake".into(),
             Progress::Authenticating { method, .. } => format!("auth {method}"),
+            Progress::PartialSuccess { .. } => "partial".into(),
             Progress::Banner { hop, text } => {
                 self.banners.lock().unwrap().push((hop, text));
                 "banner".into()

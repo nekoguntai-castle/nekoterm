@@ -3460,7 +3460,7 @@ mod active_menu_stale_tests {
 fn an_unapproved_reference_asks_on_connect_and_never_on_an_automatic_reconnect(
     cx: &mut gpui::TestAppContext,
 ) {
-    use crate::ext_connect::tests::{Fake, enable_pass};
+    use crate::ext_connect::fakes::{Fake, enable_pass};
     let store = nekoterm_store::Store::open_in_memory().expect("store");
     enable_pass(&store);
     let mut b = nekoterm_store::Bookmark::ssh("box", "one.example", "tester");
@@ -3516,6 +3516,118 @@ fn an_unapproved_reference_asks_on_connect_and_never_on_an_automatic_reconnect(
     );
 }
 
+/// A root with a bookmark per title, each with a reference nobody allowed yet. The address
+/// refuses at once.
+#[cfg(not(windows))]
+fn with_references<'a>(
+    titles: &[&str],
+    cx: &'a mut gpui::TestAppContext,
+) -> (
+    gpui::Entity<Root>,
+    nekoterm_store::Store,
+    Vec<nekoterm_store::Bookmark>,
+    &'a mut gpui::VisualTestContext,
+) {
+    let store = nekoterm_store::Store::open_in_memory().expect("store");
+    crate::ext_connect::fakes::enable_pass(&store);
+    let marks = titles
+        .iter()
+        .map(|t| {
+            let mut b = nekoterm_store::Bookmark::ssh(*t, "127.0.0.1", "tester");
+            if let nekoterm_store::Session::Ssh(s) = &mut b.session {
+                s.port = 1;
+            }
+            b.external_refs
+                .insert("password".into(), format!("pass://{t}"));
+            store.create_bookmark(b).expect("bookmark")
+        })
+        .collect();
+    let for_root = store.clone();
+    let (root, cx) = cx.add_window_view(|w, cx| Root::new_in_memory_for_test(for_root, w, cx));
+    // Nothing of this test reaches a real password manager.
+    cx.update(|_, app| {
+        let svc = crate::app::services(app).expect("services");
+        app.set_global(svc.with_ext_lookup(crate::ext_connect::fakes::Fake::giving("x")));
+    });
+    cx.run_until_parked();
+    (root, store, marks, cx)
+}
+
+/// The open question about manager entries; never more than one.
+#[cfg(not(windows))]
+fn entry_question(
+    root: &gpui::Entity<Root>,
+    cx: &mut gpui::VisualTestContext,
+) -> Option<(u64, String, gpui::Entity<crate::confirm::ConfirmDialog>)> {
+    cx.run_until_parked();
+    root.read_with(cx, |r, cx| {
+        let open: Vec<_> = r
+            .modals
+            .iter()
+            .filter(|m| m.role == ModalRole::ExternalAsk)
+            .collect();
+        assert!(open.len() <= 1, "{} questions at once", open.len());
+        open.first().map(|m| {
+            let d = m.view.clone().downcast::<crate::confirm::ConfirmDialog>();
+            let d = d.expect("a confirm dialog");
+            (m.id, d.read(cx).message_for_test(), d.clone())
+        })
+    })
+}
+
+#[cfg(not(windows))]
+fn allow(d: &gpui::Entity<crate::confirm::ConfirmDialog>, cx: &mut gpui::VisualTestContext) {
+    cx.update(|w, app| d.update(app, |d, cx| d.confirm_for_test(w, cx)));
+    cx.run_until_parked();
+}
+
+#[cfg(not(windows))]
+fn connect_to(
+    root: &gpui::Entity<Root>,
+    b: &nekoterm_store::Bookmark,
+    dest: Dest,
+    cx: &mut gpui::VisualTestContext,
+) {
+    cx.update(|w, app| root.update(app, |r, cx| r.connect_bookmark(b.id.clone(), dest, w, cx)));
+    cx.run_until_parked();
+}
+
+/// A new Reconnect tab, as a restored window has.
+#[cfg(not(windows))]
+fn reconnect_tab(
+    root: &gpui::Entity<Root>,
+    cx: &mut gpui::VisualTestContext,
+) -> crate::ui::panes::PaneId {
+    use crate::notice_view::{NoticeKind, NoticeView};
+    cx.update(|window, app| {
+        root.update(app, |r, cx| {
+            let id = crate::ui::panes::PaneId::alloc();
+            let pane =
+                crate::root::Pane::Notice(cx.new(|cx| NoticeView::new(NoticeKind::Welcome, cx)));
+            let sub = r.subscribe_pane(id, &pane, None, window, cx);
+            assert!(r.push_tab(
+                id,
+                pane,
+                "saved".into(),
+                None,
+                Default::default(),
+                Default::default(),
+                None,
+                sub,
+                crate::root::Placement::NewTab,
+                window,
+                cx,
+            ));
+            id
+        })
+    })
+}
+
+#[cfg(not(windows))]
+fn panes(root: &gpui::Entity<Root>, cx: &mut gpui::VisualTestContext) -> usize {
+    root.read_with(cx, |r, _| r.ws.panes().count())
+}
+
 /// Many connects that need a yes: one question at a time, each answer for its own bookmark, the
 /// same question from two panes answered once, and Cancel goes on to the next.
 #[cfg(not(windows))]
@@ -3523,64 +3635,12 @@ fn an_unapproved_reference_asks_on_connect_and_never_on_an_automatic_reconnect(
 fn questions_about_manager_entries_come_one_at_a_time_and_none_is_lost(
     cx: &mut gpui::TestAppContext,
 ) {
-    use crate::ext_connect::tests::enable_pass;
-    let store = nekoterm_store::Store::open_in_memory().expect("store");
-    enable_pass(&store);
-    let marks: Vec<_> = ["one", "two", "three"]
-        .into_iter()
-        .map(|t| {
-            let mut b = nekoterm_store::Bookmark::ssh(t, "one.example", "tester");
-            b.external_refs
-                .insert("password".into(), format!("pass://{t}"));
-            store.create_bookmark(b).expect("bookmark")
-        })
-        .collect();
-    let for_root = store.clone();
-    let (root, cx): (_, &mut gpui::VisualTestContext) =
-        cx.add_window_view(|w, cx| Root::new_in_memory_for_test(for_root, w, cx));
-    cx.run_until_parked();
+    let (root, store, marks, cx) = with_references(&["one", "two", "three"], cx);
+    let before = panes(&root, cx);
     // "one" twice: a layout can hold the same bookmark in two panes.
     for i in [0, 1, 0, 2] {
-        let b = &marks[i];
-        let shown = crate::ext_connect::ExtRef {
-            owner: b.id.clone(),
-            slot: "password".into(),
-            reference: format!("pass://{}", b.title),
-            dest: "d".into(),
-            use_: crate::ext_connect::Use::Password(0),
-            receiver: "one.example".into(),
-        };
-        cx.update(|w, app| {
-            root.update(app, |r, cx| {
-                let dest = Dest::Files(Placement::NewTab);
-                r.ask_external(
-                    b.id.clone(),
-                    dest,
-                    None,
-                    false,
-                    vec![shown],
-                    b.title.clone(),
-                    w,
-                    cx,
-                );
-            });
-        });
+        connect_to(&root, &marks[i], Dest::NewTab, cx);
     }
-    let asked = |cx: &mut gpui::VisualTestContext| {
-        root.read_with(cx, |r, cx| {
-            let open: Vec<_> = r
-                .modals
-                .iter()
-                .filter(|m| m.role == ModalRole::ExternalAsk)
-                .collect();
-            assert!(open.len() <= 1, "{} questions at once", open.len());
-            open.first().map(|m| {
-                let d = m.view.clone().downcast::<crate::confirm::ConfirmDialog>();
-                let d = d.expect("a confirm dialog");
-                (m.id, d.read(cx).message_for_test(), d.clone())
-            })
-        })
-    };
     let approved = |i: usize| {
         let id = &marks[i].id;
         store
@@ -3589,23 +3649,185 @@ fn questions_about_manager_entries_come_one_at_a_time_and_none_is_lost(
             .is_some()
     };
 
-    let (_, text, d) = asked(cx).expect("the first question");
+    let (_, text, d) = entry_question(&root, cx).expect("the first question");
     assert!(text.contains("\"one\""), "{text}");
-    cx.update(|w, app| d.update(app, |d, cx| d.confirm_for_test(w, cx)));
-    cx.run_until_parked();
+    allow(&d, cx);
     assert_eq!([0, 1, 2].map(approved), [true, false, false]);
 
-    let (id, text, _) = asked(cx).expect("the second question");
+    let (id, text, _) = entry_question(&root, cx).expect("the second question");
     assert!(text.contains("\"two\""), "{text}");
     cx.update(|w, app| root.update(app, |r, cx| r.remove_modal(id, w, cx)));
-    cx.run_until_parked();
-    assert_eq!([0, 1, 2].map(approved), [true, false, false]);
 
-    let (_, text, d) = asked(cx).expect("the third question");
+    // The other "one" has its turn: it connects without a question.
+    let (_, text, d) = entry_question(&root, cx).expect("the third question");
     assert!(text.contains("\"three\""), "{text}");
-    cx.update(|w, app| d.update(app, |d, cx| d.confirm_for_test(w, cx)));
-    cx.run_until_parked();
+    allow(&d, cx);
     assert_eq!([0, 1, 2].map(approved), [true, false, true]);
+    assert!(entry_question(&root, cx).is_none());
+    assert_eq!(panes(&root, cx), before + 3, "one, one and three");
+    root.read_with(cx, |r, _| {
+        assert!(r.ext_asks.is_empty() && !r.ext_asks_busy());
+    });
+}
+
+/// What a queued connect asks is read when its turn comes.
+#[cfg(not(windows))]
+#[gpui::test]
+fn a_bookmark_changed_while_its_question_waits_is_asked_about_as_it_is(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, store, mut marks, cx) = with_references(&["one", "two", "three"], cx);
+    for b in &marks {
+        connect_to(&root, b, Dest::NewTab, cx);
+    }
+    marks[1].title = "renamed".into();
+    marks[1]
+        .external_refs
+        .insert("password".into(), "pass://changed".into());
+    let changed = store.update_bookmark(&marks[1]).expect("update");
+    // "three" needs no manager any more.
+    marks[2].external_refs.clear();
+    store.update_bookmark(&marks[2]).expect("update");
+    let before = panes(&root, cx);
+
+    let (id, _, _) = entry_question(&root, cx).expect("the first question");
+    cx.update(|w, app| root.update(app, |r, cx| r.remove_modal(id, w, cx)));
+    let (_, text, d) = entry_question(&root, cx).expect("the second question");
+    assert!(text.contains("\"renamed\""), "{text}");
+    allow(&d, cx);
+    let services = cx.update(|_, app| crate::app::services(app).expect("services"));
+    let (refs, ask) = crate::ext_connect::fakes::prepared(&services, &changed.id);
+    assert!(
+        !refs.is_empty() && ask.is_empty(),
+        "what it is now was allowed: {ask:?}"
+    );
+    assert!(
+        entry_question(&root, cx).is_none(),
+        "\"three\" asks nothing"
+    );
+    assert_eq!(panes(&root, cx), before + 2);
+}
+
+/// The place a waiting connect was for is gone: no question, a toast, and the next one is asked.
+#[cfg(not(windows))]
+#[gpui::test]
+fn a_waiting_question_whose_place_is_gone_is_dropped_with_a_message(cx: &mut gpui::TestAppContext) {
+    use crate::ui::panes::PaneId;
+    type Make = fn(PaneId) -> Dest;
+    let places: [(&str, Make); 5] = [
+        ("replace", Dest::Replace),
+        ("in place", Dest::ReplaceInPlace),
+        ("pane", |id| Dest::Pane { id, fresh: false }),
+        ("split", |target| Dest::Split {
+            target,
+            axis: Axis::Horizontal,
+        }),
+        ("files", |target| {
+            Dest::Files(Placement::Split {
+                target,
+                axis: Axis::Horizontal,
+            })
+        }),
+    ];
+    let (root, _, marks, cx) = with_references(&["first", "gone", "last"], cx);
+    for (name, make) in places {
+        let old = reconnect_tab(&root, cx);
+        // Opened from the bookmark as it is: no question about a change.
+        cx.update(|_, app| {
+            let svc = crate::app::services(app).expect("services");
+            let now = crate::connect::flow::prepare(&svc, &marks[1].id, &Default::default(), None);
+            let fp = now.trust().map(|t| t.fingerprint.clone());
+            root.update(app, |r, _| {
+                r.pane_any_mut(old).expect("pane").fingerprint = fp
+            });
+        });
+        connect_to(&root, &marks[0], Dest::NewTab, cx);
+        connect_to(&root, &marks[1], make(old), cx);
+        connect_to(&root, &marks[2], Dest::NewTab, cx);
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                r.toast_log.clear();
+                r.close_pane_with_undo(old, false, w, cx);
+            })
+        });
+        let (id, text, _) = entry_question(&root, cx).expect("the first question");
+        assert!(text.contains("\"first\""), "{name}: {text}");
+        cx.update(|w, app| root.update(app, |r, cx| r.remove_modal(id, w, cx)));
+        let (id, text, _) = entry_question(&root, cx).expect("the last question");
+        assert!(text.contains("\"last\""), "{name}: {text}");
+        root.read_with(cx, |r, _| {
+            let said = |t: &&String| t.starts_with("\"gone\" was not connected");
+            assert_eq!(
+                r.toast_log.iter().filter(said).count(),
+                1,
+                "{name}: {:?}",
+                r.toast_log
+            );
+        });
+        cx.update(|w, app| root.update(app, |r, cx| r.remove_modal(id, w, cx)));
+        assert!(entry_question(&root, cx).is_none());
+    }
+}
+
+/// The Reconnect tab is closed while its own question is open: Allow is recorded, nothing opens,
+/// and that is said.
+#[cfg(not(windows))]
+#[gpui::test]
+fn allowing_for_a_reconnect_tab_that_was_closed_says_that_nothing_opened(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (root, _, marks, cx) = with_references(&["one"], cx);
+    let old = reconnect_tab(&root, cx);
+    connect_to(&root, &marks[0], Dest::Replace(old), cx);
+    let (_, _, d) = entry_question(&root, cx).expect("the question");
+    cx.update(|w, app| root.update(app, |r, cx| r.close_pane_with_undo(old, false, w, cx)));
+    let before = panes(&root, cx);
+    allow(&d, cx);
+    assert_eq!(panes(&root, cx), before);
+    root.read_with(cx, |r, _| {
+        assert!(
+            r.toast_log.iter().any(|t| t.contains("was not connected")),
+            "{:?}",
+            r.toast_log
+        );
+        assert!(!r.ext_asks_busy());
+    });
+}
+
+/// Between two questions no dialog is open. A tab does not leave the window then: a connect for
+/// one of its panes may be waiting here.
+#[cfg(not(windows))]
+#[gpui::test]
+fn a_tab_stays_in_its_window_while_a_question_for_it_waits(cx: &mut gpui::TestAppContext) {
+    let (root, _, marks, cx) = with_references(&["one", "two"], cx);
+    let old = reconnect_tab(&root, cx);
+    connect_to(&root, &marks[0], Dest::NewTab, cx);
+    connect_to(&root, &marks[1], Dest::Replace(old), cx);
+    let move_it = |cx: &mut gpui::VisualTestContext| {
+        cx.update(|w, app| {
+            root.update(app, |r, cx| {
+                let i = r.ws.tab_index_of(old).expect("tab");
+                let id = r.ws.tabs[i].id;
+                r.detach_tab_for_transfer(id, w, cx).is_some()
+            })
+        })
+    };
+    let (id, _, _) = entry_question(&root, cx).expect("the first question");
+    assert!(!move_it(cx), "a dialog is open");
+    // The dialog closes, and the next question is being prepared.
+    cx.update(|w, app| {
+        root.update(app, |r, cx| {
+            r.remove_modal(id, w, cx);
+            assert!(r.modals.is_empty() && r.ext_asks_busy());
+            let i = r.ws.tab_index_of(old).expect("tab");
+            let id = r.ws.tabs[i].id;
+            assert!(r.detach_tab_for_transfer(id, w, cx).is_none());
+        })
+    });
+    let (id, text, _) = entry_question(&root, cx).expect("the second question");
+    assert!(text.contains("\"two\""), "{text}");
+    cx.update(|w, app| root.update(app, |r, cx| r.remove_modal(id, w, cx)));
+    assert!(move_it(cx), "nothing waits");
 }
 
 /// One or two entries are on screen without scrolling; with more the text says how many.

@@ -235,7 +235,8 @@ pub fn lookup(
     Ok(core::lookup(&to_lookup(parsed), &config, cancel)?)
 }
 
-/// [`lookup`], after waiting for a turn at the manager. BLOCKING.
+/// [`lookup`], after waiting for a turn at the manager. BLOCKING, and not for a thread of the
+/// tokio runtime.
 pub fn lookup_in_turn(
     svc: &Services,
     reference: &str,
@@ -243,9 +244,10 @@ pub fn lookup_in_turn(
 ) -> Result<Zeroizing<String>, BridgeError> {
     let parsed =
         ExternalRef::parse(reference).map_err(|e| BridgeError::Reference(e.to_string()))?;
-    let Some(_turn) = svc
-        .ext_turns()
-        .take(manager(parsed.provider()), cancel, || {})
+    let runtime =
+        nekoterm_core::ssh::runtime::handle().map_err(|e| BridgeError::Reference(e.to_string()))?;
+    let turns = svc.ext_turns();
+    let Some(_turn) = runtime.block_on(turns.take(manager(parsed.provider()), cancel, || {}))
     else {
         return Err(LookupError::Cancelled.into());
     };

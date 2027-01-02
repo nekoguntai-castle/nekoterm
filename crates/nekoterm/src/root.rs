@@ -419,13 +419,25 @@ fn should_drop_preview<'a>(
     !any_left || (matches!(closed_role, ModalRole::Settings) && !any_settings_left)
 }
 
-/// A connect that needs the user's yes for its password manager entries.
+/// A connect that needs the user's yes for its password manager entries. What it would ask is not
+/// kept: by the time its turn comes the bookmark may have changed or been allowed, so it is
+/// prepared again then.
 struct ExternalAsk {
     bookmark_id: String,
     dest: Dest,
     expect: Option<String>,
-    shown: Vec<ExtRef>,
     title: String,
+}
+
+/// What the queue of those questions is doing. An open question is in `modals`, not here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ExtAskStep {
+    #[default]
+    Idle,
+    /// The connect whose turn it is is being prepared.
+    Preparing,
+    /// An answer is being written down.
+    Saving,
 }
 
 /// Where a bookmark connection goes.
@@ -1627,8 +1639,8 @@ pub struct Root {
     /// session can bring many). One question is open at a time, so a second key press or click
     /// never lands on the question under the one that was answered.
     ext_asks: std::collections::VecDeque<ExternalAsk>,
-    /// An answer is being recorded: the next question waits, since it may be the same one.
-    ext_answer_saving: bool,
+    /// Set with the next question or answer; back to `Idle` when that is over, whatever came of it.
+    ext_ask_step: ExtAskStep,
     /// Connections waiting to be asked about SSH agent forwarding, oldest first.
     agent_fwd_asks:
         std::collections::VecDeque<(crate::agent_fwd::AskRequest, gpui::WeakEntity<SshView>)>,
@@ -2389,7 +2401,7 @@ impl Root {
             shortcut_lookups: std::collections::HashSet::new(),
             x11_asks: std::collections::VecDeque::new(),
             ext_asks: std::collections::VecDeque::new(),
-            ext_answer_saving: false,
+            ext_ask_step: ExtAskStep::Idle,
             agent_fwd_asks: std::collections::VecDeque::new(),
             key_repeat: crate::actions::KeyRepeat::default(),
             intent: None,
@@ -9524,6 +9536,11 @@ impl Root {
         {
             return None;
         }
+        // Between two questions about password manager entries no dialog is open, and connects for
+        // panes of this tab may be waiting here. They would not find them in the other window.
+        if self.ext_ask_step != ExtAskStep::Idle {
+            return None;
+        }
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         // The tab to show when this one is shown now and leaves: its neighbour in the main row (or
@@ -11529,7 +11546,11 @@ impl Root {
                 crate::mcp_bridge::on_approval_modal_closed(*approval_id, accepted_confirm, cx);
             }
             // Set before the next question could open; `allow_external` clears it.
-            ModalRole::ExternalAsk => self.ext_answer_saving |= accepted_confirm,
+            ModalRole::ExternalAsk => {
+                if accepted_confirm {
+                    self.ext_ask_step = ExtAskStep::Saving;
+                }
+            }
             ModalRole::General
             | ModalRole::X11Trust
             | ModalRole::AgentFwdTrust
@@ -12290,70 +12311,134 @@ impl Root {
             );
             return;
         }
-        self.ext_asks.push_back(ExternalAsk {
+        if self.ask_target_gone(&dest) {
+            self.toast_ask_dropped(&title, cx);
+            return;
+        }
+        let ask = ExternalAsk {
             bookmark_id,
             dest,
             expect,
-            shown,
             title,
-        });
-        self.pump_external_asks(window, cx);
+        };
+        // The dialog opens in this root's own window.
+        if self.ext_asks_busy() || self.foreign(window) {
+            self.ext_asks.push_back(ask);
+            self.pump_external_asks(window, cx);
+            return;
+        }
+        let title = ask.title.clone();
+        let spec = self.external_question(ask, shown, cx);
+        let opened = self.open_dialog_with_role(
+            DialogKind::Confirm(spec),
+            ModalRole::ExternalAsk,
+            window,
+            cx,
+        );
+        if opened.is_none() {
+            self.toast(
+                ToastLevel::Warning,
+                format!(
+                    "\"{title}\" was not connected: the question about its password could not be shown. Connect to it again."
+                ),
+                cx,
+            );
+        }
     }
 
-    /// Open the next question about a password manager entry, unless one is open or being
+    /// A question about a password manager entry is open, being prepared or being answered.
+    fn ext_asks_busy(&self) -> bool {
+        self.ext_ask_step != ExtAskStep::Idle
+            || self.modals.iter().any(|m| m.role == ModalRole::ExternalAsk)
+    }
+
+    /// The pane, split target or Reconnect tab that `dest` is for is not in this window any more.
+    fn ask_target_gone(&self, dest: &Dest) -> bool {
+        match dest {
+            Dest::Pane { id, .. } => self.pane_any(*id).is_none(),
+            Dest::Replace(old) | Dest::ReplaceInPlace(old) => {
+                stale_replace(dest, self.has_notice_pane(*old))
+            }
+            d => split_target(d).is_some_and(|id| self.ws.pane(id).is_none()),
+        }
+    }
+
+    fn has_notice_pane(&self, id: PaneId) -> bool {
+        self.ws
+            .pane(id)
+            .is_some_and(|p| matches!(&p.view, Pane::Notice(_)))
+    }
+
+    fn toast_ask_dropped(&mut self, title: &str, cx: &mut Context<Self>) {
+        self.toast(
+            ToastLevel::Info,
+            format!("\"{title}\" was not connected: its pane is no longer in this window."),
+            cx,
+        );
+    }
+
+    /// Give the next waiting connect its turn, unless a question is open, being prepared or being
     /// answered.
     fn pump_external_asks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // It reads whether its dialog opened, so it runs in this root's own window.
+        // The question opens in this root's own window.
         if self.foreign(window) {
             self.in_own_window(true, cx, |r, window, cx| r.pump_external_asks(window, cx));
             return;
         }
-        while !self.ext_answer_saving
-            && !self.modals.iter().any(|m| m.role == ModalRole::ExternalAsk)
-        {
+        while !self.ext_asks_busy() {
             let Some(ask) = self.ext_asks.pop_front() else {
                 return;
             };
-            let title = ask.title.clone();
-            // Its pane was closed while another question was open.
-            let pane = match &ask.dest {
-                Dest::Pane { id, .. } => Some(*id),
-                d => split_target(d),
-            };
-            if pane.is_some_and(|id| self.pane_any(id).is_none()) {
-                self.toast(
-                    ToastLevel::Info,
-                    format!("\"{title}\" was not connected: its pane was closed."),
-                    cx,
-                );
-                continue;
-            }
-            let spec = self.external_question(ask, cx);
-            let opened = self.open_dialog_with_role(
-                DialogKind::Confirm(spec),
-                ModalRole::ExternalAsk,
-                window,
-                cx,
-            );
-            if opened.is_none() {
-                self.toast(
-                    ToastLevel::Warning,
-                    format!(
-                        "\"{title}\" was not connected: the question about its password could not be shown. Connect to it again."
-                    ),
-                    cx,
-                );
-            }
+            self.connect_in_turn(ask, window, cx);
         }
     }
 
-    fn external_question(&self, ask: ExternalAsk, cx: &mut Context<Self>) -> app::ConfirmSpec {
+    /// Prepare a connect of the queue again and go on with it as it is now: it asks, connects if
+    /// it was allowed meanwhile, or ends with a message if the place it was for is gone. Then the
+    /// next one has its turn.
+    fn connect_in_turn(&mut self, ask: ExternalAsk, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_target_gone(&ask.dest) {
+            self.toast_ask_dropped(&ask.title, cx);
+            return;
+        }
+        let ExternalAsk {
+            bookmark_id,
+            dest,
+            expect,
+            title,
+        } = ask;
+        let Some(work) = self.prepare_work(&bookmark_id, &dest, expect.clone(), cx) else {
+            return;
+        };
+        self.ext_ask_step = ExtAskStep::Preparing;
+        app::bg_in(window, cx, work, move |root: &mut Root, r, window, cx| {
+            root.ext_ask_step = ExtAskStep::Idle;
+            if root.ask_target_gone(&dest) {
+                match r {
+                    Prepared::Stream(plan) => plan.release_password(),
+                    Prepared::RemoteDesktop(plan) => plan.release_password(),
+                    _ => {}
+                }
+                root.toast_ask_dropped(&title, cx);
+            } else {
+                root.on_prepared(bookmark_id, dest, expect, false, r, window, cx);
+            }
+            root.pump_external_asks(window, cx);
+            root.sync_focus(window, cx);
+        });
+    }
+
+    fn external_question(
+        &self,
+        ask: ExternalAsk,
+        shown: Vec<ExtRef>,
+        cx: &mut Context<Self>,
+    ) -> app::ConfirmSpec {
         let this = cx.entity();
         let ExternalAsk {
             bookmark_id,
             dest,
             expect,
-            shown,
             title,
         } = ask;
         let managers = ext_connect::managers_of(&shown);
@@ -12379,15 +12464,14 @@ impl Root {
             details,
             require_phrase: None,
             then: std::rc::Rc::new(move |window, cx| {
-                let (id, dest, expect, shown) = (
-                    bookmark_id.clone(),
-                    dest.clone(),
-                    expect.clone(),
-                    shown.clone(),
-                );
-                this.update(cx, |r, cx| {
-                    r.allow_external(id, dest, expect, shown, window, cx)
-                })
+                let ask = ExternalAsk {
+                    bookmark_id: bookmark_id.clone(),
+                    dest: dest.clone(),
+                    expect: expect.clone(),
+                    title: title.clone(),
+                };
+                let shown = shown.clone();
+                this.update(cx, |r, cx| r.allow_external(ask, shown, window, cx))
             }),
         }
     }
@@ -12396,44 +12480,24 @@ impl Root {
     /// meanwhile is still not allowed, so it is asked about again.
     fn allow_external(
         &mut self,
-        bookmark_id: String,
-        dest: Dest,
-        expect: Option<String>,
+        ask: ExternalAsk,
         shown: Vec<ExtRef>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let svc = app::services(cx);
-        self.ext_answer_saving = true;
+        self.ext_ask_step = ExtAskStep::Saving;
         app::bg_in(
             window,
             cx,
             move || {
                 let svc = svc.ok_or_else(|| "the data store is not open".to_string())?;
-                ext_connect::approve(&svc, &shown).map(|()| shown)
+                ext_connect::approve(&svc, &shown)
             },
             move |root: &mut Root, done, window, cx| {
-                root.ext_answer_saving = false;
+                root.ext_ask_step = ExtAskStep::Idle;
                 match done {
-                    Ok(shown) => {
-                        root.connect_bookmark_expect(bookmark_id, dest, expect, window, cx);
-                        // The same question from another pane has its answer. `prepare` checks the
-                        // record again.
-                        let waiting = std::mem::take(&mut root.ext_asks);
-                        for ask in waiting {
-                            if ask.shown == shown {
-                                root.connect_bookmark_expect(
-                                    ask.bookmark_id,
-                                    ask.dest,
-                                    ask.expect,
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                root.ext_asks.push_back(ask);
-                            }
-                        }
-                    }
+                    Ok(()) => root.connect_in_turn(ask, window, cx),
                     Err(e) => root.toast(
                         ToastLevel::Error,
                         format!("That could not be saved, so nothing was connected: {e}"),
@@ -18970,12 +19034,31 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(work) = self.prepare_work(&bookmark_id, &dest, expect.clone(), cx) else {
+            return;
+        };
+        app::bg_in(window, cx, work, move |root: &mut Root, r, window, cx| {
+            root.on_prepared(bookmark_id, dest, expect, auto, r, window, cx);
+            root.sync_focus(window, cx);
+        });
+    }
+
+    /// The BLOCKING half of a connect. `None`: there is no store, which was said, and what was
+    /// reserved for this connect was let go.
+    fn prepare_work(
+        &mut self,
+        bookmark_id: &str,
+        dest: &Dest,
+        want: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl FnOnce() -> Prepared + Send + use<>> {
         let Some(svc) = app::services(cx) else {
-            self.pending_ledger_resumes.clear_bookmark(&bookmark_id);
-            if matches!(dest, Dest::Files(Placement::Dock)) {
-                self.cancel_dock_opening(&files_toggle::HostKey::Bookmark(bookmark_id), cx);
-            }
-            match dest {
+            self.pending_ledger_resumes.clear_bookmark(bookmark_id);
+            match *dest {
+                Dest::Files(Placement::Dock) => {
+                    let key = files_toggle::HostKey::Bookmark(bookmark_id.to_string());
+                    self.cancel_dock_opening(&key, cx);
+                }
                 Dest::Pane { id, .. } => {
                     self.cancel_pane_drop_uploads(id, cx);
                     self.abort_auto_reconnect(id, cx);
@@ -18988,28 +19071,19 @@ impl Root {
                 "Storage is not available, so bookmarks cannot be used.".into(),
                 cx,
             );
-            return;
+            return None;
         };
-        let id = bookmark_id.clone();
-        let want = expect.clone();
+        let id = bookmark_id.to_string();
         let settings = app::settings(cx);
         // ssh_config is read on the worker (cached by file stamps), once, and the plan carries what it said.
-        app::bg_in(
-            window,
-            cx,
-            move || {
-                flow::prepare(
-                    &svc,
-                    &id,
-                    &PlanDefaults::from_ssh_config_with_settings(&settings),
-                    want.as_deref(),
-                )
-            },
-            move |root: &mut Root, r, window, cx| {
-                root.on_prepared(bookmark_id, dest, expect, auto, r, window, cx);
-                root.sync_focus(window, cx);
-            },
-        );
+        Some(move || {
+            flow::prepare(
+                &svc,
+                &id,
+                &PlanDefaults::from_ssh_config_with_settings(&settings),
+                want.as_deref(),
+            )
+        })
     }
 
     fn on_prepared(
@@ -19037,20 +19111,15 @@ impl Root {
         }
         // If a Reconnect placeholder was closed or already replaced while `prepare` ran, nothing
         // is opened. Keep `ReconnectGate` busy while `Prepared::NeedsUnlock` waits in `pending`.
-        if let Dest::Replace(old) | Dest::ReplaceInPlace(old) = &dest {
-            let old = *old;
-            let has_notice = self
-                .ws
-                .pane(old)
-                .is_some_and(|p| matches!(&p.view, Pane::Notice(_)));
-            if stale_replace(&dest, has_notice) {
-                match r {
-                    Prepared::Stream(plan) => plan.release_password(),
-                    Prepared::RemoteDesktop(plan) => plan.release_password(),
-                    _ => {}
-                }
-                return;
+        if let Dest::Replace(old) | Dest::ReplaceInPlace(old) = &dest
+            && stale_replace(&dest, self.has_notice_pane(*old))
+        {
+            match r {
+                Prepared::Stream(plan) => plan.release_password(),
+                Prepared::RemoteDesktop(plan) => plan.release_password(),
+                _ => {}
             }
+            return;
         }
         // A split whose target pane closed while this waited (a slow prepare, a dialog) goes nowhere:
         // say so now, before an unlock dialog or a "bookmark changed" question is put up for it.

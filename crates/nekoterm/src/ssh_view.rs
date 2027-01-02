@@ -1187,7 +1187,8 @@ fn apply_touch_progress(touch: &mut Option<TouchPromptState>, p: &Progress) {
         Progress::Banner { .. }
         | Progress::Warning(_)
         | Progress::HostKeyAdded(_)
-        | Progress::SecurityKeyQueued { .. } => {}
+        | Progress::SecurityKeyQueued { .. }
+        | Progress::PartialSuccess { .. } => {}
     }
 }
 
@@ -4831,6 +4832,9 @@ impl SshView {
                         self.log_ours(queued_log_line(&hop));
                         self.set_state(State::Authenticating);
                     }
+                    Progress::PartialSuccess { .. } => {
+                        self.log_ours("Accepted. The server wants another login method too.")
+                    }
                     Progress::Connected => self.log_ours("Connected."),
                 }
                 cx.notify();
@@ -5013,8 +5017,9 @@ impl SshView {
                 // The server refused the kept password on the way to this failure: forget it.
                 let refused = self.capture.lock().is_ok_and(|c| c.saved_password_refused);
                 self.kept_pw.forget_if_refused(refused);
+                let target = self.start.opts.jumps.len();
                 if let Some((a, _)) = &self.ext {
-                    a.login_failed(&e, self.start.opts.jumps.len());
+                    a.login_failed(&e, target);
                 }
                 // Nobody was asked after a lookup that gave nothing: say why it failed, and do
                 // not try again on a timer.
@@ -5022,11 +5027,13 @@ impl SshView {
                     .ext
                     .as_ref()
                     .filter(|(a, _)| a.unattended())
-                    .and_then(|(a, _)| a.failure());
+                    .and_then(|(a, _)| a.failure_for(&e, target));
                 // No question said why: a toast does, also for a tab in the background. Not when
-                // the user cancelled.
+                // the user cancelled, nor for a lookup that is not why an attempt with nobody
+                // there ended.
+                let asks = !self.ext.as_ref().is_some_and(|(a, _)| a.unattended());
                 if let Some((_, text)) = self.ext_line.take()
-                    && (lookup_failure.is_some() || !matches!(e, SshError::Cancelled))
+                    && (lookup_failure.is_some() || (asks && !matches!(e, SshError::Cancelled)))
                 {
                     cx.emit(SshEvent::Notice(text));
                 }
@@ -5087,7 +5094,7 @@ impl SshView {
                 "Waiting for a turn at {manager}: other connections are asking it..."
             )),
             ExtEvent::Waiting(manager) => self.log_ours(format!("Waiting for {manager}...")),
-            ExtEvent::Done => {}
+            ExtEvent::Started | ExtEvent::Done => {}
             ExtEvent::Failed(use_, text) | ExtEvent::Refused(use_, text) => {
                 self.push_log(LogLine {
                     text: text.clone(),
@@ -9985,13 +9992,13 @@ mod touch_view_tests {
     /// bookmark got its reference is forgotten instead of sent.
     #[gpui::test]
     fn a_kept_password_never_stands_in_for_a_password_manager(cx: &mut TestAppContext) {
-        let fake = crate::ext_connect::tests::Fake::giving("looked-up");
+        let fake = crate::ext_connect::fakes::Fake::giving("looked-up");
         let session = nekoterm_store::Session::Ssh(nekoterm_store::model::SshSession {
             host: "one.example".into(),
             username: "ops".into(),
             ..Default::default()
         });
-        let (services, ready) = crate::ext_connect::tests::approved(&fake, session);
+        let (services, ready) = crate::ext_connect::fakes::approved(&fake, session);
         let crate::connect::flow::Prepared::Ssh { external, .. } = ready else {
             panic!("ssh");
         };
@@ -10027,6 +10034,78 @@ mod touch_view_tests {
             assert!(!v.kept_applied);
             assert!(!v.kept_pw.apply(&dest, 0, &mut SavedSecrets::default()));
         });
+    }
+
+    /// The password kept for the tab is the target's. A jump host that refuses the manager's
+    /// password says nothing about it; the target refusing it does.
+    #[gpui::test]
+    fn a_kept_password_survives_a_refused_jump_host(cx: &mut TestAppContext) {
+        use crate::ext_connect::fakes::{Fake, chained, without};
+        let (services, refs) = chained(&Fake::giving("looked-up"));
+        let refs = without(&refs, Use::Password(1));
+        let lookups = services.clone();
+        cx.update(|cx| cx.set_global(services));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SshView::new_with_prompt_for_test("one.example", window, cx)
+        });
+        for refused_hop in [0, 1] {
+            view.update_in(cx, |v, window, cx| {
+                // No network: an empty host fails at once.
+                v.start.opts.target.host.clear();
+                v.start.opts.jumps = vec![v.start.opts.target.clone()];
+                v.start.external = refs.clone();
+                v.kept_pw.forget();
+                let dest = v.current_target();
+                v.kept_pw.keep(dest.clone(), Secret::new("kept"));
+                v.set_state(State::Failed(Reason::Refused));
+                v.start_connect(SavedSecrets::default(), StartKind::RestartSame, window, cx);
+                assert!(v.kept_applied);
+
+                // The questions of such an attempt, with what the tab gives its own prompter.
+                let mut saved = SavedSecrets::default();
+                assert!(v.kept_pw.apply(&dest, 1, &mut saved));
+                let p = SavedSecretsPrompter::new(
+                    Arc::new(nekoterm_core::ssh::DenyPrompter),
+                    saved,
+                    v.capture.clone(),
+                    [0, 1].into(),
+                )
+                .with_external(Attempt::new(&lookups, &refs, false, |_| {}));
+                let ask = |index, attempt| {
+                    let req = PasswordRequest {
+                        hop: nekoterm_core::ssh::Hop {
+                            host: "h".into(),
+                            port: 22,
+                            user: "ops".into(),
+                            index,
+                            total: 2,
+                        },
+                        attempt,
+                        refused_before: None,
+                    };
+                    runtime::handle()
+                        .expect("runtime")
+                        .block_on(p.password(req))
+                };
+                for hop in 0..=refused_hop {
+                    assert!(ask(hop, 1).is_some());
+                }
+                assert!(ask(refused_hop, 2).is_none());
+                let failed = SshError::AuthFailed { tried: Vec::new() };
+                let e = if refused_hop == 0 {
+                    SshError::Jump {
+                        hop: 0,
+                        host: "h".into(),
+                        source: Box::new(failed),
+                    }
+                } else {
+                    failed
+                };
+                v.on_msg(UiMsg::Connected(Err(e), 80, 24, Vec::new()), cx);
+                let kept = v.kept_pw.apply(&dest, 1, &mut SavedSecrets::default());
+                assert_eq!(kept, refused_hop == 0, "hop {refused_hop} refused");
+            });
+        }
     }
 
     /// A failed lookup is said once besides the log: in the question that follows, or as one toast

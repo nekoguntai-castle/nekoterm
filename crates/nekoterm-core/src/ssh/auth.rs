@@ -246,6 +246,10 @@ async fn authenticate_methods(
                 Outcome::Failed { partial } => {
                     st.tried.push(method_name(m).to_string());
                     if partial {
+                        ctx.prompter.progress(Progress::PartialSuccess {
+                            hop: ctx.hop.clone(),
+                            method: m,
+                        });
                         partial_rounds += 1;
                         if partial_rounds >= MAX_PARTIAL_ROUNDS {
                             st.tried.dedup();

@@ -1,99 +1,12 @@
 //! References while connecting, against a fake manager.
 
+use super::fakes::*;
 use super::*;
 use crate::connect::PlanDefaults;
 use crate::connect::flow::{Prepared, prepare};
-use nekoterm_core::ext_secrets::LookupError;
 use nekoterm_core::ssh::SshShareKey;
 use nekoterm_store::secrets::{SecretKey, SecretString};
-use nekoterm_store::{Bookmark, Store};
 use std::time::{Duration, Instant};
-
-/// A manager that answers with `answer`, and counts who asked.
-#[derive(Default)]
-pub(crate) struct Fake {
-    pub(crate) asked: Mutex<Vec<String>>,
-    /// `None`: the lookup fails.
-    pub(crate) answer: Option<&'static str>,
-    /// Answer only when cancelled.
-    pub(crate) hang: bool,
-}
-
-impl Fake {
-    pub(crate) fn giving(answer: &'static str) -> Arc<Fake> {
-        Arc::new(Fake {
-            answer: Some(answer),
-            ..Fake::default()
-        })
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        lock(&self.asked).len()
-    }
-}
-
-impl ExtLookup for Fake {
-    fn lookup(
-        &self,
-        _: &Services,
-        reference: &str,
-        cancel: &Cancel,
-    ) -> Result<Zeroizing<String>, BridgeError> {
-        lock(&self.asked).push(reference.to_string());
-        if self.hang {
-            let until = Instant::now() + Duration::from_secs(10);
-            while !cancel.is_cancelled() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        self.answer
-            .map(|a| Zeroizing::new(a.to_string()))
-            .ok_or(BridgeError::Lookup(LookupError::Disabled(Manager::Pass)))
-    }
-}
-
-/// Turn the `pass` manager on, on this computer.
-pub(crate) fn enable_pass(store: &Store) {
-    store
-        .update_settings(|s| {
-            s.extra.insert(
-                bridge::SETTING_KEY.into(),
-                serde_json::json!({"pass": {"enabled": true}})
-                    .to_string()
-                    .into(),
-            );
-        })
-        .expect("settings");
-}
-
-fn fixture(fake: &Arc<Fake>) -> (Services, Store) {
-    let store = Store::open_in_memory().expect("store");
-    store
-        .update_settings(|s| {
-            s.secret_backend = nekoterm_store::settings::SecretBackendChoice::Vault
-        })
-        .expect("settings");
-    enable_pass(&store);
-    let services = Services::new(store.clone()).with_ext_lookup(fake.clone());
-    (services, store)
-}
-
-fn ssh(store: &Store, host: &str, reference: Option<&str>) -> Bookmark {
-    let mut b = Bookmark::ssh("box", host, "tester");
-    if let Some(r) = reference {
-        b.external_refs.insert(slots::PASSWORD.into(), r.into());
-    }
-    store.create_bookmark(b).expect("bookmark")
-}
-
-fn prepared(services: &Services, id: &str) -> (Arc<ExtRefs>, Vec<ExtRef>) {
-    match prepare(services, id, &PlanDefaults::default(), None) {
-        Prepared::Ssh { external, .. } => (external.refs, external.approval),
-        Prepared::Stream(p) => (p.external.refs, p.external.approval),
-        Prepared::RemoteDesktop(p) => (p.external.refs, p.external.approval),
-        _ => panic!("not prepared"),
-    }
-}
 
 #[test]
 fn nothing_is_looked_up_before_approval_and_once_after_it() {
@@ -133,7 +46,11 @@ fn nothing_is_looked_up_before_approval_and_once_after_it() {
         );
     }
     assert_eq!(fake.count(), 1, "one lookup per attempt");
-    let all = format!("{attempt:?} {:?} {:?}", attempt.failure(), lock(&events));
+    let all = format!(
+        "{attempt:?} {:?} {:?}",
+        refused.any_failure(),
+        lock(&events)
+    );
     assert!(!all.contains("from-the-manager"), "{all}");
     assert!(attempt.fetch_blocking(Use::Passphrase(0)).is_none());
 }
@@ -204,39 +121,6 @@ fn two_references_never_share_a_connection() {
     store.update_bookmark(&b).expect("update");
     assert!(first != key(&b.id));
     assert_eq!(fake.count(), 0);
-}
-
-/// An SSH connection through a jump host and a proxy whose three passwords are references,
-/// approved: `(services, refs)`. The jump host is hop 0, the target hop 1.
-pub(crate) fn chained(fake: &Arc<Fake>) -> (Services, Arc<ExtRefs>) {
-    let (services, store) = fixture(fake);
-    let mut b = Bookmark::ssh("t", "target.example", "tester");
-    if let Session::Ssh(s) = &mut b.session {
-        s.proxy = Some(nekoterm_store::model::Proxy::Socks5 {
-            host: "proxy.example".into(),
-            port: 1080,
-            username: Some("p".into()),
-        });
-        s.jump_chain = vec![JumpHost::Inline(nekoterm_store::model::InlineHost {
-            id: "h1".into(),
-            host: "jump.example".into(),
-            port: 22,
-            username: "j".into(),
-            auth_order: Vec::new(),
-            key_path: None,
-            use_agent: false,
-            extra: Default::default(),
-        })];
-    }
-    for slot in ["password", "hop.h1.password", "proxy.password"] {
-        b.external_refs
-            .insert(slot.into(), format!("pass://{slot}"));
-    }
-    let b = store.create_bookmark(b).expect("bookmark");
-    approve(&services, &prepared(&services, &b.id).1).expect("approve");
-    let (refs, ask) = prepared(&services, &b.id);
-    assert!(ask.is_empty() && refs.items.len() == 3, "{refs:?}");
-    (services, refs)
 }
 
 #[test]
@@ -366,19 +250,6 @@ fn the_shortcut_fingerprint_covers_references_only_when_there_are_any() {
     assert_eq!(plain, text(&b));
 }
 
-/// Services whose `pass` manager is `fake`, and an approved bookmark of `session` with a
-/// reference, prepared.
-pub(crate) fn approved(fake: &Arc<Fake>, session: Session) -> (Services, Prepared) {
-    let (services, store) = fixture(fake);
-    let mut b = Bookmark::new("s", session);
-    b.external_refs
-        .insert(slots::PASSWORD.into(), "pass://s".into());
-    let b = store.create_bookmark(b).expect("bookmark");
-    approve(&services, &prepared(&services, &b.id).1).expect("approve");
-    let ready = prepare(&services, &b.id, &PlanDefaults::default(), None);
-    (services, ready)
-}
-
 /// The editor approves with no resolved destination when a bookmark is saved; connecting must
 /// accept that approval.
 #[test]
@@ -498,6 +369,167 @@ fn an_approval_the_editor_wrote_is_accepted_when_connecting() {
     assert_eq!(fake.count(), 0);
 }
 
+fn every_turn(services: &Services) -> Vec<crate::ext_turns::Turn> {
+    on_runtime(async {
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            let go = Cancel::new();
+            let turn = services.ext_turns().take(Manager::Pass, &go, || {});
+            turns.extend(turn.await);
+        }
+        assert_eq!(turns.len(), 4);
+        turns
+    })
+}
+
+fn on_runtime<T>(f: impl Future<Output = T>) -> T {
+    nekoterm_core::ssh::runtime::handle()
+        .expect("runtime")
+        .block_on(f)
+}
+
+fn until(mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < end, "nothing happened");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// More lookups wait than the runtime has blocking threads, which also look up host names.
+#[test]
+fn waiting_lookups_leave_the_blocking_threads_to_others() {
+    let fake = Fake::giving("x");
+    let (services, store) = fixture(&fake);
+    let b = ssh(&store, "one.example", Some("pass://box"));
+    approve(&services, &prepared(&services, &b.id).1).expect("approve");
+    let (refs, _) = prepared(&services, &b.id);
+    let turns = every_turn(&services);
+    let queued = Arc::new(Mutex::new(0));
+    let handle = nekoterm_core::ssh::runtime::handle().expect("runtime");
+    let waiting: Vec<_> = (0..40)
+        .map(|_| {
+            let n = queued.clone();
+            let attempt = Attempt::new(&services, &refs, true, move |e| {
+                *lock(&n) += usize::from(matches!(e, ExtEvent::Queued(_)));
+            });
+            handle.spawn(attempt.expect("attempt").fetch(Use::Password(0)))
+        })
+        .collect();
+    until(|| *lock(&queued) == 40);
+    let name = on_runtime(async {
+        let lookup = tokio::net::lookup_host(("localhost", 22));
+        tokio::time::timeout(Duration::from_secs(5), lookup)
+            .await
+            .map(|r| r.is_ok())
+    });
+    assert_eq!(name, Ok(true), "a host name is still looked up");
+    assert_eq!(fake.count(), 0);
+    drop(turns);
+    for w in waiting {
+        let got = on_runtime(w).expect("join").expect("a reference");
+        assert!(got.is_ok());
+    }
+    assert_eq!(services.ext_turns().free(Manager::Pass), 4);
+}
+
+#[test]
+fn every_turn_comes_back_after_a_cancel_a_lock_and_a_panic() {
+    struct Panics;
+    impl ExtLookup for Panics {
+        fn lookup(
+            &self,
+            _: &Services,
+            _: &str,
+            _: &Cancel,
+        ) -> Result<Zeroizing<String>, BridgeError> {
+            panic!("the lookup of a test panics")
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum End {
+        Cancel,
+        Dropped,
+        Lock,
+        Panic,
+    }
+    for end in [End::Cancel, End::Dropped, End::Lock, End::Panic] {
+        let fake = Arc::new(Fake {
+            answer: Some("late"),
+            hang: true,
+            ..Fake::default()
+        });
+        let (mut services, store) = fixture(&fake);
+        let vault = store
+            .vault()
+            .with_params(nekoterm_store::crypto::KdfParams::weak_for_tests());
+        vault.init("correct horse battery").expect("init");
+        let b = ssh(&store, "one.example", Some("pass://box"));
+        approve(&services, &prepared(&services, &b.id).1).expect("approve");
+        let (refs, _) = prepared(&services, &b.id);
+        if end == End::Panic {
+            services = services.with_ext_lookup(Arc::new(Panics));
+        }
+        // Four ask and two wait.
+        let attempts: Vec<_> = (0..6)
+            .filter_map(|_| Attempt::new(&services, &refs, true, |_| {}))
+            .collect();
+        let handle = nekoterm_core::ssh::runtime::handle().expect("runtime");
+        let jobs: Vec<_> = attempts
+            .iter()
+            .map(|a| handle.spawn(a.clone().fetch(Use::Password(0))))
+            .collect();
+        if end != End::Panic {
+            until(|| fake.count() == 4);
+            assert_eq!(services.ext_turns().free(Manager::Pass), 0);
+        }
+        let ended = Instant::now();
+        match end {
+            End::Cancel => attempts.iter().for_each(|a| drop(a.canceller())),
+            End::Dropped => jobs.iter().for_each(|j| j.abort()),
+            End::Lock => store.vault().lock(),
+            End::Panic => {}
+        }
+        for job in jobs {
+            let got = on_runtime(job);
+            assert!(
+                end == End::Dropped || got.expect("join").expect("a reference").is_err(),
+                "{end:?}"
+            );
+        }
+        until(|| services.ext_turns().free(Manager::Pass) == 4);
+        assert!(end == End::Panic || fake.count() == 4, "{end:?}");
+        // Without the end reaching them the lookups would go on for ten seconds.
+        assert!(ended.elapsed() < Duration::from_secs(5), "{end:?}");
+    }
+}
+
+/// A failure is the reason only for an end of the connection that it can have caused.
+#[test]
+fn a_lookup_failure_belongs_to_its_own_question() {
+    let (services, refs) = chained(&Arc::new(Fake::default()));
+    let attempt = Attempt::new(&services, &refs, true, |_| {}).expect("attempt");
+    let refused = || SshError::AuthFailed { tried: Vec::new() };
+    let at_jump = |source| SshError::Jump {
+        hop: 0,
+        host: "jump.example".into(),
+        source: Box::new(source),
+    };
+    let changed = || SshError::HostKeyRevoked {
+        host: "h".into(),
+        port: 22,
+    };
+    let said = |e: SshError| attempt.failure_for(&e, 1).is_some();
+    attempt.fetch_blocking(Use::Password(0));
+    assert!(said(at_jump(refused())) && said(at_jump(SshError::Cancelled)));
+    assert!(!said(refused()) && !said(SshError::Proxy("x".into())));
+    assert!(!said(changed()) && !said(at_jump(changed())));
+    attempt.accepted(Use::Password(0));
+    assert!(!said(at_jump(refused())));
+    attempt.fetch_blocking(Use::ProxyPassword);
+    assert!(said(SshError::Proxy("x".into())) && !said(refused()));
+}
+
 /// A lookup that has to wait says so, is not counted as asked, stops when its tab goes away, and
 /// looks again whether it may ask once its turn came.
 #[test]
@@ -507,18 +539,8 @@ fn a_lookup_waits_for_its_turn_and_checks_again_when_it_came() {
     let b = ssh(&store, "one.example", Some("pass://box"));
     approve(&services, &prepared(&services, &b.id).1).expect("approve");
     let (refs, _) = prepared(&services, &b.id);
-    let fill = || -> Vec<_> {
-        (0..4)
-            .filter_map(|_| {
-                services
-                    .ext_turns()
-                    .take(Manager::Pass, &Cancel::new(), || {})
-            })
-            .collect()
-    };
     for cancelled in [true, false] {
-        let turns = fill();
-        assert_eq!(turns.len(), 4);
+        let turns = every_turn(&services);
         let (tx, rx) = std::sync::mpsc::channel();
         let attempt = Attempt::new(&services, &refs, true, move |e| {
             let _ = tx.send(e);
@@ -527,10 +549,9 @@ fn a_lookup_waits_for_its_turn_and_checks_again_when_it_came() {
         let waiting = attempt.canceller();
         let runs = attempt.clone();
         let job = std::thread::spawn(move || runs.fetch_blocking(Use::Password(0)));
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(10)),
-            Ok(ExtEvent::Queued("pass"))
-        );
+        for said in [ExtEvent::Started, ExtEvent::Queued("pass")] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(said));
+        }
         if cancelled {
             drop(waiting);
         } else {
@@ -582,4 +603,32 @@ fn the_question_counts_the_entries_and_names_the_key_file() {
         .collect();
     assert_eq!(what_is_asked(&pw), "a password");
     assert_eq!(what_is_asked(&vec![pw[0].clone(); 3]), "3 passwords");
+}
+
+/// Kept as it is (sync and import bring such entries), but nothing asks about it or looks it up.
+#[test]
+fn a_reference_this_build_cannot_use_is_neither_asked_about_nor_looked_up() {
+    let fake = Fake::giving("x");
+    let (services, store) = fixture(&fake);
+    let long = format!("pass://{}", "a".repeat(100_000));
+    for (reference, why) in [
+        (long.as_str(), "characters"),
+        ("dashlane://x/y", "password manager"),
+    ] {
+        let mut b = Bookmark::ssh("box", "one.example", "tester");
+        b.external_refs
+            .insert(slots::PASSWORD.into(), reference.into());
+        // As an import does: without the editor's check.
+        let b = store.bulk_create(vec![b]).expect("bookmark").remove(0);
+        let (refs, ask) = prepared(&services, &b.id);
+        assert!(ask.is_empty(), "{why}");
+        let attempt = Attempt::new(&services, &refs, true, |_| {}).expect("attempt");
+        let said = attempt
+            .fetch_blocking(Use::Password(0))
+            .expect("a reference")
+            .map(|_| ())
+            .expect_err("unusable");
+        assert!(said.contains(why) && said.len() < 300, "{said}");
+    }
+    assert_eq!(fake.count(), 0);
 }

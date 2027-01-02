@@ -5029,6 +5029,19 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_over_the_length_limit_does_not_stop_a_sync() {
+        let long = format!("pass://{}", "a".repeat(100_000));
+        assert_eq!(
+            crate::ExternalRef::parse(&long),
+            Err(crate::ext_secrets::RefError::TooLong)
+        );
+        unusable_references_sync(
+            Bookmark::ssh("t", "host", "user"),
+            &[("password", long.as_str())],
+        );
+    }
+
+    #[test]
     fn a_reference_the_session_has_no_use_for_does_not_stop_a_sync() {
         let telnet = Bookmark::new(
             "t",
