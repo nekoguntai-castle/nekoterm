@@ -242,7 +242,7 @@ mod tests {
     use super::super::wire::{self, Instruction, NO_TIMESTAMP, Packet, SHUTDOWN};
     use crate::resilient::pb::Writer;
     use crate::resilient::{MoshOptions, SessionKey, connect_mosh};
-    use crate::stream::{OUT_CHANNEL, SessionEnd, SessionEvent};
+    use crate::stream::{OUT_CHANNEL, SessionEnd, SessionEvent, StateChange};
     use std::net::{SocketAddr, UdpSocket};
     use std::time::{Duration, Instant};
 
@@ -325,12 +325,18 @@ mod tests {
         }
         server.acknowledged(30);
         let mut data = Vec::new();
-        let read = |events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
-                    data: &mut Vec<Vec<u8>>| {
+        let mut connected = false;
+        let mut read = |events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+                        data: &mut Vec<Vec<u8>>| {
             std::thread::sleep(Duration::from_millis(200));
             while let Ok(e) = events.try_recv() {
-                if let SessionEvent::Data(d) = e {
-                    data.push(d.to_vec());
+                match e {
+                    SessionEvent::StateChanged(StateChange::Connected) => connected = true,
+                    SessionEvent::Data(d) => {
+                        assert!(connected, "output before connected");
+                        data.push(d.to_vec());
+                    }
+                    _ => {}
                 }
             }
         };
