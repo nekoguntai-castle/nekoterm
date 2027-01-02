@@ -536,7 +536,7 @@ mod relay_tests {
         let c = client(&relay);
         relay.set_silent(true);
         c.send(&[1]).unwrap();
-        assert_eq!(drain(&c), []);
+        assert!(drain(&c).is_empty());
         relay.set_silent(false);
         let before = relay.source_port();
         relay.change_source_port().unwrap();
