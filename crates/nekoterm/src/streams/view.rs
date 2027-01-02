@@ -906,7 +906,8 @@ impl StreamView {
             ViewEvent::OpenLink(u) => cx.emit(StreamEvent::OpenLink(u.clone())),
             ViewEvent::OpenFileLink(_) => {}
             ViewEvent::Bell => cx.emit(StreamEvent::Bell),
-            ViewEvent::Restarted => {}
+            // Only SSH tabs run Mosh and Eternal Terminal sessions.
+            ViewEvent::Restarted | ViewEvent::Link(_) => {}
             ViewEvent::PasteRequested {
                 text,
                 hidden,
@@ -2326,7 +2327,7 @@ impl StreamView {
                 cx.notify();
             }
             // Only an RDP pane offers a certificate review.
-            Click::TrustCertificate | Click::CloseReview => {}
+            Click::TrustCertificate | Click::CloseReview | Click::PlainSsh => {}
         }
     }
 
@@ -2521,6 +2522,8 @@ impl StreamView {
             review_open: false,
             open_pins: false,
             details_open: self.down_state.details_open,
+            try_again: false,
+            plain_ssh: false,
         })
     }
 

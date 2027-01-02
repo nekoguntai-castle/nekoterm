@@ -312,6 +312,8 @@ fn files_tab(
                 force_new_connection: false,
                 reuse_lease: None,
                 retargets: Default::default(),
+                resilient: None,
+                plain: false,
             };
             let view = cx.new(|cx| SshView::new_files_for_test(start, files.clone(), cx));
             let id = PaneId::alloc();
@@ -1118,6 +1120,8 @@ fn a_dock_that_moves_on_keeps_its_owner_view_up_to_date(cx: &mut TestAppContext)
                 force_new_connection: false,
                 reuse_lease: None,
                 retargets: Default::default(),
+                resilient: None,
+                plain: false,
             };
             let ssh = cx.new(|cx| SshView::new_files_for_test(start, files.clone(), cx));
             let id = PaneId::alloc();

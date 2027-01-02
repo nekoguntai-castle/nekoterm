@@ -14,6 +14,8 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
+const PLAIN_SSH: &str = "Connect with plain SSH";
+
 /// Width of the field in a form row. Never below what the field itself needs
 /// ([`MIN_FIELD_WIDTH`]): a narrower box would let the field run out of it under the next label.
 pub fn field_width(kind: FormKind, index: usize) -> f32 {
@@ -181,6 +183,8 @@ pub enum Click {
     Act(Action),
     /// Stop an active auto-reconnect countdown and keep the banner open.
     CancelAutoReconnect,
+    /// Connect again as plain SSH (a Mosh or Eternal Terminal session that did not start).
+    PlainSsh,
     /// Retry with the form's values.
     Submit,
     /// Pin the certificate the RDP server showed and connect again. Only the button inside the
@@ -232,6 +236,10 @@ pub struct DownBanner<'a> {
     pub open_pins: bool,
     /// Details is open.
     pub details_open: bool,
+    /// The first button says "Try again": nothing was connected yet.
+    pub try_again: bool,
+    /// A "Connect with plain SSH" button beside it.
+    pub plain_ssh: bool,
 }
 
 /// The colour of a down banner: the error colour for a failure and a security warning, a calmer
@@ -296,6 +304,10 @@ fn first_button_text(m: &DownBanner<'_>) -> String {
     }
     // No "(in N s)": the banner is not redrawn each second, so the number never counted down
     // (A3-13).
+    if m.try_again {
+        let key = Action::Reconnect.key_hint().unwrap_or_default();
+        return format!("{key}  Try again");
+    }
     let a = Action::Reconnect;
     format!("{}  {}", a.key_hint().unwrap_or_default(), a.label())
 }
@@ -378,13 +390,16 @@ pub fn down_banner_shape(m: &DownBanner<'_>) -> crate::pane_question::Shape {
                 ("Cancel".chars().count(), BTN),
             ]));
         }
-        let buttons: Vec<(usize, f32)> = Action::ALL
+        let mut buttons: Vec<(usize, f32)> = Action::ALL
             .iter()
             .map(|a| match a {
                 Action::Reconnect => (first_button_text(m).chars().count(), BTN),
                 a => (a.button_text().chars().count(), BTN),
             })
             .collect();
+        if m.plain_ssh {
+            buttons.push((PLAIN_SSH.len(), BTN));
+        }
         rows.push(Row::Pieces(buttons));
     }
     Shape {
@@ -580,6 +595,14 @@ pub fn down_banner_body<V: 'static>(
             a => a.button_text(),
         };
         buttons = buttons.child(button(id, text, Click::Act(a), cx));
+        if a == Action::Reconnect && m.plain_ssh {
+            buttons = buttons.child(button(
+                "disconnect-plain-ssh",
+                PLAIN_SSH.to_string(),
+                Click::PlainSsh,
+                cx,
+            ));
+        }
     }
     col.child(
         div()
@@ -936,6 +959,10 @@ mod tests {
             review_open: false,
             open_pins: false,
             details_open: false,
+            try_again: false,
+            plain_ssh: false,
+            try_again: false,
+            plain_ssh: false,
         };
         let with_cd = DownBanner {
             shown: &shown,
@@ -955,6 +982,10 @@ mod tests {
             review_open: false,
             open_pins: false,
             details_open: false,
+            try_again: false,
+            plain_ssh: false,
+            try_again: false,
+            plain_ssh: false,
         };
         assert_eq!(
             down_banner_shape(&with_cd).rows.len(),
@@ -981,6 +1012,10 @@ mod tests {
             review_open: false,
             open_pins: false,
             details_open: false,
+            try_again: false,
+            plain_ssh: false,
+            try_again: false,
+            plain_ssh: false,
         }
     }
 
@@ -1113,6 +1148,10 @@ mod tests {
                 review_open: false,
                 open_pins: false,
                 details_open: false,
+            try_again: false,
+            plain_ssh: false,
+                try_again: false,
+                plain_ssh: false,
             };
             div().size_full().relative().child(down_banner(
                 &self.theme,

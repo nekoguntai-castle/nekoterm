@@ -35,13 +35,17 @@ pub enum Flavour {
     Ssh,
     Telnet,
     Serial,
+    /// Typed input goes straight to the session's own bounded queue, which takes it only once the server
+    /// answered: a hand-off thread would stop for good at the first refusal.
+    Mosh,
+    Et,
 }
 
 impl Flavour {
     /// The one place that says which streams can carry `tmux -CC` (the stream view of telnet and
     /// serial drops the tmux events, so they never can).
     fn tmux_capable(self) -> bool {
-        matches!(self, Flavour::Local | Flavour::Ssh)
+        matches!(self, Flavour::Local | Flavour::Ssh | Flavour::Et)
     }
 }
 
@@ -1455,7 +1459,7 @@ fn build_path(
     echo: Option<Arc<Mutex<LocalEcho>>>,
 ) -> Path {
     match flavour {
-        Flavour::Telnet | Flavour::Serial => Path::Direct(Direct { echo, local, told }),
+        Flavour::Telnet | Flavour::Serial | Flavour::Mosh | Flavour::Et => Path::Direct(Direct { echo, local, told }),
         Flavour::Local | Flavour::Ssh => Path::Queued(LazyInput::new()),
     }
 }

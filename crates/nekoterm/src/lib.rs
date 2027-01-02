@@ -116,6 +116,7 @@ mod recent;
 mod reconnect;
 mod reconnect_group;
 mod remote_desktop_view;
+mod resilient;
 mod report_ui;
 mod root;
 mod route_identity;
