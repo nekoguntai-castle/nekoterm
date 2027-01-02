@@ -17,6 +17,11 @@ pub(super) fn system_locale() -> Option<String> {
 
 pub(super) fn bell() {}
 
+#[cfg(feature = "resilient")]
+pub(super) fn quiet_udp(_socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub(super) fn user_name() -> Option<String> {
     for var in ["USER", "LOGNAME"] {
         if let Ok(u) = std::env::var(var)

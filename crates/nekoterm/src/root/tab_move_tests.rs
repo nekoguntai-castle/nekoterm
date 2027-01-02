@@ -137,6 +137,8 @@ fn push_dock(
                 force_new_connection: false,
                 reuse_lease: None,
                 retargets: Default::default(),
+                resilient: None,
+                plain: false,
             };
             let ssh = cx.new(|cx| SshView::new_files_for_test(start, files.clone(), cx));
             let id = PaneId::alloc();

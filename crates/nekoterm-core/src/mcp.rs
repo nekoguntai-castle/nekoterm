@@ -194,6 +194,9 @@ pub struct McpBookmark {
     pub user: String,
     pub group: Option<String>,
     pub tags: Vec<String>,
+    /// `mosh` or `et` for an SSH bookmark whose shell is not plain SSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 /// Strictly non-secret terminal profile metadata exposed over MCP.
@@ -4564,6 +4567,7 @@ mod tests {
                     user: "deploy".into(),
                     group: Some("Production".into()),
                     tags: vec!["linux".into()],
+                    transport: None,
                 },
                 McpBookmark {
                     id: "bm-2".into(),
@@ -4574,6 +4578,7 @@ mod tests {
                     user: String::new(),
                     group: None,
                     tags: vec![],
+                    transport: None,
                 },
             ])
         }

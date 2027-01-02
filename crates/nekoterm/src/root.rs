@@ -449,6 +449,8 @@ enum Dest {
     NewTabBehind,
     /// Open in a new tab with its own independent SSH connection (bypasses the shared pool).
     NewTabFresh,
+    /// A new tab of the bookmark as plain SSH, whatever transport it names.
+    NewTabPlain,
     /// The active tab when it is a dead connection to the same bookmark, else a new tab.
     ActiveIfDead,
     /// A new tab that takes the place of a Reconnect tab: the placeholder is closed only after the
@@ -1488,6 +1490,8 @@ pub struct Root {
     reconnect_waiting: crate::reconnect_group::Waiting<PaneId, String>,
     /// While a waiting placeholder is let go: the pane whose connection a quick connect takes.
     lease_donor: Option<PaneId>,
+    /// The "Session" choice of the quick connect being opened. Set and cleared by `connect_quick_text_as`.
+    quick_session: Option<crate::resilient::Kind>,
     /// True while a group lets its followers go: a released reconnect never starts a group.
     releasing_group: bool,
     /// Active `tmux -CC` gateways keyed by the gateway pane's `PaneId`.
@@ -2341,6 +2345,7 @@ impl Root {
             flight_panel: flight_panel.clone(),
             reconnect_waiting: Default::default(),
             lease_donor: None,
+            quick_session: None,
             releasing_group: false,
             tmux_gateways: HashMap::new(),
             tmux_entry: tmux::TmuxEntryTracker::default(),
@@ -3757,6 +3762,8 @@ impl Root {
                     }
                     ViewEvent::Bell => {}
                     ViewEvent::Restarted => this.on_flight_link(id, true, cx),
+                    // A local shell has no link.
+                    ViewEvent::Link(_) => {}
                     ViewEvent::PasteRequested {
                         text,
                         hidden,
@@ -3866,6 +3873,9 @@ impl Root {
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     SshEvent::Bell => {}
+                    SshEvent::OpenPlain(start) => {
+                        this.open_plain_ssh((**start).clone(), window, cx)
+                    }
                     SshEvent::PasteRequested {
                         text,
                         hidden,
@@ -6705,7 +6715,12 @@ impl Root {
         let meta = LogMeta {
             overrides: log_overrides,
             host: start.opts.target.host.clone(),
-            kind: "ssh",
+            // The log says which kind of session it holds.
+            kind: match start.resilient.as_ref().map(|p| p.kind) {
+                Some(crate::resilient::Kind::Mosh) => "mosh",
+                Some(crate::resilient::Kind::Et) => "et",
+                None => "ssh",
+            },
             title: start.label.clone(),
             // A private tab writes no session log unless the user starts one from the tab.
             stopped: start.private,
@@ -6743,6 +6758,22 @@ impl Root {
             origin: LocalOrigin::DefaultShell,
             _sub: Some(sub),
             flight: Default::default(),
+        }
+    }
+
+    /// "Open forwards over SSH": a plain SSH tab beside a Mosh or Eternal Terminal one. A bookmark is opened
+    /// again (its saved secrets load as for any connect); the address of a quick connect asks again.
+    fn open_plain_ssh(&mut self, start: SshStart, window: &mut Window, cx: &mut Context<Self>) {
+        match start.bookmark_id.clone() {
+            Some(id) => self.connect_bookmark_expect(id, Dest::NewTabPlain, None, window, cx),
+            None => self.open_ssh(
+                start,
+                SavedSecrets::default(),
+                Layers::default(),
+                None,
+                window,
+                cx,
+            ),
         }
     }
 
@@ -9998,6 +10029,8 @@ impl Root {
             force_new_connection: false,
             reuse_lease: None,
             retargets: Default::default(),
+            resilient: None,
+            plain: false,
         };
         let view = cx.new(|cx| {
             SshView::new_connected_for_test(start, settings, theme, connected, window, cx)
@@ -15228,6 +15261,10 @@ impl Root {
         if self.has_port_forwards_modal() || self.focus_state(window, cx).blocks_content() {
             return;
         }
+        if let Some(why) = view.read(cx).no_forwards_reason() {
+            self.toast(ToastLevel::Info, format!("Port forwards are {why}."), cx);
+            return;
+        }
         let Some(backend) = view.read(cx).forwards_backend() else {
             self.toast(
                 ToastLevel::Info,
@@ -18322,8 +18359,14 @@ impl Root {
             window,
             |this, q, ev: &QuickEvent, window, cx| match ev {
                 QuickEvent::Cancel => this.close_quick_connect(window, cx),
-                QuickEvent::Connect { text, private } => {
-                    if let Err(r) = this.connect_quick_text(text, *private, true, window, cx) {
+                QuickEvent::Connect {
+                    text,
+                    private,
+                    session,
+                } => {
+                    if let Err(r) =
+                        this.connect_quick_text_as(text, *private, *session, true, window, cx)
+                    {
                         if this.quick.is_none() {
                             // The bar closed before the tab failed to open: say it where it can be seen.
                             this.toast(ToastLevel::Warning, r.message.clone(), cx);
@@ -18366,6 +18409,22 @@ impl Root {
         self.connect_quick_text_at(text, private, close_bar, Placement::NewTab, window, cx)
     }
 
+    /// [`Self::connect_quick_text`] with the bar's "Session" choice.
+    fn connect_quick_text_as(
+        &mut self,
+        text: &str,
+        private: bool,
+        session: Option<crate::resilient::Kind>,
+        close_bar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PaneId, quick_form::Refusal> {
+        self.quick_session = session;
+        let r = self.connect_quick_text(text, private, close_bar, window, cx);
+        self.quick_session = None;
+        r
+    }
+
     /// [`Self::connect_quick_text`] at `at`: a new tab, or a split next to a pane (a split of a
     /// quick-connect pane opens its address again).
     fn connect_quick_text_at(
@@ -18381,6 +18440,20 @@ impl Root {
             let s = app::settings(cx);
             quick_form::prepare_with(text, private, Some(&s))?
         };
+        if let quick_form::Prepared::Ssh(start) = &mut prepared {
+            // The bar's choice, or for a split the kind of the pane it splits.
+            let kind = match at {
+                Placement::Split { target, .. } => match self.ws.pane(target).map(|p| &p.view) {
+                    Some(Pane::Ssh(v)) => v.read(cx).wanted_kind(),
+                    _ => None,
+                },
+                _ => self.quick_session,
+            };
+            start.resilient = kind.map(|kind| crate::resilient::Plan {
+                kind,
+                options: Default::default(),
+            });
+        }
         // A split of a tab opened with `nekoterm ssh -i key` logs in with that key too.
         if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =
             (at, &mut prepared)
@@ -19288,6 +19361,9 @@ impl Root {
                 let target_pane = split_target(&dest)
                     .and_then(|id| self.ws.pane(id))
                     .and_then(|ps| ps.view.as_ssh().cloned());
+                let target_plain = target_pane
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).is_plain_override());
                 let target_independent = target_pane
                     .as_ref()
                     .is_some_and(|v| v.read(cx).is_independent());
@@ -19326,6 +19402,8 @@ impl Root {
                     force_new_connection,
                     reuse_lease: None,
                     retargets: Default::default(),
+                    resilient: (!is_files).then_some(plan.resilient).flatten(),
+                    plain: matches!(dest, Dest::NewTabPlain) || target_plain,
                 };
                 if start.files
                     && !start.force_new_connection
@@ -19374,6 +19452,7 @@ impl Root {
                     Dest::NewTab
                     | Dest::NewTabBehind
                     | Dest::NewTabFresh
+                    | Dest::NewTabPlain
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)
@@ -19455,6 +19534,7 @@ impl Root {
                     Dest::NewTab
                     | Dest::NewTabBehind
                     | Dest::NewTabFresh
+                    | Dest::NewTabPlain
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)
@@ -19517,6 +19597,7 @@ impl Root {
                     Dest::NewTab
                     | Dest::NewTabBehind
                     | Dest::NewTabFresh
+                    | Dest::NewTabPlain
                     | Dest::Replace(_)
                     | Dest::ReplaceInPlace(_)
                     | Dest::SaveOffer(_)

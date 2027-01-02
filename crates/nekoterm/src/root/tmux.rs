@@ -109,6 +109,8 @@ pub(super) enum OpenTmuxPlan {
     AlreadyTmux,
     /// Not a local or SSH terminal: say so, do nothing.
     Unsupported,
+    /// A Mosh session carries screens, not the byte stream control mode needs.
+    Mosh,
     /// The pane's tmux mode is Off: the control text would fill the tab, so do nothing.
     ModeOff,
     /// The command was just typed and tmux has not answered yet.
@@ -130,6 +132,8 @@ pub(super) struct OpenTmuxFacts {
     pub is_tmux: bool,
     /// A local or SSH terminal (with the tmux gate).
     pub supports_tmux: bool,
+    /// The pane runs a Mosh session.
+    pub mosh: bool,
     /// The pane's own controller mode.
     pub mode: crate::tmux_ui::TmuxCcMode,
     pub starting: bool,
@@ -145,6 +149,8 @@ pub(super) fn open_tmux_plan(f: &OpenTmuxFacts) -> OpenTmuxPlan {
     use crate::quick_run::Gate;
     if f.is_tmux {
         OpenTmuxPlan::AlreadyTmux
+    } else if f.mosh {
+        OpenTmuxPlan::Mosh
     } else if !f.supports_tmux {
         OpenTmuxPlan::Unsupported
     } else if f.mode == crate::tmux_ui::TmuxCcMode::Off {
@@ -161,6 +167,9 @@ pub(super) fn open_tmux_plan(f: &OpenTmuxFacts) -> OpenTmuxPlan {
         OpenTmuxPlan::Send
     }
 }
+
+/// Why "Open tmux session as tabs" is disabled in a Mosh session.
+pub(super) const NO_TMUX_IN_MOSH: &str = "tmux control mode is not available in a Mosh session.";
 
 /// Why a pane that cannot take text is refused (the same reasons `run_send_text` gives).
 pub(super) fn gate_refusal(gate: crate::quick_run::Gate) -> &'static str {
@@ -545,6 +554,7 @@ impl Root {
         open_tmux_plan(&OpenTmuxFacts {
             is_tmux,
             supports_tmux,
+            mosh: self.is_mosh_pane(pane, cx),
             // The pane's own controller: it follows Settings live and is what the gate obeys.
             mode: control
                 .as_ref()
@@ -575,6 +585,12 @@ impl Root {
         !matches!(
             self.tmux_entry_plan(pane, cx),
             OpenTmuxPlan::AlreadyTmux | OpenTmuxPlan::Unsupported | OpenTmuxPlan::NotReady(_)
+        )
+    }
+
+    pub(super) fn is_mosh_pane(&self, pane: PaneId, cx: &gpui::App) -> bool {
+        self.ws.pane(pane).is_some_and(
+            |p| matches!(&p.view, Pane::Ssh(v) if v.read(cx).resilient_kind() == Some(crate::resilient::Kind::Mosh)),
         )
     }
 
@@ -612,6 +628,7 @@ impl Root {
                 ToastLevel::Info,
                 "tmux is still running in this tab. Exit it first.",
             ),
+            OpenTmuxPlan::Mosh => (ToastLevel::Info, NO_TMUX_IN_MOSH),
             OpenTmuxPlan::Unsupported => (
                 ToastLevel::Info,
                 "tmux sessions open in local and SSH terminal tabs.",
@@ -2625,6 +2642,7 @@ mod tests {
         OpenTmuxFacts {
             is_tmux: false,
             supports_tmux: true,
+            mosh: false,
             mode: TmuxCcMode::Ask,
             starting: false,
             declined: false,
@@ -2646,6 +2664,7 @@ mod tests {
         );
         // Already tmux wins over everything else.
         let everything_else = OpenTmuxFacts {
+            mosh: true,
             is_tmux: true,
             supports_tmux: false,
             mode: TmuxCcMode::Off,

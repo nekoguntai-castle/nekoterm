@@ -118,12 +118,12 @@ rustls-pki-types = { version = "1", optional = true }
 rustls-platform-verifier = { version = "0.7", optional = true }
 # Mosh: AES-128-OCB3. Eternal Terminal: XSalsa20-Poly1305 and keyed BLAKE2b.
 ocb3 = { version = "0.2", optional = true }
-aes = { version = "0.9", optional = true }
+aes = { version = "0.9", optional = true, features = ["zeroize"] }
 salsa20 = { version = "0.11", optional = true }
 poly1305 = { version = "0.9", optional = true }
 blake2 = { version = "0.11", optional = true }
 # Reads the screen changes a mosh-server sends; the same versions as the terminal emulator.
-vte = { version = "0.15", optional = true, default-features = false }
+vte = { version = "0.15", optional = true, default-features = false, features = ["std"] }
 unicode-width = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -163,6 +163,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# The emulator the Mosh screen writes to, for its tests; the version and patch of the app.
+alacritty_terminal = "=0.26.0"
 # Signs the throwaway releases of the update tests.
 minisign = "0.9"
 sha2 = "0.11.2"

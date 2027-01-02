@@ -335,6 +335,8 @@ pub struct Shared {
     pub stream: Mutex<crate::streams::status::StreamStatus>,
     /// `stream` changed since the UI last looked.
     pub stream_dirty: AtomicBool,
+    /// The session shows screens only ([`Terminal::screen_only`]).
+    screen_only: AtomicBool,
     /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
     /// the grid). Bounded; the oldest are dropped.
     pub notices: Mutex<Vec<String>>,
@@ -473,6 +475,7 @@ impl Shared {
             typed_line: Mutex::new(crate::prod_shield::TypedLine::default()),
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
+            screen_only: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
             inband_queue: Mutex::new(std::collections::VecDeque::new()),
             tmux_queue: Mutex::new(std::collections::VecDeque::new()),
@@ -814,6 +817,9 @@ impl Shared {
             }
         }));
         self.gate.reset();
+        if self.screen_only.load(Ordering::Relaxed) {
+            log.note(MOSH_LOG_FIRST);
+        }
         let logs_input = log.logs_input();
         *lock(&self.log) = Some(ActiveLog {
             log,
@@ -1282,6 +1288,9 @@ pub struct Terminal {
     theme: Arc<Mutex<Arc<Theme>>>,
     /// The grid started with the text of an earlier session (see `history`).
     carried: bool,
+    /// A Mosh session: the server sends screens, not a stream, so there is nothing to scroll back to and it does
+    /// not speak the kitty keyboard protocol.
+    screen_only: bool,
 }
 
 /// Emulator options that can change while the terminal runs.
@@ -1304,7 +1313,23 @@ impl Default for EmuOptions {
     }
 }
 
+/// The first line of a session log of a Mosh session.
+pub const MOSH_LOG_FIRST: &str = "Mosh: lines that scrolled by may be missing";
+
+/// What the Mosh client sets first: its screens carry no cursor key mode of their own.
+const SCREEN_ONLY_FIRST: &[u8] = b"\x1b[?1h";
+
 impl EmuOptions {
+    /// [`EmuOptions::config`] for a session that shows screens only ([`Terminal::screen_only`]).
+    fn config_for(self, screen_only: bool) -> Config {
+        let mut c = self.config();
+        if screen_only {
+            c.scrolling_history = 0;
+            c.kitty_keyboard = false;
+        }
+        c
+    }
+
     /// Cap so a typo in the settings cannot allocate gigabytes.
     pub fn config(self) -> Config {
         Config {
@@ -1394,6 +1419,9 @@ impl Terminal {
             crate::tab_activity::resize_quiet_ns(local),
             Ordering::Relaxed,
         );
+        let screen_only =
+            connected.session.kind() == Some(nekoterm_core::stream::SessionKind::Mosh);
+        shared.screen_only.store(screen_only, Ordering::Relaxed);
         if let Some(l) = log {
             shared.attach_log(l);
         }
@@ -1402,7 +1430,7 @@ impl Terminal {
             shared: shared.clone(),
             theme: theme.clone(),
         };
-        let config = opts.config();
+        let config = opts.config_for(screen_only);
         let dims = Dims {
             cols: usize::from(cols),
             lines: usize::from(rows),
@@ -1412,7 +1440,11 @@ impl Terminal {
         if let Some(old) = carry {
             // The old emulator no longer parses (its session was closed first); a lock held by
             // its last batch is waited for. The marker line comes with the first output.
-            crate::history::carry_grid(&mut old.lock(), &mut fresh, opts.config());
+            crate::history::carry_grid(&mut old.lock(), &mut fresh, opts.config_for(screen_only));
+        }
+        if screen_only {
+            let mut first: Processor = Processor::new();
+            first.advance(&mut fresh, SCREEN_ONLY_FIRST);
         }
         shared
             .mode_bits
@@ -1445,6 +1477,7 @@ impl Terminal {
                 size: (cols, rows),
                 theme,
                 carried,
+                screen_only,
             },
             wake_rx,
         ))
@@ -1552,11 +1585,16 @@ impl Terminal {
     pub fn set_options(&self, opts: EmuOptions) {
         {
             let mut term = self.term.lock();
-            term.set_options(opts.config());
+            term.set_options(opts.config_for(self.screen_only));
             self.shared.sync_stores(&term);
             self.shared.sync_term_state(&term, true);
         }
         self.shared.notify.mark();
+    }
+
+    /// See the field of the same name.
+    pub fn screen_only(&self) -> bool {
+        self.screen_only
     }
 
     /// This terminal holds text worth handing to a successor: it printed something, or it started

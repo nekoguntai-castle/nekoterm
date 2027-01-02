@@ -405,6 +405,8 @@ pub struct ConnectPlan {
     /// SSH agent forwarding this connection asks for and where that came from. `options.forward_agent`
     /// stays off in the plan: the tab checks endpoint availability and host-key consent first.
     pub agent_forwarding: crate::agent_fwd::Plan,
+    /// Mosh or Eternal Terminal, when the bookmark asks for one.
+    pub resilient: Option<crate::resilient::Plan>,
 }
 
 impl ConnectPlan {
@@ -417,6 +419,8 @@ impl ConnectPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanError {
     NotSsh(String),
+    /// A transport a newer version added: plain SSH instead would not be what the bookmark says.
+    NewerTransport,
     EmptyHost {
         title: String,
     },
@@ -479,6 +483,7 @@ impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use PlanError::*;
         match self {
+            NewerTransport => f.write_str(crate::resilient::NEEDS_NEWER),
             NotSsh(k) => write!(
                 f,
                 "this bookmark is a {k} session, which cannot be opened as SSH"
@@ -931,6 +936,8 @@ pub fn plan_from_bookmark(
     // options leave here with forwarding off too: the tab switches it on when the plan asks for
     // it, there is a local display and the platform offers it, and decides trusted or restricted
     // once the host key is known.
+    let resilient = crate::resilient::Plan::new(&s.transport, &s.transport_options)
+        .map_err(|_| PlanError::NewerTransport)?;
     let x11_plan = crate::x11::Plan::for_bookmark(s.x11);
     force_x11_off(&mut opts);
     let agent_fwd_plan = crate::agent_fwd::Plan::for_bookmark(s.agent_forwarding);
@@ -1085,6 +1092,7 @@ pub fn plan_from_bookmark(
     opts.target = target;
 
     Ok(ConnectPlan {
+        resilient,
         options: opts,
         post_login,
         warnings: Vec::new(),
@@ -1179,6 +1187,26 @@ mod tests {
     }
     fn err(b: &Bookmark) -> PlanError {
         plan_from_bookmark(b, &none, &PlanDefaults::default()).unwrap_err()
+    }
+    #[test]
+    fn the_transport_of_a_bookmark_is_planned_and_a_newer_one_refuses() {
+        use nekoterm_store::model::SshTransport;
+        let mut b = ssh("m", "box", "alice");
+        assert_eq!(plan(&b).resilient, None);
+        let set = |b: &mut Bookmark, t| {
+            let Session::Ssh(s) = &mut b.session else {
+                unreachable!()
+            };
+            s.transport = t;
+            s.transport_options.et_port = Some(2222);
+        };
+        set(&mut b, SshTransport::EternalTerminal);
+        let p = plan(&b).resilient.expect("ET");
+        assert_eq!(p.kind, crate::resilient::Kind::Et);
+        assert_eq!(p.options.et_port, Some(2222));
+        set(&mut b, SshTransport::Unknown("quic".into()));
+        assert_eq!(err(&b), PlanError::NewerTransport);
+        assert_eq!(err(&b).to_string(), "This bookmark needs a newer NekoTerm.");
     }
     fn socks(port: u16, user: Option<&str>) -> Option<StoreProxy> {
         Some(StoreProxy::Socks5 {

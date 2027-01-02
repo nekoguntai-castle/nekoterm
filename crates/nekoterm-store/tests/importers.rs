@@ -291,6 +291,26 @@ fn putty_reg_utf16le_maps_sessions_risks_proxies_themes_and_drops_secrets() {
 }
 
 #[test]
+fn a_mobaxterm_mosh_session_becomes_an_ssh_bookmark_that_uses_mosh() {
+    let mxt = "[Bookmarks]\r\nSubRep=\r\nImgNum=42\r\nRoam=#151#11%roam.example%2222%ops%-1%0%uptime#\r\n";
+    let parsed = parse_competitor_bytes(CompetitorFormat::MobaXterm, mxt.as_bytes()).unwrap();
+    assert_eq!(parsed.doc.bookmarks.len(), 1, "{:?}", parsed.warnings);
+    let Session::Ssh(ssh) = &parsed.doc.bookmarks[0].session else {
+        panic!("expected ssh");
+    };
+    assert_eq!(
+        (ssh.host.as_str(), ssh.port, ssh.username.as_str()),
+        ("roam.example", 2222, "ops")
+    );
+    assert_eq!(ssh.transport, nekoterm_store::model::SshTransport::Mosh);
+    // What a Mosh session cannot do is not copied from a layout we have not seen.
+    assert_eq!(
+        (ssh.x11, ssh.startup_input.as_deref()),
+        (X11Mode::Off, None)
+    );
+}
+
+#[test]
 fn mobaxterm_parses_hierarchy_protocols_and_drops_passwords() {
     let secret = "MobaSecret!42";
     let mxt = format!(

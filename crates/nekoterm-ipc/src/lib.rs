@@ -14,4 +14,6 @@ pub struct SshArgs {
     pub port: Option<u16>,
     pub user: Option<String>,
     pub identity_files: Vec<PathBuf>,
+    /// `--mosh` or `--et`; plain SSH otherwise.
+    pub transport: nekoterm_store::model::SshTransport,
 }

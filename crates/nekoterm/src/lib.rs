@@ -117,6 +117,7 @@ mod reconnect;
 mod reconnect_group;
 mod remote_desktop_view;
 mod report_ui;
+mod resilient;
 mod root;
 mod route_identity;
 mod search_all;
@@ -228,6 +229,8 @@ fn parse_ssh(args: &mut impl Iterator<Item = String>) -> Result<ssh_view::SshArg
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match a.as_str() {
+            "--mosh" => out.transport = nekoterm_store::model::SshTransport::Mosh,
+            "--et" => out.transport = nekoterm_store::model::SshTransport::EternalTerminal,
             "-p" => out.port = Some(value("-p")?.parse().map_err(|_| "bad port".to_string())?),
             "-l" => out.user = Some(value("-l")?),
             "-i" => out.identity_files.push(PathBuf::from(value("-i")?)),
@@ -579,6 +582,20 @@ fn resolve_open_dir(open: deep_link::Open) -> deep_link::Open {
 
 #[cfg(test)]
 mod main_dir_tests {
+    #[test]
+    fn the_ssh_command_takes_mosh_and_et() {
+        use nekoterm_store::model::SshTransport;
+        let parse = |a: &[&str]| super::parse_ssh(&mut a.iter().map(|s| s.to_string()));
+        assert_eq!(parse(&["box"]).unwrap().transport, SshTransport::Ssh);
+        assert_eq!(
+            parse(&["--mosh", "box"]).unwrap().transport,
+            SshTransport::Mosh
+        );
+        assert_eq!(
+            parse(&["box", "--et"]).unwrap().transport,
+            SshTransport::EternalTerminal
+        );
+    }
     use super::resolve_open_dir;
     use crate::deep_link::Open;
 

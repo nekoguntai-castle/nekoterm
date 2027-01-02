@@ -61,7 +61,7 @@ usage: nekoterm [--new-window] [URL]
        nekoterm [--new-window] --connect <user@host[:port]>
        nekoterm [--new-window] --dir <path>
        nekoterm --toggle-visor
-       nekoterm ssh [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>
+       nekoterm ssh [--mosh | --et] [-p port] [-l user] [-i identity-file] <[user@]host[:port] | config-alias>
        nekoterm telnet <host[:port]>
        nekoterm serial <port> [baud]
        nekoterm --mcp
@@ -75,6 +75,7 @@ usage: nekoterm [--new-window] [URL]
   --toggle-visor       toggle the drop-down visor terminal window (bind to an OS global hotkey)
   --bookmark <name>    open a saved bookmark (its exact title, or its id)
   --connect <target>   connect over SSH to user@host[:port]
+  --mosh, --et         with `ssh`: a Mosh or Eternal Terminal session, started over SSH
   --dir <path>         open a local shell in the given folder
   --mcp                run a read-only stdio MCP server (no GUI, zero secrets)
   --                   end of options

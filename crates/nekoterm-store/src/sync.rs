@@ -4814,6 +4814,26 @@ second line"
 
 #[cfg(test)]
 mod tests {
+    /// A plain SSH bookmark hashes as it did before the transport fields existed, so no peer sees a change; a transport
+    /// is a change like any other.
+    #[test]
+    fn the_transport_is_hashed_only_when_set() {
+        let mut b = Bookmark::ssh("t", "host", "user");
+        b.id = "fixed".into();
+        assert_eq!(
+            hash_bookmark(&b),
+            "d2eb7792140a7902e16070f6f3957971876b60e31d2e1da4c351f999475472ef"
+        );
+        let crate::model::Session::Ssh(s) = &mut b.session else {
+            panic!("not ssh");
+        };
+        s.transport = crate::model::SshTransport::Mosh;
+        assert_ne!(
+            hash_bookmark(&b),
+            "d2eb7792140a7902e16070f6f3957971876b60e31d2e1da4c351f999475472ef"
+        );
+    }
+
     use super::*;
     use crate::model::Bookmark;
     use crate::quick_commands::QuickCommandInput;

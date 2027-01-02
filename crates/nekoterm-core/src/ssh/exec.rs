@@ -9,6 +9,7 @@
 //! * Cooperative cancellation via an [`AtomicBool`], checked at a short polling interval so client
 //!   disconnects or the Kill Switch close the SSH channel immediately.
 
+use super::SshConnection;
 use super::error::SshError;
 use super::flow::sig_name;
 use russh::client::Msg;
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use zeroize::Zeroizing;
 
 /// Default wall-clock timeout for a single `exec` command (30 seconds).
 pub const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -104,6 +106,72 @@ impl ExecOutput {
             duration_ms,
             session_ended: false,
         }
+    }
+}
+
+/// The most a command with a secret in its output may print.
+const SECRET_MAX_BYTES: usize = 16 * 1024;
+
+/// What [`SshConnection::exec_secret`] returns: the output of a command that prints a secret. The buffers are wiped
+/// when dropped, and `Debug` shows their lengths only.
+pub struct SecretExecOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: Zeroizing<Vec<u8>>,
+    pub stderr: Zeroizing<Vec<u8>>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
+impl std::fmt::Debug for SecretExecOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretExecOutput")
+            .field("exit_code", &self.exit_code)
+            .field("stdout_len", &self.stdout.len())
+            .field("stderr_len", &self.stderr.len())
+            .field("timed_out", &self.timed_out)
+            .field("cancelled", &self.cancelled)
+            .finish()
+    }
+}
+
+impl SshConnection {
+    /// [`exec_command`](Self::exec_command) for a command whose output holds a secret (a session key). The output is
+    /// collected in buffers that never move, so no copy of it is left behind when they grow, and are wiped on drop.
+    /// Copies inside the SSH library itself are outside our reach. A lost connection before the command ended is
+    /// not reported apart: the caller sees no exit status.
+    pub async fn exec_secret(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<SecretExecOutput, SshError> {
+        let opts = ExecOptions {
+            timeout,
+            max_bytes: SECRET_MAX_BYTES,
+        }
+        .normalized();
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + opts.timeout;
+        let ch = match await_bounded(self.session_channel(), deadline, &cancel).await {
+            Bounded::Done(r) => r?,
+            Bounded::TimedOut => return Err(SshError::Timeout { stage: "command" }),
+            Bounded::Cancelled => return Err(SshError::Cancelled),
+        };
+        let mut collector = ExecCollector::new(opts.max_bytes);
+        collector.stdout.reserve_exact(opts.max_bytes);
+        collector.stderr.reserve_exact(opts.max_bytes);
+        let sent = AtomicBool::new(false);
+        let out = run_collecting(
+            ch, None, command, cancel, started, deadline, &sent, collector,
+        )
+        .await?;
+        Ok(SecretExecOutput {
+            exit_code: out.exit_code,
+            stdout: Zeroizing::new(out.stdout),
+            stderr: Zeroizing::new(out.stderr),
+            timed_out: out.timed_out,
+            cancelled: out.cancelled,
+        })
     }
 }
 
@@ -279,8 +347,25 @@ pub(crate) async fn run_on_channel_with_deadline(
     // Set as the exec request goes out: from then on the server may be running the command.
     sent: &AtomicBool,
 ) -> Result<ExecOutput, SshError> {
+    let collector = ExecCollector::new(opts.normalized().max_bytes);
+    run_collecting(
+        channel, keep, command, cancel, started, deadline, sent, collector,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_collecting(
+    channel: Channel<Msg>,
+    keep: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    command: &str,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    deadline: tokio::time::Instant,
+    sent: &AtomicBool,
+    mut collector: ExecCollector,
+) -> Result<ExecOutput, SshError> {
     let _keep = keep;
-    let opts = opts.normalized();
 
     if cancel.load(Ordering::Acquire) {
         let _ = tokio::time::timeout(CLOSE_GRACE, channel.close()).await;
@@ -331,7 +416,6 @@ pub(crate) async fn run_on_channel_with_deadline(
     });
     let credit_abort = credit_task.abort_handle();
 
-    let mut collector = ExecCollector::new(opts.max_bytes);
     let mut exec_confirmed = false;
     let mut uncredited: u32 = 0;
     let mut timed_out = false;

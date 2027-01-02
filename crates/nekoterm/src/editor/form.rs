@@ -7,7 +7,8 @@ use nekoterm_core::ssh::{KeyFileInfo, valid_host, valid_user};
 use nekoterm_store::Bookmark;
 use nekoterm_store::model::{
     AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, RdpClipboardMode,
-    RdpSecurityMode, RdpSession, Session, SshSession, VncSession, default_auth_order,
+    RdpSecurityMode, RdpSession, Session, SshSession, SshTransport, TransportOptions, VncSession,
+    default_auth_order,
 };
 use nekoterm_store::secrets::slots;
 use nekoterm_store::util::has_control_chars;
@@ -102,6 +103,15 @@ pub struct FormModel {
     pub x11: nekoterm_store::model::X11Mode,
     /// Forward the local SSH agent to the remote host.
     pub agent_forwarding: bool,
+    /// The "Session" choice: plain SSH, Mosh or Eternal Terminal (or a newer version's, kept as it is).
+    pub transport: SshTransport,
+    /// `LOW:HIGH` or one port; empty is the usual range.
+    pub mosh_ports: String,
+    pub et_port: String,
+    pub server_path: String,
+    pub session_address: String,
+    /// Fields of the transport options this version does not know.
+    transport_extra: serde_json::Map<String, serde_json::Value>,
     pub forwards: Vec<FwdForm>,
     pub term: String,
     // shared by SSH and Local
@@ -388,6 +398,12 @@ impl FormModel {
             legacy: false,
             x11: nekoterm_store::model::X11Mode::Off,
             agent_forwarding: false,
+            transport: SshTransport::Ssh,
+            mosh_ports: String::new(),
+            et_port: String::new(),
+            server_path: String::new(),
+            session_address: String::new(),
+            transport_extra: Default::default(),
             forwards: Vec::new(),
             term: "xterm-256color".into(),
             start_dir: String::new(),
@@ -482,6 +498,22 @@ impl FormModel {
                 m.legacy = s.legacy_algorithms;
                 m.x11 = s.x11;
                 m.agent_forwarding = s.agent_forwarding;
+                let o = &s.transport_options;
+                m.transport = s.transport.clone();
+                m.mosh_ports = o
+                    .udp_ports
+                    .map(|(l, h)| {
+                        if l == h {
+                            l.to_string()
+                        } else {
+                            format!("{l}:{h}")
+                        }
+                    })
+                    .unwrap_or_default();
+                m.et_port = o.et_port.map(|p| p.to_string()).unwrap_or_default();
+                m.server_path = o.server_path.clone().unwrap_or_default();
+                m.session_address = o.session_address.clone().unwrap_or_default();
+                m.transport_extra = o.extra.clone();
                 m.forwards = s
                     .forwards
                     .iter()
@@ -884,6 +916,14 @@ impl FormModel {
         s.legacy_algorithms = self.legacy;
         s.x11 = self.x11;
         s.agent_forwarding = self.agent_forwarding;
+        s.transport = self.transport.clone();
+        s.transport_options = TransportOptions {
+            udp_ports: port_range(&self.mosh_ports).ok().flatten(),
+            et_port: self.et_port.trim().parse().ok(),
+            server_path: opt(&self.server_path),
+            session_address: opt(&self.session_address),
+            extra: self.transport_extra.clone(),
+        };
         s.start_directory = opt(&self.start_dir);
         s.startup_input = opt(&self.startup_input);
         s.env = env;
@@ -947,6 +987,10 @@ impl FormModel {
             "proxy_command" => &self.proxy_command,
             "keepalive_interval" => &self.keepalive_interval,
             "keepalive_max" => &self.keepalive_max,
+            "mosh_ports" => &self.mosh_ports,
+            "et_port" => &self.et_port,
+            "server_path" => &self.server_path,
+            "session_address" => &self.session_address,
             "start_dir" => &self.start_dir,
             "startup_input" => &self.startup_input,
             "term" => &self.term,
@@ -986,6 +1030,10 @@ impl FormModel {
             "proxy_command" => self.proxy_command = v,
             "keepalive_interval" => self.keepalive_interval = v,
             "keepalive_max" => self.keepalive_max = v,
+            "mosh_ports" => self.mosh_ports = v,
+            "et_port" => self.et_port = v,
+            "server_path" => self.server_path = v,
+            "session_address" => self.session_address = v,
             "start_dir" => self.start_dir = v,
             "startup_input" => self.startup_input = v,
             "term" => self.term = v,
@@ -1022,6 +1070,10 @@ impl FormModel {
             "proxy_command",
             "keepalive_interval",
             "keepalive_max",
+            "mosh_ports",
+            "et_port",
+            "server_path",
+            "session_address",
             "start_dir",
             "startup_input",
             "term",
@@ -1420,6 +1472,30 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
         "Keepalive count",
         out,
     );
+    // Only the fields of the chosen session are on screen, so only they are judged.
+    match m.transport {
+        SshTransport::Mosh if port_range(&m.mosh_ports).is_err() => {
+            out.push(err(
+                "mosh_ports",
+                "Enter a port, or a range such as 60000:61000.",
+            ));
+        }
+        SshTransport::EternalTerminal if !m.et_port.trim().is_empty() => {
+            port_check("et_port", &m.et_port, false, out);
+        }
+        _ => {}
+    }
+    let program = m.server_path.trim();
+    if matches!(
+        m.transport,
+        SshTransport::Mosh | SshTransport::EternalTerminal
+    ) && (program.starts_with('-') || program.contains('='))
+    {
+        out.push(err(
+            "server_path",
+            "This is not a program path: it may not start with - or hold =.",
+        ));
+    }
     match m.proxy {
         ProxyChoice::None => {}
         ProxyChoice::Command => {
@@ -1563,6 +1639,19 @@ pub fn folds_of(kind: &Kind) -> Vec<Fold> {
     }
 }
 
+/// `""` is the usual range; `P` one port; `LOW:HIGH` a range.
+fn port_range(v: &str) -> Result<Option<(u16, u16)>, ()> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let (low, high) = v.split_once(':').unwrap_or((v, v));
+    match (low.trim().parse::<u16>(), high.trim().parse::<u16>()) {
+        (Ok(l), Ok(h)) if l > 0 && l <= h => Ok(Some((l, h))),
+        _ => Err(()),
+    }
+}
+
 /// The section a field lives in (`None`: always visible, or not in a folding section).
 pub fn fold_of_field(kind: &Kind, id: &str) -> Option<Fold> {
     let advanced = matches!(kind, Kind::Ssh | Kind::Local);
@@ -1574,7 +1663,8 @@ pub fn fold_of_field(kind: &Kind, id: &str) -> Option<Fold> {
         _ if advanced && id.starts_with("jump.") => Some(Fold::Jumps),
         _ if advanced && id.starts_with("fwd.") => Some(Fold::Forwards),
         "auth" | "cert_path" | "agent_path" | "keepalive_interval" | "keepalive_max" | "term"
-        | "proxy_host" | "proxy_port" | "proxy_user" | "proxy_command"
+        | "proxy_host" | "proxy_port" | "proxy_user" | "proxy_command" | "mosh_ports"
+        | "et_port" | "server_path" | "session_address"
             if *kind == Kind::Ssh =>
         {
             Some(Fold::Advanced)
@@ -1895,6 +1985,11 @@ fn advanced_summary(m: &FormModel) -> String {
         }
         if m.agent_forwarding {
             p.push("agent forwarding".to_string());
+        }
+        match m.transport {
+            SshTransport::Mosh => p.push("Mosh".to_string()),
+            SshTransport::EternalTerminal => p.push("Eternal Terminal".to_string()),
+            _ => {}
         }
         let term = m.term.trim();
         if !term.is_empty() && term != DEFAULT_TERM {
@@ -3206,5 +3301,58 @@ mod ssh_config_tests {
         assert_eq!(st.begin_for(false, &p2), None);
         assert_eq!(st.info, None);
         assert!(!st.apply(g2, &p2, true, &p2, Some(sk_info)));
+    }
+
+    #[test]
+    fn the_session_choice_and_its_fields_survive_the_form() {
+        use nekoterm_store::model::SshTransport;
+        let mut m = FormModel::new_ssh(None);
+        m.title = "m".into();
+        m.host = "box".into();
+        m.username = "alice".into();
+        let mut b = Bookmark::ssh("m", "box", "alice");
+        m.apply_to(&mut b);
+        let Session::Ssh(s) = &mut b.session else {
+            unreachable!()
+        };
+        s.transport = SshTransport::Mosh;
+        s.transport_options.udp_ports = Some((60010, 60020));
+        s.transport_options.server_path = Some("/opt/mosh-server".into());
+        s.transport_options.session_address = Some("192.0.2.1".into());
+        s.transport_options
+            .extra
+            .insert("later".into(), serde_json::json!(true));
+        let mut m = FormModel::from_bookmark(&b);
+        assert_eq!(m.get_text("mosh_ports").as_deref(), Some("60010:60020"));
+        let bad: Vec<_> = validate_form(&m)
+            .into_iter()
+            .filter(|e| e.severity == Severity::Error)
+            .collect();
+        assert!(bad.is_empty(), "{bad:?}");
+        let mut again = b.clone();
+        m.apply_to(&mut again);
+        assert_eq!(again.session, b.session);
+
+        let errors = |m: &FormModel| -> Vec<String> {
+            validate_form(m)
+                .into_iter()
+                .filter(|e| e.severity == Severity::Error)
+                .map(|e| e.id)
+                .collect()
+        };
+        for bad in ["0", "9:8", "70000", "a:b"] {
+            m.set_text("mosh_ports", bad);
+            assert_eq!(errors(&m), ["mosh_ports"], "{bad}");
+        }
+        // Fields of the other choice are not on screen, so they are not judged.
+        m.transport = SshTransport::EternalTerminal;
+        assert!(errors(&m).is_empty());
+        m.set_text("et_port", "0");
+        assert_eq!(errors(&m), ["et_port"]);
+        m.set_text("et_port", "");
+        m.set_text("server_path", "-x");
+        assert_eq!(errors(&m), ["server_path"]);
+        m.transport = SshTransport::Ssh;
+        assert!(errors(&m).is_empty());
     }
 }

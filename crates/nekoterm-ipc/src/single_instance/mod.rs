@@ -26,6 +26,7 @@
 
 use crate::SshArgs;
 use futures::channel::mpsc;
+use nekoterm_store::model::SshTransport;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -72,6 +73,8 @@ pub struct SshReq {
     pub port: Option<u16>,
     pub user: Option<String>,
     pub identity_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "SshTransport::is_ssh")]
+    pub transport: SshTransport,
 }
 
 impl From<&SshArgs> for SshReq {
@@ -81,6 +84,7 @@ impl From<&SshArgs> for SshReq {
             port: a.port,
             user: a.user.clone(),
             identity_files: a.identity_files.clone(),
+            transport: a.transport.clone(),
         }
     }
 }
@@ -92,6 +96,7 @@ impl From<SshReq> for SshArgs {
             port: a.port,
             user: a.user,
             identity_files: a.identity_files,
+            transport: a.transport,
         }
     }
 }
@@ -756,6 +761,7 @@ mod tests {
     #[test]
     fn requests_round_trip_through_ssh_args() {
         let a = SshArgs {
+            transport: Default::default(),
             target: "h".into(),
             port: Some(2),
             user: Some("u".into()),

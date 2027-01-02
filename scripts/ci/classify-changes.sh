@@ -167,6 +167,20 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_gui=true
       ;;
 
+    # Mosh and Eternal Terminal: core tests, fixture and runner (docker + mixed e2e e2e-resilient).
+    crates/nekoterm-core/tests/resilient_* \
+    | crates/nekoterm-core/tests/mosh.rs \
+    | crates/nekoterm-core/tests/et.rs \
+    | crates/nekoterm-core/tests/fixture/resilient/* \
+    | crates/nekoterm-core/tests/fixture/resilient-fixture.sh \
+    | scripts/ci/resilient-tests.sh)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      docker=true
+      e2e_mixed=true
+      ;;
+
     # SSH / SFTP / telnet core integration tests & runners.
     crates/nekoterm-core/tests/ssh_* \
     | crates/nekoterm-core/tests/sftp_* \

@@ -19,6 +19,8 @@ pub enum Transport {
     Ssh,
     Telnet,
     Serial,
+    Mosh,
+    Et,
 }
 
 /// How the banner is coloured.
@@ -105,6 +107,12 @@ pub enum Reason {
     Cancelled,
     /// A failure NekoTerm has no plain words for; the text is untrusted.
     Other(String),
+    /// A Mosh or Eternal Terminal session: the words are NekoTerm's, `server` is the host's or engine's own text.
+    Session {
+        headline: String,
+        explain: Vec<String>,
+        server: Option<String>,
+    },
 }
 
 /// What the banner shows for a reason.
@@ -219,6 +227,7 @@ impl Reason {
             ),
             Reason::Cancelled => "Cancelled".into(),
             Reason::Other(_) => "Connection failed".into(),
+            Reason::Session { headline, .. } => headline.clone(),
         }
     }
 
@@ -315,6 +324,7 @@ impl Reason {
             ],
             Reason::ProgramEnded(_) => &["The exit status or signal is as reported by the server."],
             Reason::JumpHost { why, .. } => return why.explain(),
+            Reason::Session { explain, .. } => return explain.clone(),
             _ => &[],
         };
         lines.iter().map(|l| l.to_string()).collect()
@@ -329,6 +339,7 @@ impl Reason {
             | Reason::CertUntrusted { why: t, .. }
             | Reason::CertRefused { why: t, .. } => t,
             Reason::JumpHost { why, .. } => return why.detail(),
+            Reason::Session { server, .. } => server.as_ref()?,
             _ => return None,
         };
         let clean = crate::ui::display::message_text(raw);

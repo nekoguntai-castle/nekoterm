@@ -303,6 +303,7 @@ pub fn ssh_args(t: &Target) -> SshArgs {
         port: t.port,
         user: t.user.clone(),
         identity_files: Vec::new(),
+        transport: Default::default(),
     }
 }
 

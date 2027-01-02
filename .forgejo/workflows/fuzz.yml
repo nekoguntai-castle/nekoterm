@@ -50,6 +50,7 @@ jobs:
           - inband_machine
           - remote_names
           - files_names
+          - mosh_packet
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"

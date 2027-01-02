@@ -41,6 +41,7 @@ mixed     e2e-telnet.sh
 mixed     e2e-deep-links.sh
 mixed     e2e-secrets-offers.sh
 mixed     e2e-multi-runner.sh
+mixed     e2e-resilient.sh
 
 # Skips that are expected in CI (the script prints "skip: ..." when a tool is missing): none today. Anything
 # starting with "skip" fails the script. (An "allow-skip <script> <text>" line would list one.) The job installs
