@@ -435,6 +435,10 @@ mod tests {
         assert_eq!(msgs[0].role, "user");
         assert_eq!(msgs[1].role, "assistant");
 
+        // The list is ordered by millisecond: a rename in the one `t2` was made in would tie.
+        while now_ms() <= t2.updated_at {
+            std::thread::yield_now();
+        }
         assert!(store.rename_ai_thread(&t1.id, "Disk triage").unwrap());
         let list = store.list_ai_threads(50).unwrap();
         assert_eq!(list.len(), 2);
