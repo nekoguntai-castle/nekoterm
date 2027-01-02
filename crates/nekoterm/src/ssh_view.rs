@@ -774,8 +774,10 @@ pub enum SshEvent {
     /// root grants it only when this tab is the active one and nothing above it owns the keyboard.
     WantsFocus,
     /// The user or auto-reconnect asked to reconnect. The root reloads the secrets (unless `auto`).
+    /// `plain`: "Connect with plain SSH" was chosen on a Mosh/ET tab.
     ReconnectRequested {
         auto: bool,
+        plain: bool,
     },
     /// The user clicked the tab's prompt while the keyboard was elsewhere (the sidebar, say):
     /// an explicit move, honoured by the root at once (unlike `WantsFocus`).
@@ -2892,14 +2894,27 @@ impl SshView {
     }
 
     fn trigger_reconnect(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_reconnect_with(auto, false, window, cx);
+    }
+
+    fn trigger_reconnect_with(
+        &mut self,
+        auto: bool,
+        plain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.down_state.edited() {
             // An edited tab retries what was edited, with no saved secret (the root would reload the
             // bookmark's own target).
+            if plain {
+                self.pending_plain_override = true;
+            }
             self.restart_same(SavedSecrets::default(), window, cx);
             return;
         }
         self.down_state.asked = Some(std::time::Instant::now());
-        cx.emit(SshEvent::ReconnectRequested { auto });
+        cx.emit(SshEvent::ReconnectRequested { auto, plain });
         self.repaint_after(disconnect::RECONNECT_WAIT, cx);
         cx.notify();
     }
@@ -3029,6 +3044,10 @@ impl SshView {
     /// True if this pane has committed or is currently requesting a plain-SSH reconnect.
     pub fn wants_plain_reconnect(&self) -> bool {
         self.plain_override || self.pending_plain_override || self.start.plain
+    }
+
+    pub(crate) fn set_pending_plain_override(&mut self, pending: bool) {
+        self.pending_plain_override = pending;
     }
 
     /// True if this pane is running an explicitly independent connection that must not pool or
@@ -5182,7 +5201,17 @@ impl SshView {
         self.on_manual_reconnect(cx);
         self.pending_plain_override = true;
         self.down_state.answer_banner(self.down());
-        self.trigger_reconnect(false, window, cx);
+        self.trigger_reconnect_with(false, true, window, cx);
+    }
+
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn retry_unanswered_for_test(
+        &mut self,
+        plain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.retry_unanswered(plain, window, cx);
     }
 
     /// "Start a new session" on the status line: the old one is closed when the new attempt starts.
@@ -7287,7 +7316,10 @@ impl crate::reconnect::AutoReconnectHost for SshView {
 
     fn trigger_auto_reconnect_headless(&mut self, cx: &mut Context<Self>) {
         self.down_state.asked = Some(std::time::Instant::now());
-        cx.emit(SshEvent::ReconnectRequested { auto: true });
+        cx.emit(SshEvent::ReconnectRequested {
+            auto: true,
+            plain: false,
+        });
         self.repaint_after(disconnect::RECONNECT_WAIT, cx);
         cx.notify();
     }

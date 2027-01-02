@@ -510,4 +510,41 @@ fn duplicating_resilient_and_plain_override_tabs_preserves_transport_and_log_kin
         assert_eq!(v.read(cx).wanted_kind(), None);
         v.update(cx, |v, _| v.cancel_connect_for_test());
     });
+
+    // Clicking "Connect with plain SSH" on a waiting bookmark-backed Mosh tab (opened normally so
+    // its bookmark fingerprint matches) must reconnect that same pane as plain SSH and update log.kind.
+    let _ = w.update(cx, |r, window, cx| {
+        r.connect_bookmark(mosh_bm.id.clone(), Dest::NewTab, window, cx);
+    });
+    cx.run_until_parked();
+    let (mosh_pane, mosh_view) = cx.read(|app| {
+        let r = w.entity(app).expect("root").read(app);
+        let tab = *r.tab_ids_for_test().last().expect("mosh tab");
+        let pane = r.tab_pane_ids_for_test(tab)[0];
+        let ps = r.ws.pane(pane).expect("mosh pane");
+        assert_eq!(ps.log.kind, "mosh");
+        let Pane::Ssh(v) = &ps.view else {
+            panic!("expected ssh pane");
+        };
+        (pane, v.clone())
+    });
+    cx.update_window(w.into(), |_, window, cx| {
+        mosh_view.update(cx, |v, cx| {
+            v.cancel_connect_for_test();
+            v.retry_unanswered_for_test(true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    let _ = w.update(cx, |r, _window, cx| {
+        let ps = r.ws.pane(mosh_pane).expect("mosh pane");
+        assert_eq!(
+            ps.log.kind, "ssh",
+            "Connect with plain SSH on a bookmark tab must update log.kind to ssh"
+        );
+        let v = mosh_view.read(cx);
+        assert!(v.is_plain_override(), "pane must commit plain_override");
+        assert_eq!(v.wanted_kind(), None, "pane must drop Mosh transport");
+        mosh_view.update(cx, |v, _| v.cancel_connect_for_test());
+    });
 }

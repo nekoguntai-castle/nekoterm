@@ -1862,7 +1862,7 @@ impl Root {
             }
             SshEvent::Notice(n) => self.toast(ToastLevel::Warning, n.clone(), cx),
             SshEvent::FlightFile(r) => self.on_flight_file(id, (**r).clone(), cx),
-            SshEvent::ReconnectRequested { auto } => self.reconnect_dock(id, *auto, window, cx),
+            SshEvent::ReconnectRequested { auto, .. } => self.reconnect_dock(id, *auto, window, cx),
             SshEvent::SavePassword { secret, dest } => {
                 let bm = self
                     .dock_view(id)

@@ -3954,8 +3954,12 @@ impl Root {
                     ),
                     SshEvent::Notice(n) => this.pane_notice(id, n.clone(), cx),
                     SshEvent::WantsFocus => this.pane_wants_focus(id, window, cx),
-                    SshEvent::ReconnectRequested { auto } => {
-                        this.connect_pane_again(id, *auto, window, cx)
+                    SshEvent::ReconnectRequested { auto, plain } => {
+                        if *plain {
+                            this.connect_pane_plain(id, window, cx)
+                        } else {
+                            this.connect_pane_again(id, *auto, window, cx)
+                        }
                     }
                     SshEvent::ClaimKeyboard => {
                         if this.ws.is_active(id) {
@@ -8029,11 +8033,27 @@ impl Root {
         self.connect_pane_with_mode(pane, true, false, window, cx)
     }
 
+    fn connect_pane_plain(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect_pane_with_opts(pane, false, false, true, window, cx)
+    }
+
     fn connect_pane_with_mode(
         &mut self,
         pane: PaneId,
         fresh: bool,
         auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_pane_with_opts(pane, fresh, auto, false, window, cx)
+    }
+
+    fn connect_pane_with_opts(
+        &mut self,
+        pane: PaneId,
+        fresh: bool,
+        auto: bool,
+        plain: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8116,6 +8136,9 @@ impl Root {
         v.update(cx, |v, cx| {
             if !auto {
                 v.on_manual_reconnect(cx);
+            }
+            if plain {
+                v.set_pending_plain_override(true);
             }
             v.mark_reconnect();
         });
@@ -19373,6 +19396,13 @@ impl Root {
                     ),
                     _ => false,
                 };
+                let existing_plain = match &dest {
+                    Dest::Pane { id, .. } => self.pane_any(*id).is_some_and(
+                        |p| matches!(&p.view, Pane::Ssh(v) if v.read(cx).wants_plain_reconnect()),
+                    ),
+                    _ => false,
+                };
+                let plain = matches!(dest, Dest::NewTabPlain) || target_plain || existing_plain;
                 let is_files = dest_is_files(&dest, existing_is_files);
                 let force_new_connection =
                     matches!(dest, Dest::NewTabFresh | Dest::Pane { fresh: true, .. })
@@ -19402,10 +19432,8 @@ impl Root {
                     force_new_connection,
                     reuse_lease: None,
                     retargets: Default::default(),
-                    resilient: (!is_files && !(matches!(dest, Dest::NewTabPlain) || target_plain))
-                        .then_some(plan.resilient)
-                        .flatten(),
-                    plain: matches!(dest, Dest::NewTabPlain) || target_plain,
+                    resilient: (!is_files && !plain).then_some(plan.resilient).flatten(),
+                    plain,
                 };
                 if start.files
                     && !start.force_new_connection
