@@ -1378,6 +1378,17 @@ impl RemoteDesktopView {
     }
 
     fn start_or_prompt_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // "Trust and reconnect" goes on with the attempt whose certificate was in question.
+        let trusted = self
+            .trust_grant
+            .as_ref()
+            .is_some_and(|g| g.host == self.plan.host && g.port == self.plan.port);
+        self.start_attempt(trusted, window, cx);
+    }
+
+    /// `same_attempt`: this only repeats the last attempt with a certificate the user now trusts,
+    /// so the password typed for it still serves.
+    fn start_attempt(&mut self, same_attempt: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.plan.password.as_ref().is_some_and(|p| !p.is_live()) {
             self.plan.release_password();
             self.plan.password = None;
@@ -1388,7 +1399,9 @@ impl RemoteDesktopView {
         if self.plan.external.refs.get(Use::Password(0)).is_some() {
             self.plan.release_password();
             self.plan.password = None;
-            self.session_password = None;
+            if !same_attempt {
+                self.session_password = None;
+            }
         }
         if self.plan.password.is_none()
             && self.session_password.is_none()
@@ -1478,42 +1491,49 @@ impl RemoteDesktopView {
         let probe = self
             .probe_before_prompt
             .then(|| (self.plan.host.clone(), self.plan.port));
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let started_in = window.window_handle();
+        let task = cx.spawn(async move |this, cx| {
             let found = attempt
                 .fetch_text_after(Use::Password(0), move || match probe {
                     Some((host, port)) => probe_reach(&host, port, REACH_PROBE_TIMEOUT),
                     None => Ok(()),
                 })
                 .await;
-            let _ = this.update_in(cx, |v, window, cx| {
-                v.ext_wait = None;
-                if !matches!(v.phase, Phase::Connecting) {
-                    return;
-                }
-                match found {
-                    Ok(Some(Ok(password))) => {
-                        v.plan.password = Some(password);
-                        v.start(window, cx);
+            app::in_window_now(
+                &this,
+                started_in,
+                |v| v.bound_window,
+                cx,
+                |v, window, cx| {
+                    v.ext_wait = None;
+                    if !matches!(v.phase, Phase::Connecting) {
+                        return;
                     }
-                    Ok(Some(Err(why))) => {
-                        if v.plan.external.unattended {
-                            cx.emit(RemoteDesktopViewEvent::Notice(why.clone()));
+                    match found {
+                        Ok(Some(Ok(password))) => {
+                            v.plan.password = Some(password);
+                            v.start(window, cx);
+                        }
+                        Ok(Some(Err(why))) => {
+                            if v.plan.external.unattended {
+                                cx.emit(RemoteDesktopViewEvent::Notice(why.clone()));
+                                v.trust_grant = None;
+                                v.phase = Phase::Down(Reason::Other(why));
+                                cx.notify();
+                            } else {
+                                v.open_password_prompt(Some(why), window, cx);
+                            }
+                        }
+                        Ok(None) => v.start(window, cx),
+                        Err(why) => {
                             v.trust_grant = None;
-                            v.phase = Phase::Down(Reason::Other(why));
+                            v.down_state.attempt_ended(false, Instant::now());
+                            v.phase = Phase::Down(why);
                             cx.notify();
-                        } else {
-                            v.open_password_prompt(Some(why), window, cx);
                         }
                     }
-                    Ok(None) => v.start(window, cx),
-                    Err(why) => {
-                        v.trust_grant = None;
-                        v.down_state.attempt_ended(false, Instant::now());
-                        v.phase = Phase::Down(why);
-                        cx.notify();
-                    }
-                }
-            });
+                },
+            );
         });
         self.ext_wait = Some(ExtWait {
             manager,
@@ -2672,7 +2692,7 @@ impl RemoteDesktopView {
             "Certificate trusted for this tab, which is no longer linked to the bookmark.".into(),
         ));
         cx.emit(RemoteDesktopViewEvent::TitleChanged);
-        self.start_or_prompt_password(window, cx);
+        self.start_attempt(true, window, cx);
     }
 
     fn reconnect_or_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -8889,13 +8909,13 @@ mod gpui_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         for unattended in [true, false] {
-            let fake = Arc::new(crate::ext_connect::tests::Fake::default());
+            let fake = Arc::new(crate::ext_connect::fakes::Fake::default());
             let session = nekoterm_store::Session::Vnc(nekoterm_store::model::VncSession {
                 host: "127.0.0.1".into(),
                 port: 1,
                 ..Default::default()
             });
-            let (services, ready) = crate::ext_connect::tests::approved(&fake, session);
+            let (services, ready) = crate::ext_connect::fakes::approved(&fake, session);
             let crate::connect::flow::Prepared::RemoteDesktop(mut plan) = ready else {
                 panic!("remote desktop");
             };
@@ -8927,7 +8947,7 @@ mod gpui_tests {
     /// A view of an approved RDP bookmark whose password is a reference.
     #[cfg(not(windows))]
     fn referenced_rdp<'a>(
-        fake: &Arc<crate::ext_connect::tests::Fake>,
+        fake: &Arc<crate::ext_connect::fakes::Fake>,
         port: u16,
         cx: &'a mut gpui::TestAppContext,
     ) -> (
@@ -8941,7 +8961,7 @@ mod gpui_tests {
             username: "alice".into(),
             ..Default::default()
         });
-        let (services, ready) = crate::ext_connect::tests::approved(fake, session);
+        let (services, ready) = crate::ext_connect::fakes::approved(fake, session);
         let crate::connect::flow::Prepared::RemoteDesktop(plan) = ready else {
             panic!("remote desktop");
         };
@@ -8991,7 +9011,7 @@ mod gpui_tests {
     fn a_reconnect_asks_the_manager_again_and_only_its_own_password_is_blamed(
         cx: &mut gpui::TestAppContext,
     ) {
-        let fake = Arc::new(crate::ext_connect::tests::Fake::default());
+        let fake = Arc::new(crate::ext_connect::fakes::Fake::default());
         let (view, again, cx) = referenced_rdp(&fake, 1, cx);
         let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = notices.clone();
@@ -9032,19 +9052,171 @@ mod gpui_tests {
             assert!(v.session_password.is_none());
         });
         until(cx, |_| fake.count() == 2);
+    }
 
-        // Its own password refused.
+    #[cfg(not(windows))]
+    fn notices(
+        view: &Entity<RemoteDesktopView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Arc<std::sync::Mutex<Vec<String>>>, gpui::Subscription) {
+        let notices = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = notices.clone();
+        let sub = cx.update(|_, cx| {
+            cx.subscribe(view, move |_, ev: &RemoteDesktopViewEvent, _| {
+                if let RemoteDesktopViewEvent::Notice(n) = ev {
+                    seen.lock().expect("notices").push(n.clone());
+                }
+            })
+        });
+        (notices, sub)
+    }
+
+    /// The tab moves to another window while it waits, and the first window closes.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_lookup_that_ends_after_the_tab_changed_windows_is_not_lost(cx: &mut gpui::TestAppContext) {
+        use nekoterm_core::ext_secrets::{Cancel, Manager};
+        let fake = Arc::new(crate::ext_connect::fakes::Fake::default());
+        let (view, again, cx) = referenced_rdp(&fake, 1, cx);
+        let asks = |v: &RemoteDesktopView| matches!(v.phase, Phase::NeedPassword { .. });
+        until(cx, |cx| view.read_with(cx, |v, _| asks(v)));
+        let runtime = nekoterm_core::ssh::runtime::handle().expect("runtime");
+        let services = cx.update(|_, app| app::services(app).expect("services"));
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            let go = Cancel::new();
+            turns.extend(runtime.block_on(services.ext_turns().take(Manager::Pass, &go, || {})));
+        }
+        view.update_in(cx, |v, window, cx| {
+            v.phase = Phase::Down(Reason::Refused);
+            v.restart(again(), window, cx);
+            assert!(v.ext_wait.is_some());
+        });
+        let second = cx.update(|first, app| {
+            let second = app
+                .open_window(Default::default(), |_, cx| cx.new(|_| gpui::EmptyView))
+                .expect("window");
+            // What drawing it there does.
+            second
+                .update(app, |_, window, cx| {
+                    view.update(cx, |v, cx| v.rebind_window_subs(window, cx));
+                })
+                .expect("window");
+            first.remove_window();
+            second
+        });
+        let mut cx = gpui::VisualTestContext::from_window(second.into(), cx);
+        drop(turns);
+        until(&mut cx, |cx| view.read_with(cx, |v, _| asks(v)));
+        view.read_with(&cx, |v, _| assert!(v.ext_wait.is_none()));
+    }
+
+    /// From the lookup to the refusal, with nothing set by hand.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_looked_up_password_the_server_refuses_is_blamed_on_the_manager_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let fake = crate::ext_connect::fakes::Fake::giving("looked-up");
+        let (view, _, cx) = referenced_rdp(&fake, port, cx);
+        let (notices, _sub) = notices(&view, cx);
+        until(cx, |cx| view.read_with(cx, |v, _| v.session.is_some()));
+        assert_eq!(fake.count(), 1);
         view.update_in(cx, |v, _, cx| {
-            v.sent_from_manager = true;
+            assert!(v.sent_from_manager);
             for _ in 0..2 {
-                v.handle_core_event(
-                    CoreEvent::Disconnected(DisconnectReason::AuthFailed("no".into())),
-                    cx,
-                );
+                let no = DisconnectReason::AuthFailed("no".into());
+                v.handle_core_event(CoreEvent::Disconnected(no), cx);
             }
+            assert!(v.plan.password.is_none());
         });
         cx.run_until_parked();
-        assert_eq!(blamed(), 1);
+        let n = notices.lock().expect("notices");
+        let blamed = n.iter().filter(|n| n.contains("was refused")).count();
+        assert_eq!(blamed, 1, "{n:?}");
+    }
+
+    /// The manager could not give the password, one was typed, and the server showed another
+    /// certificate. Trusting it goes on with that password, for this restart and this host only.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn trusting_a_certificate_keeps_the_typed_password_for_that_restart_only(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Case {
+            Changed,
+            Untrusted,
+            OtherHost,
+            Plain,
+            CancelledFirst,
+        }
+        for case in [
+            Case::Changed,
+            Case::Untrusted,
+            Case::OtherHost,
+            Case::Plain,
+            Case::CancelledFirst,
+        ] {
+            let fake = Arc::new(crate::ext_connect::fakes::Fake::default());
+            let (view, again, cx) = referenced_rdp(&fake, 1, cx);
+            until(cx, |cx| {
+                view.read_with(cx, |v, _| matches!(v.phase, Phase::NeedPassword { .. }))
+            });
+            let asked = fake.count();
+            view.update_in(cx, |v, window, cx| {
+                if let Phase::NeedPassword { field, .. } = &v.phase {
+                    field.clone().update(cx, |f, cx| f.set_text("typed", cx));
+                }
+                v.submit_password_prompt(window, cx);
+                v.session = None;
+                v._poll_task = None;
+                v.plan.tls_accept_self_signed = case != Case::Untrusted;
+                v.phase = Phase::Down(if case == Case::Untrusted {
+                    Reason::CertUntrusted {
+                        fingerprint: "AA".into(),
+                        why: "UnknownIssuer".into(),
+                    }
+                } else {
+                    Reason::RdpCertChanged {
+                        old: "AA".into(),
+                        new: "BB".into(),
+                    }
+                });
+                if case == Case::Untrusted {
+                    v.trust_untrusted_certificate(window, cx);
+                } else {
+                    let mut plan = again();
+                    if case != Case::Plain {
+                        v.down_state.review_open = true;
+                        v.trust_new_certificate(window, cx);
+                        assert!(v.trust_grant.is_some());
+                    }
+                    if case == Case::CancelledFirst {
+                        v.reconnect_question_open(cx);
+                    }
+                    if case == Case::OtherHost {
+                        plan.host = "127.0.0.2".into();
+                    }
+                    v.restart(plan, window, cx);
+                }
+                let kept = matches!(case, Case::Changed | Case::Untrusted);
+                assert_eq!(v.session_password.is_some(), kept, "{case:?}");
+                assert_eq!(v.ext_wait.is_some(), !kept, "{case:?}");
+                assert!(!v.sent_from_manager);
+                if kept {
+                    // The next restart asks the manager again.
+                    v.session = None;
+                    v._poll_task = None;
+                    v.phase = Phase::Down(Reason::Refused);
+                    v.restart(again(), window, cx);
+                    assert!(v.session_password.is_none() && v.ext_wait.is_some());
+                }
+            });
+            until(cx, |_| fake.count() == asked + 1);
+        }
     }
 
     /// A tab that waits for a lookup: live (so close, quit and reconnect ask first), a second
@@ -9053,7 +9225,7 @@ mod gpui_tests {
     #[gpui::test]
     fn closing_or_reconnecting_a_waiting_tab_stops_its_lookup(cx: &mut gpui::TestAppContext) {
         for disconnect in [true, false] {
-            let fake = Arc::new(crate::ext_connect::tests::Fake {
+            let fake = Arc::new(crate::ext_connect::fakes::Fake {
                 answer: Some("late"),
                 hang: true,
                 ..Default::default()

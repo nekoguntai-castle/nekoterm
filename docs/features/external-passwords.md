@@ -38,9 +38,9 @@ the fields. **Paste a reference** fills them from text such as `op://vault/item/
 
 A password already saved in NekoTerm stays saved; the editor says it is no longer used and offers
 to remove it. Changing a bookmark's type, or removing a jump host, in the editor drops the entries
-that have no place any more. An entry that this version cannot use (an unknown manager, or a place
-the bookmark's type does not have) is kept as it is by sync, import, duplicate and restore, and is
-never looked up.
+that have no place any more. An entry that this version cannot use (an unknown manager, more than
+512 characters, or a place the bookmark's type does not have) is kept as it is by sync, import,
+duplicate and restore, and is never looked up.
 
 "Keep for this tab" is not offered for a password that comes from a manager: every connection asks
 the manager again.
@@ -61,7 +61,7 @@ At most 512 characters, no control or invisible characters, no part starting wit
 ## When a lookup fails
 
 NekoTerm never uses a password saved in NekoTerm in its place. A connection you are watching says
-why in the question that asks you for the password. What you type serves that one attempt. A failed
+why in the question that asks you for the password. What you type serves that one attempt; for RDP also when you trust a certificate and NekoTerm connects to the same host again. A failed
 lookup of a proxy password asks nothing: the connection ends with the reason, before anything is
 sent to the proxy. The multi-host runner and automatic reconnects fail with the reason. In the
 editor, **Test connection** stops with the reason. It is there for SSH only; for telnet, RDP and VNC
@@ -71,9 +71,12 @@ use **Test lookup**.
 
 A lookup may take 60 seconds with 1Password and `pass` (their apps may ask you something) and 15
 seconds with the others. 1Password is asked one lookup at a time, the other managers up to four.
-More wait for their turn, for example in a multi-host run; that wait can be cancelled and counts
-neither as lookup time nor against a host's time limit. A server may still close a login that
-takes too long.
+More wait for their turn, for example in a multi-host run; that wait can be cancelled and does not
+count as lookup time. Neither the wait nor the lookup counts against a host's time limit in a
+multi-host run. A server may still close a login that takes too long.
+
+A refusal is put down to the manager only if the server turned down the password itself. If it took
+the password and then refused a one-time code, the manager is not named.
 
 ## Approvals
 
@@ -82,7 +85,9 @@ the editor approves the entries shown there for the destination shown. An entry 
 **Advanced** or **Jump hosts** section is not on screen and is not approved. A bookmark that was
 imported, synced or duplicated, or whose destination or entry was changed anywhere other than the
 editor, asks before the first lookup. When several bookmarks need a yes (a layout, restored tabs),
-the questions come one after the other. An approval for a key passphrase covers the key path as the
+the questions come one after the other, each for the bookmark as it is at that moment. If the tab
+or pane it was for was closed, a message says so and nothing is asked. A tab cannot be moved to
+another window between two of these questions. An approval for a key passphrase covers the key path as the
 bookmark has it, not the file's content; an empty path means the key that your ssh_config names, or
 your default key files. **Test connection** counts as approval for that one test and records
 nothing. A saved jump bookmark's own entry must already be approved.

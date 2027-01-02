@@ -451,7 +451,7 @@ impl MultiExecCancel {
 }
 
 /// The time limit of one host. A connector stops it while the host waits for something that the
-/// host itself does not delay (its turn at a password manager).
+/// host itself does not delay (a lookup in a password manager, and the turn for it).
 #[derive(Clone)]
 pub struct HostClock(Deadline);
 

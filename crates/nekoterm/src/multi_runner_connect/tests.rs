@@ -41,6 +41,10 @@ pub(crate) struct Behaviour {
     pub(crate) no_status: bool,
     /// Serves as a jump host.
     pub(crate) forward: bool,
+    /// Any key is a login.
+    pub(crate) any_key: bool,
+    /// The right password is the first of two steps; the second is a code nobody knows.
+    pub(crate) code: bool,
 }
 
 #[derive(Clone)]
@@ -82,8 +86,44 @@ impl server::Handler for Mock {
         if self.b.password != Some(password) {
             return Ok(Auth::reject());
         }
+        if self.b.code {
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(russh::MethodSet::from(
+                    &[russh::MethodKind::KeyboardInteractive][..],
+                )),
+                partial_success: true,
+            });
+        }
         self.seen.auths.fetch_add(1, Ordering::SeqCst);
         Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if !self.b.any_key {
+            return Ok(Auth::reject());
+        }
+        self.seen.auths.fetch_add(1, Ordering::SeqCst);
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if !self.b.code || response.is_some() {
+            return Ok(Auth::reject());
+        }
+        Ok(Auth::Partial {
+            name: "".into(),
+            instructions: "".into(),
+            prompts: vec![("Verification code: ".into(), false)].into(),
+        })
     }
 
     async fn channel_open_direct_tcpip(
@@ -145,18 +185,17 @@ impl server::Handler for Mock {
     }
 }
 
-pub(crate) fn host_key() -> PrivateKey {
-    PrivateKey::from_openssh(
-        "-----BEGIN OPENSSH PRIVATE KEY-----
+const PLAIN_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
 QyNTUxOQAAACAhpRvOObRv8tPCotBlhMd3JS17QsB6pLmeTXCnWNFdugAAAJgV8A77FfAO
 +wAAAAtzc2gtZWQyNTUxOQAAACAhpRvOObRv8tPCotBlhMd3JS17QsB6pLmeTXCnWNFdug
 AAAEDOHu5L0+UWR0iDjQOFuLJSa7JndXqvoaVF8WZjpQMDYyGlG845tG/y08Ki0GWEx3cl
 LXtCwHqkuZ5NcKdY0V26AAAAEWhvc3RpbGUtdGVzdC1vbmx5AQIDBA==
 -----END OPENSSH PRIVATE KEY-----
-",
-    )
-    .expect("test key")
+";
+
+pub(crate) fn host_key() -> PrivateKey {
+    PrivateKey::from_openssh(PLAIN_KEY).expect("test key")
 }
 
 async fn server(accept_none: bool) -> (u16, Arc<Seen>) {
@@ -851,7 +890,7 @@ fn a_tab_waiting_behind_a_run_that_cannot_sign_in_is_still_asked() {
 }
 
 fn referenced(f: &Fixture, port: u16) -> Bookmark {
-    crate::ext_connect::tests::enable_pass(&f.store);
+    crate::ext_connect::fakes::enable_pass(&f.store);
     let mut b = f.bookmark(port);
     b.external_refs
         .insert("password".into(), "pass://box".into());
@@ -873,7 +912,7 @@ fn allow(f: &Fixture, id: &str) {
 #[test]
 fn preflight_refuses_an_unapproved_reference_and_looks_nothing_up() {
     let mut f = Fixture::new();
-    let fake = crate::ext_connect::tests::Fake::giving("from-the-manager");
+    let fake = crate::ext_connect::fakes::Fake::giving("from-the-manager");
     f.services = f.services.clone().with_ext_lookup(fake.clone());
     f.know(2222);
     let b = referenced(&f, 2222);
@@ -894,7 +933,7 @@ fn preflight_refuses_an_unapproved_reference_and_looks_nothing_up() {
 fn a_run_uses_the_looked_up_password_once_and_a_reused_connection_looks_nothing_up() {
     on_runtime(async {
         let mut f = Fixture::new();
-        let fake = crate::ext_connect::tests::Fake::giving("from-the-manager");
+        let fake = crate::ext_connect::fakes::Fake::giving("from-the-manager");
         f.services = f.services.clone().with_ext_lookup(fake.clone());
         let (port, seen) = serve(Behaviour {
             password: Some("from-the-manager"),
@@ -941,7 +980,7 @@ fn a_failed_or_refused_lookup_gives_the_reason_and_never_the_saved_password() {
             (Some("wrong-from-manager"), "was refused by the server"),
         ] {
             let mut f = Fixture::new();
-            let fake = Arc::new(crate::ext_connect::tests::Fake {
+            let fake = Arc::new(crate::ext_connect::fakes::Fake {
                 answer,
                 ..Default::default()
             });
@@ -971,7 +1010,7 @@ fn a_failed_or_refused_lookup_gives_the_reason_and_never_the_saved_password() {
 fn waiting_for_a_turn_at_the_manager_does_not_use_up_the_hosts_time() {
     on_runtime(async {
         let mut f = Fixture::new();
-        let fake = crate::ext_connect::tests::Fake::giving("from-the-manager");
+        let fake = crate::ext_connect::fakes::Fake::giving("from-the-manager");
         f.services = f.services.clone().with_ext_lookup(fake.clone());
         let (port, _seen) = serve(Behaviour {
             password: Some("from-the-manager"),
@@ -984,15 +1023,14 @@ fn waiting_for_a_turn_at_the_manager_does_not_use_up_the_hosts_time() {
         let d = f.defaults(StrictHostKeyChecking::Ask);
         let host = f.confirm(&b.id, &d);
         // Other hosts have every turn for longer than this host's time limit.
-        let turns: Vec<_> = (0..4)
-            .filter_map(|_| {
-                f.services.ext_turns().take(
-                    nekoterm_core::ext_secrets::Manager::Pass,
-                    &nekoterm_core::ext_secrets::Cancel::new(),
-                    || {},
-                )
-            })
-            .collect();
+        let mut turns = Vec::new();
+        for _ in 0..4 {
+            let (pass, go) = (
+                nekoterm_core::ext_secrets::Manager::Pass,
+                nekoterm_core::ext_secrets::Cancel::new(),
+            );
+            turns.extend(f.services.ext_turns().take(pass, &go, || {}).await);
+        }
         assert_eq!(turns.len(), 4);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1002,5 +1040,119 @@ fn waiting_for_a_turn_at_the_manager_does_not_use_up_the_hosts_time() {
         assert!(out.command_sent, "{out:?}");
         assert!(!out.timed_out, "{out:?}");
         assert_eq!(fake.count(), 1);
+    });
+}
+
+#[test]
+fn a_lookup_may_take_longer_than_the_host_has() {
+    /// Answers after `.0`.
+    struct Slow(Duration);
+    impl crate::ext_connect::ExtLookup for Slow {
+        fn lookup(
+            &self,
+            _: &Services,
+            _: &str,
+            _: &nekoterm_core::ext_secrets::Cancel,
+        ) -> Result<zeroize::Zeroizing<String>, crate::ext_secrets_bridge::BridgeError> {
+            std::thread::sleep(self.0);
+            Ok(zeroize::Zeroizing::new("from-the-manager".into()))
+        }
+    }
+    on_runtime(async {
+        let mut f = Fixture::new();
+        let slow = Arc::new(Slow(Duration::from_secs(5)));
+        f.services = f.services.clone().with_ext_lookup(slow);
+        let (port, _seen) = serve(Behaviour {
+            password: Some("from-the-manager"),
+            ..Behaviour::default()
+        })
+        .await;
+        f.know(port);
+        let b = referenced(&f, port);
+        allow(&f, &b.id);
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let host = f.confirm(&b.id, &d);
+        let out = run_within(&f, d, host, Some(yes()), Duration::from_secs(3)).await;
+        assert!(out.command_sent && !out.timed_out, "{out:?}");
+    });
+}
+
+/// The server took the manager's password and wants a code too, which nobody is there to give.
+#[test]
+fn a_code_nobody_can_give_is_not_blamed_on_the_accepted_password() {
+    on_runtime(async {
+        for (answer, blamed) in [("right", false), ("wrong", true)] {
+            let mut f = Fixture::new();
+            let fake = crate::ext_connect::fakes::Fake::giving(answer);
+            f.services = f.services.clone().with_ext_lookup(fake.clone());
+            let (port, _seen) = serve(Behaviour {
+                password: Some("right"),
+                code: true,
+                ..Behaviour::default()
+            })
+            .await;
+            f.know(port);
+            let mut b = referenced(&f, port);
+            if let Session::Ssh(s) = &mut b.session {
+                s.auth_order
+                    .push(nekoterm_store::model::AuthMethod::KeyboardInteractive);
+            }
+            let b = f.store.update_bookmark(&b).expect("update");
+            allow(&f, &b.id);
+            let d = f.defaults(StrictHostKeyChecking::Ask);
+            let host = f.confirm(&b.id, &d);
+            let why = run(&f, d, host, Some(yes())).await.error;
+            let why = why.unwrap_or_default();
+            assert_eq!(fake.count(), 1);
+            assert_eq!(why.contains("was refused by the server"), blamed, "{why}");
+            assert!(blamed || why == NEEDS_INPUT, "{why}");
+        }
+    });
+}
+
+/// The jump host's password could not be looked up, its key was enough, and then the host behind
+/// it has another key than the recorded one. Only that is the reason.
+#[test]
+fn an_old_lookup_failure_does_not_hide_a_changed_host_key() {
+    on_runtime(async {
+        let mut f = Fixture::new();
+        let fake = Arc::new(crate::ext_connect::fakes::Fake::default());
+        f.services = f.services.clone().with_ext_lookup(fake.clone());
+        let (via, jump) = serve(Behaviour {
+            password: Some("unknown"),
+            any_key: true,
+            forward: true,
+            ..Behaviour::default()
+        })
+        .await;
+        let (port, _end) = server(true).await;
+        let key = f.known_hosts.with_file_name("id_ed25519");
+        std::fs::write(&key, PLAIN_KEY).expect("key");
+        let mut through = referenced(&f, via);
+        if let Session::Ssh(s) = &mut through.session {
+            s.key_path = Some(key.to_string_lossy().into_owned());
+            s.auth_order
+                .push(nekoterm_store::model::AuthMethod::PublicKey);
+        }
+        let through = f.store.update_bookmark(&through).expect("update");
+        let mut b = f.bookmark(port);
+        if let Session::Ssh(s) = &mut b.session {
+            s.jump_chain = vec![nekoterm_store::model::JumpHost::Bookmark {
+                bookmark_id: through.id.clone(),
+            }];
+        }
+        let b = f.store.update_bookmark(&b).expect("update");
+        f.know(via);
+        let mut known = std::fs::read_to_string(&f.known_hosts).expect("known_hosts");
+        known.push_str(&format!("[127.0.0.1]:{port} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEJsefDYgoil9VuxTRB+9wIObx1nOLtGTaQQQNkQMMQ9\n"));
+        std::fs::write(&f.known_hosts, known).expect("known_hosts");
+        allow(&f, &b.id);
+        let d = f.defaults(StrictHostKeyChecking::Ask);
+        let host = f.confirm(&b.id, &d);
+        let out = run(&f, d, host, Some(yes())).await;
+        assert_eq!(fake.count(), 1, "{out:?}");
+        assert!(jump.auths.load(Ordering::SeqCst) > 0);
+        let why = out.error.unwrap_or_default();
+        assert!(why.ends_with(CHANGED_KEY), "{why}");
     });
 }

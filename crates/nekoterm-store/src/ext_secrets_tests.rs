@@ -438,6 +438,18 @@ fn export_and_import_carry_references_and_never_approvals_or_settings() {
     );
     assert_eq!(c.ext_secret_approval(&b.id, "password").unwrap(), None);
 
+    // One over the length limit is taken in as it is, like any this build cannot use.
+    let long = format!("pass://{}", "a".repeat(100_000));
+    let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    doc["bookmarks"][0]["external_refs"] = json!([["password", long]]);
+    let d = Store::open_in_memory().unwrap();
+    d.import_json(&doc.to_string(), &ImportOptions::default())
+        .unwrap();
+    assert_eq!(
+        d.get_bookmark(&b.id).unwrap().external_refs["password"],
+        long
+    );
+
     // Overwriting with a document that no longer has the reference drops the approval.
     let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
     doc["bookmarks"][0]

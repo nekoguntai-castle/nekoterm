@@ -667,7 +667,7 @@ fn telnet_and_remote_desktop_bookmarks_can_test_their_lookup(cx: &mut TestAppCon
         }),
     ];
     for session in sessions {
-        let fake = crate::ext_connect::tests::Fake::giving("value");
+        let fake = crate::ext_connect::fakes::Fake::giving("value");
         let svc = services("http://127.0.0.1:1").with_ext_lookup(fake.clone());
         let mut b = Bookmark::new("box", session);
         b.external_refs.insert("password".into(), "pass://a".into());

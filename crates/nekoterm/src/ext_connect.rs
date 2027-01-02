@@ -406,6 +406,8 @@ pub fn approve(services: &Services, shown: &[ExtRef]) -> Result<(), String> {
 /// What an attempt says while it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtEvent {
+    /// A lookup begins. Said before anything that can take time; `Done` or `Failed` ends it.
+    Started,
     /// Others are asking the manager: this lookup waits for its turn. `Waiting` or `Failed`
     /// follows.
     Queued(&'static str),
@@ -426,6 +428,17 @@ type Held = Result<Arc<Leased<Secret>>, String>;
 type HeldText = Result<Arc<Leased<Zeroizing<String>>>, String>;
 
 const NOT_RUN: &str = "The lookup could not be run.";
+const LOCKED: &str = "the vault was locked";
+const CANCELLED: &str = "the lookup was cancelled";
+
+/// Run `f` on a blocking thread of the runtime this is called on.
+async fn on_blocking_thread<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|_| Err(NOT_RUN.into()))
+}
 
 /// The lookups of one connection attempt: at most one per reference.
 pub struct Attempt {
@@ -437,10 +450,14 @@ pub struct Attempt {
     cancel: Cancel,
     report: Box<dyn Fn(ExtEvent) + Send + Sync>,
     held: Mutex<HashMap<(String, String), Held>>,
+    /// Held from the look into `held` until the result is there: one lookup at a time.
+    looking: tokio::sync::Mutex<()>,
     /// The questions whose latest answer was the manager's. Only for these does a refusal say
     /// anything about the manager.
     sent: Mutex<HashSet<Use>>,
-    failure: Mutex<Option<String>>,
+    /// Why the latest answer for a question was none or a refused one. Each belongs to its own
+    /// question: the connection may go on and end for another reason.
+    failures: Mutex<HashMap<Use, String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -451,7 +468,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct CancelOnDrop(Option<Cancel>);
 
 impl CancelOnDrop {
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     pub(crate) fn cancel_handle(&self) -> Option<Cancel> {
         self.0.clone()
     }
@@ -486,8 +503,9 @@ impl Attempt {
                 cancel: Cancel::new(),
                 report: Box::new(report),
                 held: Mutex::new(HashMap::new()),
+                looking: tokio::sync::Mutex::new(()),
                 sent: Mutex::new(HashSet::new()),
-                failure: Mutex::new(None),
+                failures: Mutex::new(HashMap::new()),
             })
         })
     }
@@ -504,9 +522,34 @@ impl Attempt {
         CancelOnDrop(Some(self.cancel.clone()))
     }
 
-    /// Why the latest lookup gave nothing, or that the server refused what it gave.
-    pub fn failure(&self) -> Option<String> {
-        lock(&self.failure).clone()
+    /// What a password manager has to do with the connection ending in `e`: why the lookup for the
+    /// login (or proxy, or key) that `e` is about gave nothing, or that the server refused what it
+    /// gave. `None` when `e` is about anything else, such as a changed host key. `target` is the
+    /// target's hop index.
+    pub fn failure_for(&self, e: &SshError, target: usize) -> Option<String> {
+        let (hop, e) = match e {
+            SshError::Jump { hop, source, .. } => (*hop, &**source),
+            e => (target, e),
+        };
+        let uses = match e {
+            SshError::Proxy(_) => vec![Use::ProxyPassword],
+            SshError::AuthFailed { .. } | SshError::Cancelled => {
+                vec![Use::Password(hop), Use::Passphrase(hop)]
+            }
+            SshError::KeyLoad { .. } => vec![Use::Passphrase(hop)],
+            _ => return None,
+        };
+        let failures = lock(&self.failures);
+        uses.iter().find_map(|u| failures.get(u).cloned())
+    }
+
+    fn set_failure(&self, use_: Use, text: String) {
+        lock(&self.failures).insert(use_, text);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn any_failure(&self) -> Option<String> {
+        lock(&self.failures).values().next().cloned()
     }
 
     /// The looked-up secret goes out as the answer for `use_`.
@@ -514,9 +557,17 @@ impl Attempt {
         lock(&self.sent).insert(use_);
     }
 
-    /// Something else (typed by the user) goes out as the answer for `use_`.
-    pub fn note_typed(&self, use_: Use) {
+    /// The server asks something else after the manager's answer for `use_`: from here on a
+    /// refusal is not about that answer.
+    pub fn not_refused(&self, use_: Use) {
         lock(&self.sent).remove(&use_);
+    }
+
+    /// The server took an answer for `use_`, whoever gave it: neither that nor an earlier failed
+    /// lookup for it is why the login fails later.
+    pub fn accepted(&self, use_: Use) {
+        lock(&self.sent).remove(&use_);
+        lock(&self.failures).remove(&use_);
     }
 
     /// The server refused the latest answer for `use_`. Returns the manager if that answer was
@@ -527,7 +578,7 @@ impl Attempt {
         }
         let m = self.refs.get(use_)?.manager_label();
         let text = refused_text(m);
-        *lock(&self.failure) = Some(text.clone());
+        self.set_failure(use_, text.clone());
         (self.report)(ExtEvent::Refused(use_, text));
         Some(m)
     }
@@ -555,115 +606,126 @@ impl Attempt {
         }
     }
 
-    /// The secret for `use_`, looking it up the first time. `None`: no reference for it. BLOCKING.
-    pub fn fetch_blocking(&self, use_: Use) -> Option<Result<Arc<Leased<Secret>>, String>> {
+    /// The secret for `use_`, looking it up the first time. `None`: no reference for it. Runs on
+    /// the tokio runtime; a blocking thread is taken only for the work itself, never for waiting.
+    async fn fetch_lease(self: Arc<Self>, use_: Use) -> Option<Held> {
         let item = self.refs.get(use_)?.clone();
-        let mut held = lock(&self.held);
         let key = (item.owner.clone(), item.slot.clone());
-        if let Some(r) = held.get(&key) {
-            return Some(r.clone());
+        let _looking = self.looking.lock().await;
+        let known = lock(&self.held).get(&key).cloned();
+        if let Some(r) = known {
+            if let Err(text) = &r {
+                self.set_failure(use_, text.clone());
+            }
+            return Some(r);
         }
-        let result = self.look_up(&item).map_err(|why| {
+        (self.report)(ExtEvent::Started);
+        let result = self.look_up(&item).await.map_err(|why| {
             format!(
                 "{} could not give the password: {}.",
                 item.manager_label(),
                 why.trim_end_matches('.')
             )
         });
+        lock(&self.held).insert(key, result.clone());
         match &result {
             Ok(_) => (self.report)(ExtEvent::Done),
             Err(text) => {
-                *lock(&self.failure) = Some(text.clone());
+                self.set_failure(use_, text.clone());
                 (self.report)(ExtEvent::Failed(use_, text.clone()));
             }
         }
-        held.insert(key, result.clone());
         Some(result)
     }
 
-    fn look_up(&self, item: &ExtRef) -> Result<Arc<Leased<Secret>>, String> {
-        const LOCKED: &str = "the vault was locked";
-        const CANCELLED: &str = "the lookup was cancelled";
+    fn live(&self) -> Result<(), String> {
         if !self.token.is_current() {
             return Err(LOCKED.into());
         }
         if self.cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
+        Ok(())
+    }
+
+    /// BLOCKING.
+    fn may_ask(&self, item: &ExtRef, manager: Manager) -> Result<(), String> {
+        if !enabled(&manager_settings(&self.services), manager) {
+            return Err("it is turned off on this computer".to_string());
+        }
+        if !bridge::is_approved(
+            &self.services,
+            &item.owner,
+            &item.slot,
+            &item.reference,
+            &item.dest,
+        ) {
+            return Err(
+                "this entry has not been allowed for this host on this computer".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn look_up(self: &Arc<Self>, item: &ExtRef) -> Held {
+        self.live()?;
         let parsed = ExternalRef::parse(&item.reference).map_err(|e| e.to_string())?;
         let manager = bridge::manager(parsed.provider());
-        let may_ask = || {
-            if !enabled(&manager_settings(&self.services), manager) {
-                return Err("it is turned off on this computer".to_string());
-            }
-            if !bridge::is_approved(
-                &self.services,
-                &item.owner,
-                &item.slot,
-                &item.reference,
-                &item.dest,
-            ) {
-                return Err(
-                    "this entry has not been allowed for this host on this computer".to_string(),
-                );
-            }
-            Ok(())
-        };
-        may_ask()?;
+        let (this, asked) = (self.clone(), item.clone());
+        on_blocking_thread(move || this.may_ask(&asked, manager)).await?;
         let cancel = self.cancel.clone();
+        // Before the wait: locking the vault ends that too.
         let watch = self
             .services
             .store()
             .watch_lock(&self.token, move || cancel.cancel());
         let mut waited = false;
-        let turn = self.services.ext_turns().take(manager, &self.cancel, || {
-            waited = true;
-            (self.report)(ExtEvent::Queued(manager.label()));
-        });
-        if !self.token.is_current() {
-            return Err(LOCKED.into());
-        }
-        let Some(_turn) = turn else {
+        let turn = self
+            .services
+            .ext_turns()
+            .take(manager, &self.cancel, || {
+                waited = true;
+                (self.report)(ExtEvent::Queued(manager.label()));
+            })
+            .await;
+        self.live()?;
+        let Some(turn) = turn else {
             return Err(CANCELLED.into());
         };
-        if waited {
-            // It may have been turned off or changed meanwhile.
-            may_ask()?;
-        }
-        (self.report)(ExtEvent::Waiting(manager.label()));
-        let value =
-            self.services
-                .ext_lookup()
-                .lookup(&self.services, &item.reference, &self.cancel);
-        drop(watch);
-        if !self.token.is_current() {
-            return Err(LOCKED.into());
-        }
-        if self.cancel.is_cancelled() {
-            return Err(CANCELLED.into());
-        }
-        let value = value.map_err(|e| e.to_string())?;
-        let lease = self
-            .services
-            .store()
-            .lease(self.token.clone(), Secret::new(value.as_str()));
-        Ok(lease)
+        let (this, item) = (self.clone(), item.clone());
+        on_blocking_thread(move || {
+            // The turn lives as long as the lookup, also when nobody awaits this any more.
+            let (_turn, _watch) = (turn, watch);
+            if waited {
+                // It may have been turned off or changed meanwhile.
+                this.may_ask(&item, manager)?;
+            }
+            (this.report)(ExtEvent::Waiting(manager.label()));
+            let value =
+                this.services
+                    .ext_lookup()
+                    .lookup(&this.services, &item.reference, &this.cancel);
+            this.live()?;
+            let value = value.map_err(|e| e.to_string())?;
+            Ok(this
+                .services
+                .store()
+                .lease(this.token.clone(), Secret::new(value.as_str())))
+        })
+        .await
     }
 
-    /// [`Attempt::fetch_blocking`] as the text a telnet login or a remote desktop takes, leased
-    /// under the same lock generation. BLOCKING.
-    pub fn fetch_text(&self, use_: Use) -> Option<HeldText> {
-        Some(self.fetch_blocking(use_)?.and_then(|lease| {
-            lease
-                .with(|s| Zeroizing::new(s.expose().to_string()))
-                .map(|v| self.services.store().lease(self.token.clone(), v))
-                .ok_or_else(|| "The vault was locked.".to_string())
-        }))
+    #[cfg(test)]
+    pub(crate) fn fetch_blocking(self: &Arc<Self>, use_: Use) -> Option<Held> {
+        nekoterm_core::ssh::runtime::handle()
+            .expect("runtime")
+            .block_on(self.clone().fetch_lease(use_))
     }
 
-    /// [`Attempt::fetch_text`] on the blocking pool, after `before` there (a check that the host
-    /// answers). Not on gpui's background threads: there are only a few, and a manager can take a
-    /// minute.
+    /// The secret as the text a telnet login or a remote desktop takes, leased under the same lock
+    /// generation, after `before` on a blocking thread (a check that the host answers). May be
+    /// awaited anywhere. Not on gpui's background threads: there are only a few, and a manager can
+    /// take a minute.
     pub async fn fetch_text_after<E: Send + 'static>(
         self: Arc<Self>,
         use_: Use,
@@ -673,14 +735,26 @@ impl Attempt {
         let Ok(handle) = nekoterm_core::ssh::runtime::handle() else {
             return failed();
         };
-        let work = move || before().map(|()| self.fetch_text(use_));
-        handle
-            .spawn_blocking(work)
-            .await
-            .unwrap_or_else(|_| failed())
+        let work = async move {
+            match tokio::task::spawn_blocking(before).await {
+                Ok(checked) => checked?,
+                Err(_) => return Ok(Some(Err(NOT_RUN.to_string()))),
+            }
+            let Some(held) = self.clone().fetch_lease(use_).await else {
+                return Ok(None);
+            };
+            Ok(Some(held.and_then(|lease| {
+                lease
+                    .with(|s| Zeroizing::new(s.expose().to_string()))
+                    .map(|v| self.services.store().lease(self.token.clone(), v))
+                    .ok_or_else(|| "The vault was locked.".to_string())
+            })))
+        };
+        handle.spawn(work).await.unwrap_or_else(|_| failed())
     }
 
-    /// [`Attempt::fetch_blocking`] on the blocking pool. Dropping the future cancels the lookup.
+    /// The secret for the SSH side. May be awaited anywhere; dropping the future cancels the
+    /// lookup.
     pub async fn fetch(self: Arc<Self>, use_: Use) -> Option<Result<Secret, String>> {
         if !self.has(use_) {
             return None;
@@ -689,10 +763,7 @@ impl Attempt {
             return Some(Err(NOT_RUN.into()));
         };
         let dropped = self.canceller();
-        let this = self.clone();
-        let result = handle
-            .spawn_blocking(move || this.fetch_blocking(use_))
-            .await;
+        let result = handle.spawn(self.fetch_lease(use_)).await;
         // The lookup is over: nothing to cancel.
         dropped.disarm();
         Some(match result.ok().flatten() {
@@ -714,5 +785,7 @@ impl std::fmt::Debug for Attempt {
     }
 }
 
-#[cfg(all(test, not(windows)))]
-pub(crate) mod tests;
+#[cfg(test)]
+pub(crate) mod fakes;
+#[cfg(test)]
+mod tests;

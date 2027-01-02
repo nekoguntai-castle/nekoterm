@@ -686,6 +686,36 @@ pub fn bg_in<V: 'static, T: Send + 'static>(
     .detach();
 }
 
+/// Run `f` on a view in the window it is in now (`bound`), after something was awaited: its tab may
+/// have moved to another window meanwhile, and `started_in`, where the wait began, may be closed.
+/// False: the view or every window is gone.
+pub fn in_window_now<V: 'static>(
+    view: &gpui::WeakEntity<V>,
+    started_in: gpui::AnyWindowHandle,
+    bound: impl FnOnce(&V) -> Option<gpui::WindowId>,
+    cx: &mut gpui::AsyncApp,
+    f: impl FnOnce(&mut V, &mut Window, &mut Context<V>),
+) -> bool {
+    let Ok(now) = view.read_with(cx, |v, _| bound(v)) else {
+        return false;
+    };
+    let window = cx.update(|cx| {
+        let open = cx.windows();
+        let find = |id| open.iter().copied().find(|w| w.window_id() == id);
+        now.and_then(find)
+            .or_else(|| find(started_in.window_id()))
+            .or_else(|| crate::window_hub::target_terminal_window(cx))
+    });
+    let Ok(Some(window)) = window else {
+        return false;
+    };
+    window
+        .update(cx, |_, window, cx| {
+            view.update(cx, |v, cx| f(v, window, cx)).is_ok()
+        })
+        .unwrap_or(false)
+}
+
 /// Run blocking `work` with the store (a no-op returning `None` when the store is not
 /// open, which only happens on the error screen).
 pub fn with_store<V: 'static, T: Send + 'static>(

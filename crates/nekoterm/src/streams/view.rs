@@ -775,27 +775,34 @@ impl StreamView {
             return false;
         };
         let cancel = attempt.canceller();
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let started_in = window.window_handle();
+        let task = cx.spawn(async move |this, cx| {
             let found: Result<_, std::convert::Infallible> =
                 attempt.fetch_text_after(Use::Password(0), || Ok(())).await;
             let found = found.unwrap_or_else(|e| match e {});
-            let _ = this.update_in(cx, |v, window, cx| {
-                v.ext_wait = None;
-                match found {
-                    Some(Ok(password)) => v.plan.set_password(Some(password)),
-                    // Nobody is there to type it: the attempt ends with the reason.
-                    Some(Err(why)) if v.plan.external.unattended => {
-                        v.say_lookup(&why, cx);
-                        v.on_end(SessionEnd::Failed(why), cx);
-                        v.cancel_auto_reconnect(cx);
-                        return;
+            crate::app::in_window_now(
+                &this,
+                started_in,
+                |v| v.bound_window,
+                cx,
+                |v, window, cx| {
+                    v.ext_wait = None;
+                    match found {
+                        Some(Ok(password)) => v.plan.set_password(Some(password)),
+                        // Nobody is there to type it: the attempt ends with the reason.
+                        Some(Err(why)) if v.plan.external.unattended => {
+                            v.say_lookup(&why, cx);
+                            v.on_end(SessionEnd::Failed(why), cx);
+                            v.cancel_auto_reconnect(cx);
+                            return;
+                        }
+                        // Without it the session starts and the user types the password.
+                        Some(Err(why)) => v.say_lookup(&why, cx),
+                        None => {}
                     }
-                    // Without it the session starts and the user types the password.
-                    Some(Err(why)) => v.say_lookup(&why, cx),
-                    None => {}
-                }
-                v.dial(window, cx);
-            });
+                    v.dial(window, cx);
+                },
+            );
         });
         self.ext_wait = Some(ExtWait {
             manager,
@@ -3540,7 +3547,7 @@ mod tests {
     #[cfg(not(windows))]
     fn referenced_telnet<'a>(
         cx: &'a mut gpui::TestAppContext,
-        fake: &Arc<crate::ext_connect::tests::Fake>,
+        fake: &Arc<crate::ext_connect::fakes::Fake>,
         unattended: bool,
     ) -> (gpui::Entity<StreamView>, &'a mut gpui::VisualTestContext) {
         let session = nekoterm_store::Session::Telnet(nekoterm_store::model::TelnetSession {
@@ -3551,7 +3558,7 @@ mod tests {
             ),
             ..Default::default()
         });
-        let (services, ready) = crate::ext_connect::tests::approved(fake, session);
+        let (services, ready) = crate::ext_connect::fakes::approved(fake, session);
         let crate::connect::flow::Prepared::Stream(mut plan) = ready else {
             panic!("stream");
         };
@@ -3583,7 +3590,7 @@ mod tests {
     fn an_unattended_telnet_start_ends_with_the_reason_of_a_failed_lookup(
         cx: &mut gpui::TestAppContext,
     ) {
-        let fake = Arc::new(crate::ext_connect::tests::Fake::default());
+        let fake = Arc::new(crate::ext_connect::fakes::Fake::default());
         let (view, cx) = referenced_telnet(cx, &fake, true);
         cx.update(|w, app| view.update(app, |v, cx| v.start(StartKind::Fresh, w, cx)));
         lookup_done(&view, cx);
@@ -3604,8 +3611,8 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         for (fake, named) in [
-            (Arc::new(crate::ext_connect::tests::Fake::default()), false),
-            (crate::ext_connect::tests::Fake::giving("x"), true),
+            (Arc::new(crate::ext_connect::fakes::Fake::default()), false),
+            (crate::ext_connect::fakes::Fake::giving("x"), true),
         ] {
             let (view, cx) = referenced_telnet(cx, &fake, false);
             cx.update(|w, app| view.update(app, |v, cx| v.start(StartKind::Fresh, w, cx)));
@@ -3627,7 +3634,7 @@ mod tests {
     fn a_waiting_telnet_tab_ignores_a_second_reconnect_and_closing_stops_the_lookup(
         cx: &mut gpui::TestAppContext,
     ) {
-        let fake = crate::ext_connect::tests::Fake::giving("x");
+        let fake = crate::ext_connect::fakes::Fake::giving("x");
         let (view, cx) = referenced_telnet(cx, &fake, false);
         let cancel = view.update_in(cx, |v, w, cx| {
             v.start(StartKind::Fresh, w, cx);
@@ -3662,7 +3669,7 @@ mod tests {
     #[cfg(not(windows))]
     #[gpui::test]
     fn cancelling_the_wait_ends_a_telnet_tab_and_nothing_is_dialled(cx: &mut gpui::TestAppContext) {
-        let fake = crate::ext_connect::tests::Fake::giving("x");
+        let fake = crate::ext_connect::fakes::Fake::giving("x");
         let (view, cx) = referenced_telnet(cx, &fake, false);
         cx.update(|w, app| {
             view.update(app, |v, cx| {

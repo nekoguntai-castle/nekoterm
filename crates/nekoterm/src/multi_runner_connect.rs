@@ -419,13 +419,14 @@ async fn open(
             .map(|c| SharedSshLease::unpooled(Arc::new(c))),
     }
     .map_err(|e| {
-        // A lookup that gave nothing (or a refused password) is the reason to show.
+        // A lookup that gave nothing (or a refused password) is the reason to show, if the
+        // connection failed for want of just that.
         if let Some(a) = &lookups {
             a.login_failed(&e, target_hop);
         }
         let why = lookups
             .as_ref()
-            .and_then(|a| a.failure())
+            .and_then(|a| a.failure_for(&e, target_hop))
             .unwrap_or_else(|| explain(&e));
         if why == NEEDS_INPUT && witness.is_stale() {
             LOCKED_REFUSAL.to_string()
@@ -451,12 +452,17 @@ pub async fn connect(
     cancel: Arc<AtomicBool>,
     clock: HostClock,
 ) -> Result<MultiExecLease, SshError> {
-    // The host's time limit stands still while other hosts are at the password manager. Dropping
+    // The host's time limit stands still during a lookup, from before it waits for anything: other
+    // hosts may be at the password manager, and a lookup has its own, longer, time-out. Dropping
     // the connection drops the hold with it.
     let hold = Mutex::new(None);
     let on_lookup = move |e: ExtEvent| {
-        let held = matches!(e, ExtEvent::Queued(_)).then(|| clock.hold());
-        *hold.lock().unwrap_or_else(PoisonError::into_inner) = held;
+        let mut hold = hold.lock().unwrap_or_else(PoisonError::into_inner);
+        match e {
+            ExtEvent::Started => *hold = Some(clock.hold()),
+            ExtEvent::Done | ExtEvent::Failed(..) => *hold = None,
+            ExtEvent::Queued(_) | ExtEvent::Waiting(_) | ExtEvent::Refused(..) => {}
+        }
     };
     match open(&ctx, &id, &cancel, on_lookup).await {
         Ok(lease) => Ok(MultiExecLease::Shared(lease)),

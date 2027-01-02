@@ -130,6 +130,9 @@ impl Prompter for TestPrompter {
             Progress::Authenticating { user, method } => {
                 format!("Authenticating as {user} ({method})")
             }
+            Progress::PartialSuccess { .. } => {
+                "Accepted; the server wants another login method too".to_string()
+            }
             Progress::Banner { hop, .. } => {
                 format!("{} sent a login banner (not shown)", hop.describe())
             }

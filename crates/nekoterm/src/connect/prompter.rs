@@ -500,8 +500,9 @@ impl SavedSecretsPrompter {
         self.external.clone().filter(|e| e.has(use_))
     }
 
-    /// The server asks `hop`'s password question again. If the manager's password was the latest
-    /// answer, it was refused; the save offer and the kept password are about the target's only.
+    /// The server wants something of `hop` again. If the manager's password was the latest answer
+    /// and the server did not say that it took it ([`Progress::PartialSuccess`]), it was refused;
+    /// the save offer and the kept password are about the target's only.
     fn note_refused(&self, attempt: &Attempt, hop: usize, is_target: bool) {
         if let Some(manager) = attempt.refused(Use::Password(hop))
             && is_target
@@ -535,20 +536,13 @@ impl Prompter for SavedSecretsPrompter {
             return Box::pin(async move { Some(s) });
         }
         let sent_here = lock(&self.offered).passwords_by_method.contains(&idx);
-        if req.attempt > 1 && sent_here {
-            match &external {
-                Some(e) => {
-                    self.note_refused(e, idx, is_target);
-                    if e.unattended() {
-                        return Box::pin(async { None });
-                    }
-                }
-                // The password method sent the saved password and asks again: refused; never
-                // offer it again. (Sent as a keyboard-interactive answer and asked for here is a
-                // change of method, possibly a partial success: not taken as a refusal.)
-                None if is_target => lock(&self.capture).saved_password_refused = true,
-                None => {}
-            }
+        if !first && let Some(e) = &external {
+            self.note_refused(e, idx, is_target);
+        } else if req.attempt > 1 && sent_here && is_target && external.is_none() {
+            // The password method sent the saved password and asks again: refused; never
+            // offer it again. (Sent as a keyboard-interactive answer and asked for here is a
+            // change of method, possibly a partial success: not taken as a refusal.)
+            lock(&self.capture).saved_password_refused = true;
         }
         Box::pin(async move {
             if let Some(e) = &external {
@@ -561,9 +555,6 @@ impl Prompter for SavedSecretsPrompter {
                 }
             }
             let ans = self.inner.password(req).await;
-            if let Some(e) = &external {
-                e.note_typed(Use::Password(idx));
-            }
             if is_target
                 && external.is_none()
                 && let Some(a) = ans.as_ref().filter(|a| !a.is_empty())
@@ -701,13 +692,20 @@ impl Prompter for SavedSecretsPrompter {
                     c.kbd_password_rounds = c.kbd_password_rounds.saturating_sub(1);
                 }
             }
-            if password_round && external.as_ref().is_some_and(|e| e.unattended()) {
-                return None;
+            if let Some(e) = &external {
+                // The manager does not answer this one, so its outcome says nothing about it.
+                if lock(&self.offered).passwords_by_method.contains(&idx) {
+                    self.note_refused(e, idx, is_target);
+                } else {
+                    // Sent in this exchange, and the server went on to another question: it may
+                    // well have taken the password.
+                    e.not_refused(Use::Password(idx));
+                }
+                if password_round && e.unattended() {
+                    return None;
+                }
             }
             let ans = self.inner.keyboard_interactive(req).await;
-            if password_round && let Some(e) = &external {
-                e.note_typed(Use::Password(idx));
-            }
             if password_round
                 && external.is_none()
                 && let Some([a]) = ans.as_deref()
@@ -753,6 +751,18 @@ impl Prompter for SavedSecretsPrompter {
     }
 
     fn progress(&self, p: Progress) {
+        if let Progress::PartialSuccess { hop, method } = &p
+            && let Some(e) = &self.external
+        {
+            match method {
+                AuthMethod::Password | AuthMethod::KeyboardInteractive => {
+                    e.accepted(Use::Password(hop.index));
+                }
+                AuthMethod::PublicKey | AuthMethod::Agent => {
+                    e.accepted(Use::Passphrase(hop.index));
+                }
+            }
+        }
         if matches!(p, Progress::Connected) {
             // Logged in: nothing will ask for a saved secret again. Dropping zeroises them.
             lock(&self.saved).release();
@@ -1743,9 +1753,8 @@ mod tests {
     }
 
     /// A prompter for one target whose password is a reference, allowed on this computer.
-    #[cfg(not(windows))]
     fn referenced(
-        fake: &Arc<crate::ext_connect::tests::Fake>,
+        fake: &Arc<crate::ext_connect::fakes::Fake>,
         inner: Arc<Typed>,
         unattended: bool,
     ) -> (SavedSecretsPrompter, SharedCapture) {
@@ -1754,7 +1763,7 @@ mod tests {
             username: "u".into(),
             ..Default::default()
         });
-        let (services, ready) = crate::ext_connect::tests::approved(fake, session);
+        let (services, ready) = crate::ext_connect::fakes::approved(fake, session);
         let crate::connect::flow::Prepared::Ssh { external, .. } = ready else {
             panic!("ssh");
         };
@@ -1763,10 +1772,9 @@ mod tests {
         (p.with_external(attempt), cap)
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn a_referenced_password_is_looked_up_once_or_asked_and_never_offered_for_saving() {
-        use crate::ext_connect::tests::Fake;
+        use crate::ext_connect::fakes::Fake;
         let run = |f: &mut dyn FnMut() -> std::pin::Pin<Box<dyn Future<Output = ()>>>| {
             nekoterm_core::ssh::runtime::handle()
                 .expect("runtime")
@@ -1819,7 +1827,6 @@ mod tests {
         });
     }
 
-    #[cfg(not(windows))]
     fn on_runtime<T>(f: impl Future<Output = T>) -> T {
         nekoterm_core::ssh::runtime::handle()
             .expect("runtime")
@@ -1828,10 +1835,9 @@ mod tests {
 
     /// A password kept for the tab (or anything else in `saved`) never answers for a reference,
     /// and the manager is not blamed for what the user typed.
-    #[cfg(not(windows))]
     #[test]
     fn only_the_managers_own_password_answers_for_it_and_only_that_is_blamed_on_it() {
-        use crate::ext_connect::tests::Fake;
+        use crate::ext_connect::fakes::Fake;
         let typed = |fake: &Arc<Fake>| {
             let inner = Typed::new(Some("typed"));
             let (p, cap) = referenced(fake, inner, false);
@@ -1845,7 +1851,7 @@ mod tests {
             let e = p.external.clone().expect("lookups");
             let failed = nekoterm_core::ssh::SshError::AuthFailed { tried: Vec::new() };
             e.login_failed(&failed, 0);
-            e.failure()
+            e.failure_for(&failed, 0)
         };
         on_runtime(async {
             let fake = Fake::giving("looked-up");
@@ -1888,10 +1894,111 @@ mod tests {
         });
     }
 
-    #[cfg(not(windows))]
+    /// What [`Attempt::failure_for`] says when the login at `hop` of `hops` is turned down now.
+    fn blame(p: &SavedSecretsPrompter, hop: usize, hops: usize) -> Option<String> {
+        use nekoterm_core::ssh::SshError;
+        let e = p.external.clone().expect("lookups");
+        let mut failed = SshError::AuthFailed { tried: Vec::new() };
+        if hop + 1 < hops {
+            failed = SshError::Jump {
+                hop,
+                host: "jump.example".into(),
+                source: Box::new(failed),
+            };
+        }
+        e.login_failed(&failed, hops - 1);
+        e.failure_for(&failed, hops - 1)
+    }
+
+    fn took(p: &SavedSecretsPrompter, index: usize, total: usize, method: AuthMethod) {
+        p.progress(Progress::PartialSuccess {
+            hop: hop(index, total),
+            method,
+        });
+    }
+
+    /// Two steps: the server takes the manager's password, then the code is wrong or not given.
+    #[test]
+    fn a_wrong_or_denied_code_is_not_blamed_on_the_accepted_password() {
+        use crate::ext_connect::fakes::{Fake, chained};
+        let code = || [("Verification code:", false)];
+        on_runtime(async {
+            for typed in [Some("000000"), None] {
+                for unattended in [false, true] {
+                    // The password method, then keyboard-interactive.
+                    let fake = Fake::giving("right");
+                    let (p, _) = referenced(&fake, Typed::new(typed), unattended);
+                    p.password(pw(0, 1, 1)).await;
+                    took(&p, 0, 1, AuthMethod::Password);
+                    p.keyboard_interactive(kbd(0, 1, &code())).await;
+                    assert_eq!(blame(&p, 0, 1), None, "{typed:?} {unattended}");
+
+                    // Both steps within one keyboard-interactive login: the server says nothing
+                    // between them.
+                    let (p, _) = referenced(&fake, Typed::new(typed), unattended);
+                    p.keyboard_interactive(kbd(0, 1, &[("Password:", false)]))
+                        .await
+                        .expect("answer");
+                    p.keyboard_interactive(kbd(0, 1, &code())).await;
+                    assert_eq!(blame(&p, 0, 1), None, "{typed:?} {unattended}");
+
+                    // Keyboard-interactive took it, and the password method wants another one.
+                    let (p, _) = referenced(&fake, Typed::new(typed), unattended);
+                    p.keyboard_interactive(kbd(0, 1, &[("Password:", false)]))
+                        .await
+                        .expect("answer");
+                    took(&p, 0, 1, AuthMethod::KeyboardInteractive);
+                    p.password(pw(0, 1, 1)).await;
+                    assert_eq!(blame(&p, 0, 1), None, "{typed:?} {unattended}");
+
+                    // At a jump host.
+                    let (services, refs) = chained(&fake);
+                    let (p, _) = make(Typed::new(typed), SavedSecrets::none());
+                    let p = p.with_external(Attempt::new(&services, &refs, unattended, |_| {}));
+                    p.password(pw(0, 2, 1)).await;
+                    took(&p, 0, 2, AuthMethod::Password);
+                    p.keyboard_interactive(kbd(0, 2, &code())).await;
+                    assert_eq!(blame(&p, 0, 2), None, "{typed:?} {unattended}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_refused_password_is_blamed_through_every_method() {
+        use crate::ext_connect::fakes::Fake;
+        on_runtime(async {
+            let fake = Fake::giving("wrong");
+            let said = |p: &SavedSecretsPrompter| {
+                blame(p, 0, 1).is_some_and(|t| t.contains("was refused by the server"))
+            };
+            let password = || kbd(0, 1, &[("Password:", false)]);
+            // Keyboard-interactive, and the login ends.
+            let (p, _) = referenced(&fake, Typed::new(Some("typed")), true);
+            p.keyboard_interactive(password()).await.expect("answer");
+            assert!(said(&p));
+            // The same question again.
+            let (p, cap) = referenced(&fake, Typed::new(Some("typed")), false);
+            p.keyboard_interactive(password()).await.expect("answer");
+            p.keyboard_interactive(password()).await.expect("answer");
+            assert!(said(&p) && lock(&cap).saved_password_refused);
+            // Refused by the password method (no word of success), then a code is asked for.
+            let (p, cap) = referenced(&fake, Typed::new(None), false);
+            p.password(pw(0, 1, 1)).await;
+            p.keyboard_interactive(kbd(0, 1, &[("Verification code:", false)]))
+                .await;
+            assert!(said(&p) && lock(&cap).saved_password_refused);
+            // A key was taken: that says nothing about the password.
+            let (p, _) = referenced(&fake, Typed::new(None), true);
+            p.password(pw(0, 1, 1)).await;
+            took(&p, 0, 1, AuthMethod::PublicKey);
+            assert!(said(&p));
+        });
+    }
+
     #[test]
     fn a_refused_jump_host_password_says_nothing_about_the_targets() {
-        use crate::ext_connect::tests::{Fake, chained};
+        use crate::ext_connect::fakes::{Fake, chained};
         let (services, refs) = chained(&Fake::giving("looked-up"));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let events = seen.clone();
@@ -1915,10 +2022,9 @@ mod tests {
         });
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn a_proxy_password_lookup_that_fails_gives_the_reason_instead_of_nothing() {
-        use crate::ext_connect::tests::{Fake, chained};
+        use crate::ext_connect::fakes::{Fake, chained};
         let (services, refs) = chained(&Arc::new(Fake::default()));
         let inner = Typed::new(Some("typed"));
         let mut s = SavedSecrets::none();
