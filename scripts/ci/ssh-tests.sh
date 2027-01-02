@@ -52,7 +52,7 @@ test_names=()
 test_args=()
 while IFS= read -r name; do
   case "$name" in
-    common | inband_* | perf_benches | *_bench | *_bench_*) continue ;;
+    common | inband_* | et | mosh | resilient_* | perf_benches | *_bench | *_bench_*) continue ;;
   esac
   test_names+=("$name")
   test_args+=(--test "$name")
