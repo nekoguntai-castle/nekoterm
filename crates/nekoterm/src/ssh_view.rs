@@ -4966,6 +4966,7 @@ impl SshView {
         ));
         self.build_terminal(opened.connected, cols, rows, cx);
         self.set_state(State::Connecting);
+        self.sync_link_tick(cx);
         cx.emit(SshEvent::WantsFocus);
         cx.emit(SshEvent::TitleChanged);
         cx.notify();
@@ -4996,10 +4997,13 @@ impl SshView {
 
     /// Redraw each second while the status line counts.
     fn sync_link_tick(&mut self, cx: &mut Context<Self>) {
-        let wanted = matches!(self.state, State::Running)
-            && self.link.as_ref().is_some_and(|l| {
+        let wanted = match self.state {
+            State::Running => self.link.as_ref().is_some_and(|l| {
                 crate::resilient::status_line(&l.phase, std::time::Instant::now()).is_some()
-            });
+            }),
+            State::Connecting => self.waits_for_first_mosh_answer(),
+            _ => false,
+        };
         if !wanted {
             self._link_tick = None;
         } else if self._link_tick.is_none() {
@@ -5013,6 +5017,55 @@ impl SshView {
                     }
                 }
             }));
+        }
+    }
+
+    fn waits_for_first_mosh_answer(&self) -> bool {
+        self.link
+            .as_ref()
+            .is_some_and(|l| l.kind == crate::resilient::Kind::Mosh && !l.contact)
+    }
+
+    /// Why a Mosh tab is still waiting, once it has waited long enough to say so.
+    fn unanswered_so_far(&self, now: std::time::Instant) -> Option<Reason> {
+        if !matches!(self.state, State::Connecting) || !self.waits_for_first_mosh_answer() {
+            return None;
+        }
+        let link = self.link.as_ref()?;
+        let LinkPhase::AwaitingFirstContact { since } = link.phase else {
+            return None;
+        };
+        (now.saturating_duration_since(since) >= crate::resilient::NO_ANSWER_AFTER).then(|| {
+            self.no_contact_reason(
+                link,
+                &SessionEnd::Failed("the server never answered".into()),
+            )
+        })
+    }
+
+    fn no_contact_reason(&self, link: &Link, end: &SessionEnd) -> Reason {
+        let ports = self
+            .start
+            .resilient
+            .as_ref()
+            .and_then(|p| p.options.udp_ports)
+            .unwrap_or(nekoterm_store::model::DEFAULT_MOSH_PORTS);
+        crate::resilient::no_contact_reason(
+            link.kind,
+            &self.start.opts.target.host,
+            link.addr,
+            end,
+            ports,
+        )
+    }
+
+    /// Give up the waiting session and start again, as plain SSH or as it was.
+    fn retry_unanswered(&mut self, plain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_connect(cx);
+        if plain {
+            self.connect_plain(window, cx);
+        } else {
+            self.start_new_session(window, cx);
         }
     }
 
@@ -5088,10 +5141,11 @@ impl SshView {
     /// What a tab with a Mosh or ET session shows over its terminal.
     fn link_strips(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let link = self.link.as_ref()?;
-        if !matches!(self.state, State::Running) {
+        let now = std::time::Instant::now();
+        let unanswered = self.unanswered_so_far(now);
+        if unanswered.is_none() && !matches!(self.state, State::Running) {
             return None;
         }
-        let now = std::time::Instant::now();
         let bar = || {
             div()
                 .flex()
@@ -5106,6 +5160,32 @@ impl SshView {
                 .text_size(px(T_BODY))
                 .text_color(hsla(pal.text))
         };
+        if let Some(reason) = unanswered {
+            let mut words = div().flex_1().min_w_0().child(reason.headline());
+            for line in reason.explain() {
+                words = words.child(line);
+            }
+            let button = |id, label, plain: bool| {
+                crate::ui::widgets::button(
+                    id,
+                    label,
+                    crate::ui::widgets::ButtonKind::Secondary,
+                    true,
+                    pal,
+                    cx.listener(move |this, _e, window, cx| {
+                        this.retry_unanswered(plain, window, cx)
+                    }),
+                )
+            };
+            return Some(
+                bar()
+                    .id("link-unanswered")
+                    .child(words)
+                    .child(button("link-try-again", "Try again", false))
+                    .child(button("link-plain-ssh", "Connect with plain SSH", true))
+                    .into_any_element(),
+            );
+        }
         let status = crate::resilient::status_line(&link.phase, now).map(|line| {
             let mut row = bar()
                 .id("link-status")
@@ -5702,19 +5782,7 @@ impl SshView {
         if let Some(l) = self.link.as_ref().filter(|l| !l.contact)
             && end != SessionEnd::ClosedLocally
         {
-            let ports = self
-                .start
-                .resilient
-                .as_ref()
-                .and_then(|p| p.options.udp_ports)
-                .unwrap_or(nekoterm_store::model::DEFAULT_MOSH_PORTS);
-            let reason = crate::resilient::no_contact_reason(
-                l.kind,
-                &self.start.opts.target.host,
-                l.addr,
-                &end,
-                ports,
-            );
+            let reason = self.no_contact_reason(l, &end);
             self.fail_start(reason, cx);
             return;
         }

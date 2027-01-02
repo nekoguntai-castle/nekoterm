@@ -251,6 +251,43 @@ fn an_end_before_any_answer_is_a_failed_start_with_two_ways_on(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_long_wait_for_the_first_answer_is_said_and_can_be_left(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, start(Kind::Mosh));
+    let server = attach(&view, cx, Kind::Mosh, Some("x\r"));
+    assert!(view.read_with(cx, |v, _| v._link_tick.is_some()));
+    assert!(view.read_with(cx, |v, _| v.unanswered_so_far(Instant::now()).is_none()));
+    let late = Instant::now() + Duration::from_secs(11);
+    view.read_with(cx, |v, _| {
+        let why = v.unanswered_so_far(late).expect("said after ten seconds");
+        assert!(why.headline().contains("no answer on UDP"));
+    });
+    view.update_in(cx, |v, window, cx| {
+        v.retry_unanswered(true, window, cx);
+        v.cancel_connect_for_test();
+    });
+    cx.run_until_parked();
+    assert!(server.seen.closed.load(Ordering::SeqCst));
+    assert!(view.read_with(cx, |v, _| v.is_plain_override()));
+    // The client giving up afterwards changes nothing.
+    server.end(CoreEnd::Failed("the server never answered".into()));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.link.is_none() && v.unanswered_so_far(late).is_none());
+    });
+    assert_eq!(server.typed(), "");
+}
+
+#[gpui::test]
+fn a_late_answer_still_starts_the_session(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, start(Kind::Mosh));
+    let server = attach(&view, cx, Kind::Mosh, None);
+    let late = Instant::now() + Duration::from_secs(11);
+    server.link(LinkPhase::Connected);
+    until(&view, cx, "running", running);
+    assert!(view.read_with(cx, |v, _| v.unanswered_so_far(late).is_none()));
+}
+
+#[gpui::test]
 fn a_lost_link_is_said_and_the_session_stays(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, start(Kind::Mosh));
     let server = attach(&view, cx, Kind::Mosh, None);

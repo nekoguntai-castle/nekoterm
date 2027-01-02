@@ -26,6 +26,10 @@ pub const NEEDS_NEWER: &str = "This bookmark needs a newer NekoTerm.";
 /// network).
 pub const OFFER_NEW_SESSION_AFTER: Duration = Duration::from_secs(60);
 
+/// How long a Mosh tab waits for a first answer before it says a firewall may be in the way. The client keeps
+/// trying, so the session still starts when the answer comes late.
+pub const NO_ANSWER_AFTER: Duration = Duration::from_secs(10);
+
 /// How often an Eternal Terminal connection that is quiet is checked.
 const ET_KEEPALIVE: Duration = Duration::from_secs(5);
 
@@ -306,14 +310,18 @@ pub fn no_contact_reason(
 ) -> Reason {
     use crate::session::SessionEnd;
     use nekoterm_core::stream::Fault;
-    let unanswered = matches!(
-        end,
-        SessionEnd::Faulted {
-            fault: Fault::TimedOut | Fault::Refused | Fault::NetworkUnreachable,
-            ..
-        }
-    );
+    // The Mosh client gives up with a plain failure: before an answer, it has no other reason to fail.
+    let unanswered = match end {
+        SessionEnd::Faulted { fault, .. } => matches!(
+            fault,
+            Fault::TimedOut | Fault::Refused | Fault::NetworkUnreachable
+        ),
+        SessionEnd::Failed(_) => kind == Kind::Mosh,
+        _ => false,
+    };
     let detail = match end {
+        // Our own words, not the server's.
+        _ if unanswered => None,
         SessionEnd::Failed(why) | SessionEnd::Lost(why) => Some(why.clone()),
         SessionEnd::Faulted { why, .. } => Some(why.clone()),
         _ => None,
@@ -448,6 +456,10 @@ mod tests {
             "Logged in over SSH, but no answer on UDP box:60001."
         );
         assert_eq!(r.explain(), ["A firewall may block UDP ports 60000–61000."]);
+        let gave_up = SessionEnd::Failed("the server never answered".into());
+        let r = no_contact_reason(Kind::Mosh, "box", addr, &gave_up, (60000, 61000));
+        assert!(r.headline().contains("no answer on UDP"));
+        assert_eq!(r.shown().detail, None);
         let other = SessionEnd::Failed("the key was not accepted".into());
         let r = no_contact_reason(Kind::Et, "box", addr, &other, (60000, 61000));
         assert_eq!(r.headline(), "The Eternal Terminal session did not start.");
