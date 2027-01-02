@@ -332,6 +332,9 @@ impl<S: RemoteScreen, C: Chunk> Machine<S, C> {
         if !self.open() {
             return;
         }
+        // The emulator was resized with it, so what it shows is no longer known.
+        self.screen.redraw();
+        self.dirty = true;
         let (cols, rows) = clamp_size(cols, rows);
         let sent = self.end_of_last();
         // A size that was never sent is replaced: only the last one matters.

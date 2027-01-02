@@ -25,6 +25,7 @@ struct Latest {
     output: Vec<u8>,
     thrown: u64,
     refuse: bool,
+    redraws: u32,
 }
 
 impl RemoteScreen for Latest {
@@ -50,6 +51,9 @@ impl RemoteScreen for Latest {
     }
     fn echo_ack(&self) -> u64 {
         0
+    }
+    fn redraw(&mut self) {
+        self.redraws += 1;
     }
     fn take_output(&mut self) -> Option<Bytes> {
         (!self.output.is_empty()).then(|| std::mem::take(&mut self.output).into())
@@ -517,6 +521,15 @@ fn the_size_is_clamped_and_only_the_last_one_waits() {
         s.server.input()[3..],
         [Unit::Size(90, 30), Unit::Size(91, 31)]
     );
+}
+
+#[test]
+fn a_new_size_asks_the_screen_to_draw_everything_again() {
+    let mut s = Sim::connected();
+    s.m.take_output();
+    s.step(Event::Resize(100, 40));
+    assert_eq!(s.m.screen.redraws, 1);
+    assert!(s.m.has_output());
 }
 
 #[test]

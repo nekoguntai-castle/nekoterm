@@ -4146,6 +4146,7 @@ name = "nekoterm-core"
 version = "0.2.3-rc.1"
 dependencies = [
  "aes 0.9.4",
+ "alacritty_terminal",
  "base64 0.23.1",
  "blake2",
  "bytes",

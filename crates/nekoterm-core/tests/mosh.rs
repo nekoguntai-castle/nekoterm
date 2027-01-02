@@ -1,8 +1,8 @@
 //! The Mosh client against a real `mosh-server` (tests/fixture/resilient-fixture.sh), through a relay that does to the
 //! datagrams what a bad network does. A missing fixture fails the test unless `NEKOTERM_RESILIENT_TESTS=skip`.
 //!
-//! The screen here is the latest-only one, which hands on the server's own screen changes: a test can search them for
-//! text. What the server's program received is read from a file in the container.
+//! Tests search what the session writes to the emulator for text; the screen writes only what changed, so they look for
+//! text that appears in one change. What the server's program received is read from a file in the container.
 #![cfg(all(feature = "resilient", unix))]
 
 #[path = "resilient_common/relay.rs"]
@@ -11,8 +11,7 @@ mod stream_common;
 
 use base64::Engine;
 use bytes::Bytes;
-use nekoterm_core::resilient::mosh::connect_latest_only;
-use nekoterm_core::resilient::{LinkPhase, MoshOptions, SessionKey, link_phase};
+use nekoterm_core::resilient::{LinkPhase, MoshOptions, SessionKey, connect_mosh, link_phase};
 use nekoterm_core::stream::{ByteSession, SessionEnd, SessionState};
 use relay::{Faults, UdpRelay, Way};
 use std::collections::HashMap;
@@ -143,8 +142,9 @@ impl Session {
     /// A server that runs `script`, reached through a relay with these faults.
     fn start(f: &Fixture, script: &str, faults: Faults) -> Session {
         let (port, key) = f.server(script);
-        let relay = UdpRelay::start(([127, 0, 0, 1], port).into(), u64::from(port), faults).unwrap();
-        let (s, rx) = connect_latest_only(MoshOptions {
+        let relay =
+            UdpRelay::start(([127, 0, 0, 1], port).into(), u64::from(port), faults).unwrap();
+        let (s, rx) = connect_mosh(MoshOptions {
             addr: relay.addr(),
             key,
             cols: 80,
@@ -227,9 +227,7 @@ fn a_megabyte_paste_arrives_whole() {
         format!("stty raw -echo; echo READY; head -c 1048576 > /tmp/{file}; echo DONE; sleep 30");
     let mut s = Session::start(f, &script, Faults::default());
     s.see("READY");
-    let text: String = (0..1_048_576 / 16)
-        .map(|i| format!("{i:015}\n"))
-        .collect();
+    let text: String = (0..1_048_576 / 16).map(|i| format!("{i:015}\n")).collect();
     let t = Instant::now();
     s.write(text.clone());
     s.see("DONE");
@@ -249,7 +247,11 @@ fn a_megabyte_paste_arrives_whole() {
 #[test]
 fn a_new_size_reaches_the_program() {
     let f = fixture!();
-    let mut s = Session::start(f, "stty size; read x; stty size; sleep 30", Faults::default());
+    let mut s = Session::start(
+        f,
+        "stty size; read x; stty size; sleep 30",
+        Faults::default(),
+    );
     s.see("24 80");
     s.s.resize(111, 37).unwrap();
     std::thread::sleep(Duration::from_millis(300));
@@ -376,7 +378,7 @@ fn closing_leaves_no_server_behind() {
 fn a_wrong_key_gets_nowhere() {
     let f = fixture!();
     let (port, _right) = f.server("echo SECRET; sleep 20");
-    let (s, rx) = connect_latest_only(MoshOptions {
+    let (s, rx) = connect_mosh(MoshOptions {
         addr: ([127, 0, 0, 1], port).into(),
         key: SessionKey::new([7; 16]),
         cols: 80,
