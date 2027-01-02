@@ -4,16 +4,23 @@
 # If a branch edits any fixture Dockerfile/entrypoint/source file, that fixture automatically
 # falls back to building from the local tree.
 #
+# With --verify-pull: also performs best-effort `docker login` (when GITHUB_TOKEN is set) and
+# verifies each matched digest-pinned image is present locally or pullable via `docker pull`
+# before emitting its env var. If pulling fails (e.g. missing registry auth on a fork or runner),
+# that fixture cleanly falls back to local `docker build` instead of failing the job.
+#
 # Usage:
-#   CI_REGISTRY=nexus.tabineko.dev scripts/ci/prebaked-fixture-env.sh [--print]
+#   CI_REGISTRY=nexus.tabineko.dev scripts/ci/prebaked-fixture-env.sh [--print] [--verify-pull]
 set -euo pipefail
 
 ROOT=${PREBAKED_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
 print_mode=0
+verify_pull=0
 for arg in "$@"; do
   case "$arg" in
     --print) print_mode=1 ;;
-    *) echo "usage: $0 [--print]" >&2; exit 2 ;;
+    --verify-pull) verify_pull=1 ;;
+    *) echo "usage: $0 [--print] [--verify-pull]" >&2; exit 2 ;;
   esac
 done
 
@@ -21,6 +28,21 @@ REG=${CI_REGISTRY:-}
 if [ -z "$REG" ]; then
   echo "prebaked-fixture-env: CI_REGISTRY unset; fixtures will build locally" >&2
   exit 0
+fi
+
+pull_aborted=0
+if [ "$verify_pull" -eq 1 ]; then
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "prebaked-fixture-env: docker CLI not found; fixtures will build locally" >&2
+    exit 0
+  fi
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    if printf '%s' "$GITHUB_TOKEN" | docker login "$REG" -u "${GITHUB_ACTOR:-actions}" --password-stdin >/dev/null 2>&1; then
+      echo "prebaked-fixture-env: authenticated docker CLI to $REG" >&2
+    else
+      echo "prebaked-fixture-env: docker login to $REG did not succeed; will check cached/anonymous pull" >&2
+    fi
+  fi
 fi
 
 emit() {
@@ -41,14 +63,28 @@ check_and_emit() {
   for f in "$@"; do
     [ -f "$dir/$f" ] || return 0
   done
-  local got_sha
+  local got_sha full_ref
   got_sha=$( (cd "$dir" && sha256sum "$@") | sha256sum | cut -d' ' -f1 )
-  if [ "$got_sha" = "$want_sha" ]; then
-    emit "$env_var" "$REG/nekoguntai-castle/$image_ref"
-    echo "prebaked-fixture-env: $label context matches ($want_sha) -> using pre-baked image" >&2
-  else
+  if [ "$got_sha" != "$want_sha" ]; then
     echo "prebaked-fixture-env: $label context changed ($got_sha != $want_sha) -> will build locally" >&2
+    return 0
   fi
+  full_ref="$REG/nekoguntai-castle/$image_ref"
+  if [ "$verify_pull" -eq 1 ]; then
+    if [ "$pull_aborted" -eq 1 ]; then
+      echo "prebaked-fixture-env: $label skipped pull (registry unreachable/unauthorized) -> will build locally" >&2
+      return 0
+    fi
+    if ! docker image inspect "$full_ref" >/dev/null 2>&1; then
+      if ! docker pull -q "$full_ref" >/dev/null 2>&1; then
+        echo "prebaked-fixture-env: $label pull failed for $full_ref -> falling back to local build" >&2
+        pull_aborted=1
+        return 0
+      fi
+    fi
+  fi
+  emit "$env_var" "$full_ref"
+  echo "prebaked-fixture-env: $label context matches ($want_sha) -> using pre-baked image" >&2
 }
 
 check_and_emit sshd NEKOTERM_FIXTURE_IMAGE \

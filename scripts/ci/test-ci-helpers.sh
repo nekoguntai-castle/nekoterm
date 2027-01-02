@@ -56,6 +56,37 @@ check "prebaked-fixture-env: unchanged sshd fixture still emitted" "1" "$(grep -
 check "prebaked-fixture-env: unchanged inband fixture still emitted" "1" "$(grep -c '^NEKOTERM_INBAND_IMAGE=' "$env_file2" || true)"
 check "prebaked-fixture-env: unchanged resilient fixture still emitted" "1" "$(grep -c '^NEKOTERM_RESILIENT_IMAGE=' "$env_file2" || true)"
 
+# --verify-pull falls back cleanly when docker pull is unauthorized (exits 0, emits nothing).
+mkdir -p "$TMP/bin-unauth" "$TMP/bin-ok"
+cat > "$TMP/bin-unauth/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  login) exit 1 ;;
+  image) exit 1 ;;
+  pull) echo "unauthorized" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+cat > "$TMP/bin-ok/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  login) exit 0 ;;
+  image) exit 1 ;;
+  pull) exit 0 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$TMP/bin-unauth/docker" "$TMP/bin-ok/docker"
+env_unauth="$TMP/github_env_unauth"
+env_ok="$TMP/github_env_ok"
+: > "$env_unauth"; : > "$env_ok"
+PATH="$TMP/bin-unauth:$PATH" CI_REGISTRY="nexus.tabineko.dev" GITHUB_TOKEN="tok" GITHUB_ACTOR="bot" GITHUB_ENV="$env_unauth" \
+  bash "$ROOT/scripts/ci/prebaked-fixture-env.sh" --verify-pull 2>/dev/null
+check "prebaked-fixture-env --verify-pull: unauthorized pull exits 0 and emits nothing" "0" "$(wc -l < "$env_unauth" | tr -d ' ')"
+PATH="$TMP/bin-ok:$PATH" CI_REGISTRY="nexus.tabineko.dev" GITHUB_TOKEN="tok" GITHUB_ACTOR="bot" GITHUB_ENV="$env_ok" \
+  bash "$ROOT/scripts/ci/prebaked-fixture-env.sh" --verify-pull 2>/dev/null
+check "prebaked-fixture-env --verify-pull: authorized pull emits all 4 fixtures" "4" "$(wc -l < "$env_ok" | tr -d ' ')"
+
 # --- 2. check-no-doctests.sh ---
 bash "$ROOT/scripts/ci/check-no-doctests.sh" >/dev/null
 check "check-no-doctests: passes on workspace" "0" "$?"

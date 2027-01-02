@@ -787,7 +787,9 @@ jobs:
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
         env:
           CI_REGISTRY: ${{ vars.CI_REGISTRY }}
-        run: bash scripts/ci/prebaked-fixture-env.sh
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: bash scripts/ci/prebaked-fixture-env.sh --verify-pull
 
       # Build nekoterm-core once with the unified feature set shared with `build` (reusing WebDAV
       # sccache objects) and save binary paths so ssh-tests.sh, telnet-tests.sh and inband-tests.sh
@@ -999,7 +1001,9 @@ jobs:
         if: steps.gate.outputs.run == 'true' && matrix.fixtures == '1'
         env:
           CI_REGISTRY: ${{ vars.CI_REGISTRY }}
-        run: bash scripts/ci/prebaked-fixture-env.sh
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: bash scripts/ci/prebaked-fixture-env.sh --verify-pull
 
       - name: Check the script list
         if: steps.gate.outputs.run == 'true'
