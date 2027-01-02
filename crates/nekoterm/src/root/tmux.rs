@@ -1828,9 +1828,13 @@ impl Root {
     }
 
     /// Why `tab_id` may not move to another window (`tab_move`): a tmux tab stays with its
-    /// gateway, and a tab hosting a gateway stays until tmux is detached.
+    /// gateway, and a tab hosting a gateway stays until tmux is detached. No tab moves between two
+    /// questions about password manager entries, when no dialog is open to prevent it.
     pub(crate) fn tab_move_refusal(&self, tab_id: u64) -> Option<crate::tab_move::Refused> {
-        crate::tab_move::refusal(self.tab_tmux(tab_id))
+        crate::tab_move::refusal(self.tab_tmux(tab_id)).or_else(|| {
+            self.ext_asks_busy()
+                .then_some(crate::tab_move::Refused::ConnectsWaiting)
+        })
     }
 
     /// What tab `tab_id` is to tmux: the one classification both move rules use.

@@ -44,6 +44,9 @@ pub enum Refused {
     /// A docked Server view would come along with a question open, and the receiving window has
     /// its own for that host.
     DockAsking,
+    /// Connects that wait for their turn to ask about password manager entries may be for panes
+    /// of this tab, and would not find them in the other window.
+    ConnectsWaiting,
 }
 
 impl Refused {
@@ -73,6 +76,9 @@ impl Refused {
             Refused::DockAsking => "Answer the question in this host's Server view first: the \
                                     other window has its own Server view for it"
                 .into(),
+            Refused::ConnectsWaiting => {
+                "Connections are still being prepared in this window. Try again in a moment.".into()
+            }
         }
     }
 }

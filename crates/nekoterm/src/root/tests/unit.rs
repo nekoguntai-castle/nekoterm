@@ -3822,6 +3822,11 @@ fn a_tab_stays_in_its_window_while_a_question_for_it_waits(cx: &mut gpui::TestAp
             let i = r.ws.tab_index_of(old).expect("tab");
             let id = r.ws.tabs[i].id;
             assert!(r.detach_tab_for_transfer(id, w, cx).is_none());
+            // Said, not only refused.
+            assert_eq!(
+                r.tab_move_refusal(id),
+                Some(crate::tab_move::Refused::ConnectsWaiting)
+            );
         })
     });
     let (id, text, _) = entry_question(&root, cx).expect("the second question");

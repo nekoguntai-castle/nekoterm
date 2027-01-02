@@ -9536,11 +9536,6 @@ impl Root {
         {
             return None;
         }
-        // Between two questions about password manager entries no dialog is open, and connects for
-        // panes of this tab may be waiting here. They would not find them in the other window.
-        if self.ext_ask_step != ExtAskStep::Idle {
-            return None;
-        }
         let old_idx = self.ws.tab_index_by_id(tab_id)?;
         let old_active = self.ws.active;
         // The tab to show when this one is shown now and leaves: its neighbour in the main row (or
