@@ -2357,7 +2357,23 @@ impl Root {
                     self.connect_bookmark(bm, Dest::Files(Placement::NewTab), window, cx);
                 }
             }
-            Pane::Ssh(_) | Pane::Stream(_) if !private && !edited => {
+            Pane::Ssh(v) if !private && !edited => {
+                if let Some(bm) = bookmark_id {
+                    let dest = if v.read(cx).is_plain_override() {
+                        Dest::NewTabPlain
+                    } else {
+                        Dest::NewTab
+                    };
+                    self.connect_bookmark(bm, dest, window, cx);
+                } else if let Some(qt) = quick_text {
+                    let kind = v.read(cx).wanted_kind();
+                    if let Err(r) = self.connect_quick_text_as(&qt, false, kind, false, window, cx)
+                    {
+                        self.toast(ToastLevel::Warning, r.message, cx);
+                    }
+                }
+            }
+            Pane::Stream(_) if !private && !edited => {
                 if let Some(bm) = bookmark_id {
                     self.connect_bookmark(bm, Dest::NewTab, window, cx);
                 } else if let Some(qt) = quick_text

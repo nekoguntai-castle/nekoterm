@@ -451,3 +451,63 @@ fn dropping_files_on_a_live_resilient_tab_pastes_or_opens_plain_ssh_files_dock(
         assert!(files_start.reuse_lease.is_none());
     });
 }
+
+#[gpui::test]
+fn duplicating_resilient_and_plain_override_tabs_preserves_transport_and_log_kind(
+    cx: &mut TestAppContext,
+) {
+    let store = Store::open_in_memory().expect("store");
+    let mut mosh_bm = Bookmark::ssh("Mosh Box", "192.0.2.9", "tester");
+    if let StoredSession::Ssh(s) = &mut mosh_bm.session {
+        s.transport = SshTransport::Mosh;
+    }
+    let mosh_bm = store.create_bookmark(mosh_bm).expect("save bookmark");
+
+    cx.update(|app| init_for_test(store.clone(), app));
+    let w = cx
+        .update(|app| open_new_window(Vec::new(), app))
+        .expect("window");
+    cx.run_until_parked();
+
+    // Quick-connect Mosh tab: duplicating must open another Mosh tab, not plain SSH.
+    let (qt_tab, qt_pane, _qt_view, _qt_srv) = make_resilient_tab(w, Kind::Mosh, None, false, cx);
+    let _ = w.update(cx, |r, window, cx| {
+        if let Some(ps) = r.ws.pane_mut(qt_pane) {
+            ps.quick_text = Some("tester@192.0.2.9".into());
+        }
+        let idx = r
+            .tab_ids_for_test()
+            .iter()
+            .position(|&id| id == qt_tab)
+            .expect("qt tab");
+        r.duplicate_tab(idx, window, cx);
+        let new_tab = *r.tab_ids_for_test().last().expect("duplicated tab");
+        let new_pane = r.tab_pane_ids_for_test(new_tab)[0];
+        let ps = r.ws.pane(new_pane).expect("new pane");
+        assert_eq!(ps.log.kind, "mosh");
+        let Pane::Ssh(v) = &ps.view else {
+            panic!("expected ssh pane");
+        };
+        assert_eq!(v.read(cx).wanted_kind(), Some(Kind::Mosh));
+        v.update(cx, |v, _| v.cancel_connect_for_test());
+    });
+
+    // Opening a Mosh bookmark as Dest::NewTabPlain ("Open forwards over SSH" / plain duplicate)
+    // must record log.kind == "ssh" and clear resilient immediately.
+    let _ = w.update(cx, |r, window, cx| {
+        r.connect_bookmark(mosh_bm.id.clone(), Dest::NewTabPlain, window, cx);
+    });
+    cx.run_until_parked();
+    let _ = w.update(cx, |r, _window, cx| {
+        let plain_tab = *r.tab_ids_for_test().last().expect("plain tab");
+        let plain_pane = r.tab_pane_ids_for_test(plain_tab)[0];
+        let ps = r.ws.pane(plain_pane).expect("plain pane");
+        assert_eq!(ps.log.kind, "ssh", "Dest::NewTabPlain must log as ssh");
+        let Pane::Ssh(v) = &ps.view else {
+            panic!("expected ssh pane");
+        };
+        assert!(v.read(cx).is_plain_override());
+        assert_eq!(v.read(cx).wanted_kind(), None);
+        v.update(cx, |v, _| v.cancel_connect_for_test());
+    });
+}

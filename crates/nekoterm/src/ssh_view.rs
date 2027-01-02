@@ -1289,8 +1289,10 @@ pub struct SshView {
     ssh_conn: Option<LiveConn>,
     /// The Mosh or Eternal Terminal session of the current attempt. Reset by `start_connect`.
     link: Option<Link>,
-    /// "Connect with plain SSH" was chosen: holds for every later attempt of this tab.
+    /// "Connect with plain SSH" was chosen and committed on a restart: holds for every later attempt.
     plain_override: bool,
+    /// "Connect with plain SSH" was requested; only committed once the restart enters `start_connect`.
+    pending_plain_override: bool,
     /// The bookmark's forwards were not started: the notice offers a plain SSH tab for them.
     forwards_offer: bool,
     /// Redraws the status line while the link is gone, for its count of seconds.
@@ -2056,6 +2058,7 @@ impl SshView {
             ssh_conn: Some(LiveConn::with_conn(conn)),
             link: None,
             plain_override: false,
+            pending_plain_override: false,
             forwards_offer: false,
             _link_tick: None,
             dropped_conn: None,
@@ -2159,6 +2162,7 @@ impl SshView {
             ssh_conn: None,
             link: None,
             plain_override: false,
+            pending_plain_override: false,
             forwards_offer: false,
             _link_tick: None,
             dropped_conn: None,
@@ -2254,6 +2258,7 @@ impl SshView {
             ssh_conn: None,
             link: None,
             plain_override: false,
+            pending_plain_override: false,
             forwards_offer: false,
             _link_tick: None,
             dropped_conn: None,
@@ -2424,6 +2429,7 @@ impl SshView {
             ssh_conn: None,
             link: None,
             plain_override: false,
+            pending_plain_override: false,
             forwards_offer: false,
             _link_tick: None,
             dropped_conn: None,
@@ -2575,6 +2581,7 @@ impl SshView {
             ssh_conn: None,
             link: None,
             plain_override: false,
+            pending_plain_override: false,
             forwards_offer: false,
             _link_tick: None,
             dropped_conn: None,
@@ -2825,6 +2832,7 @@ impl SshView {
     /// settles it through `abort_auto_reconnect`. Known gap, listed in the tracker: a bookmark
     /// that changed type ends a manual reconnect without telling the pane.
     pub fn on_manual_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.pending_plain_override = false;
         self.auto_reconnect.on_manual_reconnect();
         self._auto_reconnect_task = None;
         cx.notify();
@@ -3016,6 +3024,11 @@ impl SshView {
     /// This tab was made plain SSH although its bookmark names another transport: a split of it is too.
     pub fn is_plain_override(&self) -> bool {
         self.plain_override || self.start.plain
+    }
+
+    /// True if this pane has committed or is currently requesting a plain-SSH reconnect.
+    pub fn wants_plain_reconnect(&self) -> bool {
+        self.plain_override || self.pending_plain_override || self.start.plain
     }
 
     /// True if this pane is running an explicitly independent connection that must not pool or
@@ -3889,7 +3902,9 @@ impl SshView {
         self.link = None;
         self.forwards_offer = false;
         self._link_tick = None;
-        self.plain_override |= self.start.plain;
+        if std::mem::take(&mut self.pending_plain_override) || self.start.plain {
+            self.plain_override = true;
+        }
         if self.plain_override {
             self.start.resilient = None;
         }
@@ -4983,7 +4998,13 @@ impl SshView {
         });
         let opts = &self.start.opts;
         if (!opts.jumps.is_empty() || opts.proxy.is_some())
-            && plan.options.session_address.is_none()
+            && plan
+                .options
+                .session_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .is_none()
         {
             let n = crate::resilient::jump_notice(plan.kind, &opts.target.host);
             if let Some(n) = crate::ui::display::push_notice(&mut self.notices, &n) {
@@ -5106,6 +5127,7 @@ impl SshView {
         }
         self.term = None;
         self._term_sub = None;
+        self.link = None;
         self.ext_line = None;
         self.pending_kept_pw = None;
         self._link_tick = None;
@@ -5151,15 +5173,16 @@ impl SshView {
         }
     }
 
-    /// "Connect with plain SSH" on the banner of a session that did not start: this tab stays plain SSH.
+    /// "Connect with plain SSH" on the banner of a session that did not start: this tab stays plain SSH
+    /// once the reconnect actually starts (a cancelled unlock dialog leaves the banner and transport intact).
     fn connect_plain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.down() {
             return;
         }
-        self.plain_override = true;
-        self.start.resilient = None;
+        self.on_manual_reconnect(cx);
+        self.pending_plain_override = true;
         self.down_state.answer_banner(self.down());
-        self.request_reconnect(window, cx);
+        self.trigger_reconnect(false, window, cx);
     }
 
     /// "Start a new session" on the status line: the old one is closed when the new attempt starts.

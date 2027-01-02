@@ -573,3 +573,29 @@ fn kept_states_are_limited_and_the_oldest_and_newest_stay() {
     assert_eq!(s.kept.len(), MAX_FRAMES);
     assert!(s.kept.contains_key(&0) && s.kept.contains_key(&99));
 }
+
+#[test]
+fn repeated_identical_osc52_emits_each_time_and_extra_combining_memory_is_counted() {
+    let mut s = Screen::new(20, 3);
+    assert!(s.apply(0, 1, &output(b"\x1b]52;c;?\x07")));
+    let first = String::from_utf8_lossy(&s.take_output().unwrap()).into_owned();
+    assert!(first.contains("\x1b]52;c;?\x07"), "{first:?}");
+
+    // A second identical OSC 52 query on a newer base must still emit (not be suppressed).
+    assert!(s.apply(1, 2, &output(b"\x1b]52;c;?\x07")));
+    let second = String::from_utf8_lossy(&s.take_output().unwrap()).into_owned();
+    assert!(second.contains("\x1b]52;c;?\x07"), "{second:?}");
+
+    // A diff from an older base (before state 2) repeating the same OSC 52 must NOT emit twice.
+    assert!(s.apply(1, 3, &output(b"\x1b]52;c;?\x07")));
+    assert!(s.take_output().is_none());
+
+    // Combining characters allocate `Cell::extra`, which `memory()` must account for.
+    let base_mem = s.memory();
+    let combined = format!("a{}", "\u{301}".repeat(MAX_COMBINING));
+    assert!(s.apply(3, 4, &output(combined.as_bytes())));
+    assert!(
+        s.memory() > base_mem,
+        "Cell::extra heap allocations must be counted in Screen::memory()"
+    );
+}

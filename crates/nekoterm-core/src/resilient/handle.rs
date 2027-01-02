@@ -10,6 +10,7 @@ use std::any::Any;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, watch};
 
@@ -40,6 +41,7 @@ pub(crate) struct Port {
     pub size: watch::Receiver<(u16, u16)>,
     close: watch::Receiver<bool>,
     phase: watch::Sender<LinkPhase>,
+    connected: AtomicBool,
     room: Arc<Semaphore>,
     /// Output. Reserve room before taking the next piece of work, so that a slow view slows the session down.
     pub out: mpsc::Sender<SessionEvent>,
@@ -69,6 +71,7 @@ pub(crate) fn pair(kind: SessionKind, cols: u16, rows: u16) -> (SessionPair, Por
         size: size_rx,
         close: close_rx,
         phase: phase_tx,
+        connected: AtomicBool::new(false),
         room,
         out,
     };
@@ -102,8 +105,7 @@ impl Port {
         if before == phase {
             return;
         }
-        let first = matches!(before, LinkPhase::AwaitingFirstContact { .. })
-            && phase == LinkPhase::Connected;
+        let first = phase == LinkPhase::Connected && !self.connected.swap(true, Ordering::AcqRel);
         if first {
             self.emit(StateChange::Connected).await;
         }
@@ -179,6 +181,9 @@ impl ByteSession for ResilientSession {
         if !self.running() {
             return Err(TryWriteError::Closed);
         }
+        if data.is_empty() {
+            return Ok(());
+        }
         match self.room.clone().try_acquire_many_owned(Self::cost(&data)) {
             Ok(room) => match self.queue(data, room) {
                 true => Ok(()),
@@ -193,6 +198,9 @@ impl ByteSession for ResilientSession {
         Box::pin(async move {
             if !self.running() {
                 return false;
+            }
+            if data.is_empty() {
+                return true;
             }
             match self
                 .room
@@ -406,5 +414,36 @@ mod tests {
         assert!(!writer.is_finished());
         drop(first);
         assert!(writer.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn empty_writes_are_noops_and_connected_fires_once() {
+        let ((s, mut ev), mut port) = pair(SessionKind::Mosh, 80, 24);
+        // Even if NoContact is published before Connected, the first Connected still emits StateChange::Connected once.
+        port.set_phase(LinkPhase::NoContact {
+            since: Instant::now(),
+        })
+        .await;
+        port.set_phase(LinkPhase::Connected).await;
+        port.set_phase(LinkPhase::NoContact {
+            since: Instant::now(),
+        })
+        .await;
+        port.set_phase(LinkPhase::Connected).await;
+
+        assert!(s.try_send(Bytes::new()).is_ok());
+        assert!(s.write(Bytes::new()).await);
+        assert!(
+            port.input.try_recv().is_err(),
+            "empty writes must not queue"
+        );
+
+        let mut connected_count = 0;
+        while let Ok(e) = ev.try_recv() {
+            if e == SessionEvent::StateChanged(StateChange::Connected) {
+                connected_count += 1;
+            }
+        }
+        assert_eq!(connected_count, 1);
     }
 }

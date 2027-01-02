@@ -46,6 +46,8 @@ const PING_AFTER: usize = 64 * 1024;
 const MAX_BAD: u8 = 3;
 /// Resets a session takes; a server that asks for more is not to be believed.
 const MAX_RESETS: usize = 64;
+/// Unacknowledged keep-alives before a connection is treated as stuck even while other packets arrive.
+const MAX_UNACKED_PINGS: usize = 16;
 
 #[derive(Debug)]
 pub(super) enum In {
@@ -165,6 +167,8 @@ pub(super) struct Machine {
     ping_at: Instant,
     /// Something authentic arrived since the last regular keep-alive.
     heard: bool,
+    /// When the oldest unacknowledged keep-alive was sent on this live connection.
+    ping_waiting_since: Option<Instant>,
     unpinged: usize,
     /// Since when nothing is read.
     paused_since: Option<Instant>,
@@ -206,6 +210,7 @@ impl Machine {
             dial_error: io::ErrorKind::TimedOut,
             ping_at: now,
             heard: true,
+            ping_waiting_since: None,
             unpinged: 0,
             paused_since: None,
             clock: None,
@@ -232,12 +237,12 @@ impl Machine {
                 In::Received(bytes) => self.received(now, &bytes),
                 In::Input(input) => {
                     self.queue.push_back(input);
-                    self.flush();
+                    self.flush(now);
                 }
                 In::Size(cols, rows) => {
                     self.size = (cols, rows);
                     self.size_unsent = true;
-                    self.flush();
+                    self.flush(now);
                 }
                 In::Close => self.close(now),
                 In::Paused(true) => {
@@ -282,6 +287,9 @@ impl Machine {
     /// Time in which nothing was read does not count against the server.
     fn postpone(&mut self, time: Duration) {
         self.ping_at += time;
+        if let Some(since) = &mut self.ping_waiting_since {
+            *since += time;
+        }
         match &mut self.link {
             Link::Dialling { deadline }
             | Link::Asked { deadline }
@@ -299,6 +307,7 @@ impl Machine {
         }
         self.out.push(Out::HangUp);
         self.incoming = Incoming::default();
+        self.ping_waiting_since = None;
         // While closing there is no time to wait.
         let wait = if self.closing.is_some() {
             Duration::ZERO
@@ -406,7 +415,8 @@ impl Machine {
                 };
                 true
             }
-            Link::CatchingUp { started, .. } => {
+            Link::CatchingUp { started, reset, .. } => {
+                let is_reset = reset.is_some();
                 if !*started {
                     match self.incoming.catchup_start() {
                         Ok(true) => *started = true,
@@ -415,6 +425,7 @@ impl Machine {
                     }
                 }
                 match self.incoming.catchup_next() {
+                    Ok(CatchupStep::Packet(_)) if is_reset => self.give_up_on_connection(now),
                     Ok(CatchupStep::Packet(packet)) => {
                         self.packet(now, &packet);
                         true
@@ -455,7 +466,6 @@ impl Machine {
             if challenge.len() != 32 {
                 return self.lose(now);
             }
-            self.challenges = true;
             let proof = connect_proof(&self.passkey, &self.id, challenge, false);
             self.out.push(Out::Send(wire::connect_auth(&proof)));
             self.link = Link::Proved {
@@ -470,8 +480,8 @@ impl Machine {
         let welcome = matches!(code, status::NEW_CLIENT | status::RETURNING_CLIENT);
         let reset = match &challenged {
             Some(challenge) => {
-                if welcome
-                    && !reset_proof_ok(
+                if welcome {
+                    if !reset_proof_ok(
                         &self.passkey,
                         &self.id,
                         challenge,
@@ -479,21 +489,23 @@ impl Machine {
                         r.reset,
                         &r.salt,
                         &r.proof,
-                    )
-                {
-                    return self.lose(now);
+                    ) {
+                        return self.lose(now);
+                    }
+                    // The server proved it holds the passkey: never accept an unchallenged answer later.
+                    self.challenges = true;
                 }
                 welcome && r.reset
             }
             // No challenge: a version 6 server, whose answers carry no proof; it knows no reset. A server that has
-            // sent a challenge before does not stop doing so.
+            // sent an authenticated challenge before does not stop doing so.
             None if welcome && self.challenges => return self.lose(now),
             None => false,
         };
-        self.contacted = true;
         let error = Untrusted::line(&r.error, 200);
         match code {
             status::NEW_CLIENT if !self.established => {
+                self.contacted = true;
                 // Nothing from the server was ever read, so what was sent, if anything, is sent again as it was.
                 self.link = Link::Live;
                 for sent in &self.backlog {
@@ -501,8 +513,12 @@ impl Machine {
                 }
                 self.live(now);
             }
-            status::NEW_CLIENT => self
-                .fail("The server no longer has this session. It was not replaced with a new one."),
+            status::NEW_CLIENT => {
+                self.contacted = true;
+                self.fail(
+                    "The server no longer has this session. It was not replaced with a new one.",
+                );
+            }
             status::RETURNING_CLIENT => {
                 let salt = reset.then_some(r.salt);
                 if let Some(salt) = &salt
@@ -513,6 +529,7 @@ impl Machine {
                     // A salt used before would mean the same key and the same nonces again.
                     return self.lose(now);
                 }
+                self.contacted = true;
                 let sequence = if salt.is_some() { 0 } else { self.rx.count() };
                 self.out
                     .push(Out::Send(wire::sequence_header(sequence, salt.as_deref())));
@@ -522,23 +539,32 @@ impl Machine {
                 };
             }
             status::INVALID_KEY if self.closing.as_ref().is_some_and(|c| c.kill_sent) => {
+                self.contacted = true;
                 self.finish(SessionEnd::ClosedLocally);
             }
             // A version 6 server sends no exit status: this is how its shell's end looks.
             status::INVALID_KEY if self.established && !self.challenges => {
+                self.contacted = true;
                 self.finish(SessionEnd::ClosedByRemote);
             }
             status::INVALID_KEY if self.established => {
+                self.contacted = true;
                 self.fail("The session no longer exists on the server.");
             }
-            status::INVALID_KEY => self.fail(format!(
-                "The Eternal Terminal server refused this session: {}",
-                error.as_str()
-            )),
-            status::MISMATCHED_PROTOCOL => self.fail(format!(
-                "This server speaks another version of Eternal Terminal: {}",
-                error.as_str()
-            )),
+            status::INVALID_KEY => {
+                self.contacted = true;
+                self.fail(format!(
+                    "The Eternal Terminal server refused this session: {}",
+                    error.as_str()
+                ));
+            }
+            status::MISMATCHED_PROTOCOL => {
+                self.contacted = true;
+                self.fail(format!(
+                    "This server speaks another version of Eternal Terminal: {}",
+                    error.as_str()
+                ));
+            }
             status::RETRY_LATER => self.lose(now),
             _ => self.lose(now),
         }
@@ -566,6 +592,7 @@ impl Machine {
                 self.backlog.clear();
                 self.base = 0;
                 self.pings.clear();
+                self.ping_waiting_since = None;
                 self.unpinged = 0;
                 self.established = true;
                 self.ready = true;
@@ -588,6 +615,7 @@ impl Machine {
         self.attempt = 0;
         self.lost_since = None;
         self.heard = true;
+        self.ping_waiting_since = (!self.pings.is_empty()).then_some(now);
         // Before the shell is ready, the answer to the first packet gets the time of a handshake step.
         self.ping_at = now + if self.ready { self.keepalive } else { STEP };
         if self.tx.count() == 0 && !self.established {
@@ -605,7 +633,7 @@ impl Machine {
         }
         if self.ready {
             self.phase(LinkPhase::Connected);
-            self.flush();
+            self.flush(now);
             self.kill();
         }
     }
@@ -625,9 +653,10 @@ impl Machine {
         });
     }
 
-    fn ping(&mut self) {
+    fn ping(&mut self, now: Instant) {
         self.seal(kind::KEEP_ALIVE, &[], false, None);
         self.pings.push_back(self.tx.count());
+        self.ping_waiting_since.get_or_insert(now);
         self.unpinged = 0;
     }
 
@@ -641,7 +670,7 @@ impl Machine {
     }
 
     /// Seal what waits, if the shell can take it.
-    fn flush(&mut self) {
+    fn flush(&mut self, now: Instant) {
         if !matches!(self.link, Link::Live) || !self.ready || self.closing.is_some() {
             return;
         }
@@ -661,7 +690,7 @@ impl Machine {
                 self.unpinged += chunk.len();
             }
             if self.unpinged >= PING_AFTER {
-                self.ping();
+                self.ping(now);
             }
         }
     }
@@ -699,6 +728,11 @@ impl Machine {
                 if let Some(upto) = self.pings.pop_front() {
                     self.forget(upto);
                 }
+                if self.pings.is_empty() {
+                    self.ping_waiting_since = None;
+                } else {
+                    self.ping_waiting_since = Some(now);
+                }
             }
             kind::TERMINAL_BUFFER => {
                 if let Some(bytes) = field_bytes(&plain, 1)
@@ -728,7 +762,7 @@ impl Machine {
                 self.ready = true;
                 self.ping_at = now + self.keepalive;
                 self.phase(LinkPhase::Connected);
-                self.flush();
+                self.flush(now);
                 self.kill();
             }
             _ => {}
@@ -812,7 +846,7 @@ impl Machine {
         if slept && self.ready {
             match &mut self.link {
                 Link::Live => {
-                    self.ping();
+                    self.ping(now);
                     self.heard = false;
                     self.ping_at = now + WAKE;
                     return;
@@ -834,11 +868,18 @@ impl Machine {
                 }
             }
             Link::Live => {
-                if now < self.ping_at || self.paused_since.is_some() {
+                let ping_stalled = self.pings.len() >= MAX_UNACKED_PINGS
+                    || self.ping_waiting_since.is_some_and(|since| {
+                        now.saturating_duration_since(since) >= self.keepalive * 3
+                    });
+                if self.paused_since.is_some() {
+                } else if ping_stalled {
+                    self.lose(now);
+                } else if now < self.ping_at {
                 } else if !self.heard || !self.ready {
                     self.lose(now);
                 } else {
-                    self.ping();
+                    self.ping(now);
                     self.heard = false;
                     self.ping_at = now + self.keepalive;
                 }

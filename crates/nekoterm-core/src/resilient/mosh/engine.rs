@@ -127,8 +127,15 @@ impl<S: RemoteScreen> Engine<S> {
     }
 }
 
-/// Publish the phases that wait. The caller has made sure that there is room, or does not mind waiting.
-async fn publish(port: &Port, phases: &mut VecDeque<LinkPhase>) {
+/// Publish one queued phase. The caller has reserved room for it (two slots for first contact).
+async fn publish_one(port: &Port, phases: &mut VecDeque<LinkPhase>) {
+    if let Some(p) = phases.pop_front() {
+        port.set_phase(p).await;
+    }
+}
+
+/// Publish any remaining phases at teardown.
+async fn publish_all(port: &Port, phases: &mut VecDeque<LinkPhase>) {
     while let Some(p) = phases.pop_front() {
         port.set_phase(p).await;
     }
@@ -219,20 +226,23 @@ async fn run<S: RemoteScreen>(o: MoshOptions, screen: S, mut port: Port) {
         };
         match woke {
             Woke::Event(event) => engine.step(event).await,
-            Woke::Room => publish(&port, &mut engine.phases).await,
+            Woke::Room => publish_one(&port, &mut engine.phases).await,
             Woke::ListenerGone => listening = false,
             Woke::InputGone => typing = false,
             Woke::SizeGone => sizing = false,
         }
     }
 
-    // The last screen goes before the end.
-    publish(&port, &mut engine.phases).await;
-    if let Some(data) = engine.machine.take_output() {
-        let _ = port.out.send(SessionEvent::Data(data)).await;
-    }
+    // The last screen goes before the end, bounded so a stalled receiver cannot hang shutdown.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        publish_all(&port, &mut engine.phases).await;
+        if let Some(data) = engine.machine.take_output() {
+            let _ = port.out.send(SessionEvent::Data(data)).await;
+        }
+    })
+    .await;
     if let Some(end) = engine.end {
-        port.finish(end).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), port.finish(end)).await;
     }
 }
 

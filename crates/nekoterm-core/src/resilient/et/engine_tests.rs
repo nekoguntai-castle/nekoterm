@@ -564,14 +564,18 @@ fn an_answer_without_a_valid_proof_is_not_believed() {
     w.event(In::Received(wire::framed(&m)));
     assert_eq!(w.hangups, 1);
     assert_eq!(w.m.tx.count(), 0);
-    // A server that has challenged cannot stop doing so.
+    assert!(w.end.is_none());
+
+    // A v7 server that has proved itself with a valid challenge cannot later downgrade to no challenge.
+    let mut w = World::up();
+    w.cut();
+    let before = w.hangups;
     w.now += Duration::from_millis(1100);
     w.event(In::Tick(w.wall));
     w.connect();
-    let m = Writer::new().uint(1, status::NEW_CLIENT).finish();
+    let m = Writer::new().uint(1, status::RETURNING_CLIENT).finish();
     w.event(In::Received(wire::framed(&m)));
-    assert_eq!(w.hangups, 2);
-    assert_eq!(w.m.tx.count(), 0);
+    assert_eq!(w.hangups, before + 1);
     assert!(w.end.is_none());
 }
 
@@ -861,4 +865,83 @@ fn a_server_that_answers_but_never_starts_the_shell_is_given_up_on() {
         );
     }
     assert!(ended);
+}
+
+#[test]
+fn unauthenticated_challenge_or_retry_later_does_not_poison_state() {
+    // An unauthenticated 32-byte challenge followed by drop must NOT latch `challenges = true`,
+    // so a subsequent real v6 server answer (no challenge) is still accepted.
+    let mut w = World::new();
+    w.event(In::Tick(w.wall));
+    w.connect();
+    let fake_challenge = Writer::new().bytes(3, &CHALLENGE).finish();
+    w.event(In::Received(wire::framed(&fake_challenge)));
+    w.event(In::Lost);
+    assert!(!w.m.challenges, "challenge before proof must not latch");
+
+    // RETRY_LATER must not latch `contacted = true` either.
+    w.now += Duration::from_secs(2);
+    w.event(In::Tick(w.wall));
+    w.connect();
+    let retry = Writer::new().uint(1, status::RETRY_LATER).finish();
+    w.event(In::Received(wire::framed(&retry)));
+    assert!(!w.m.contacted, "RETRY_LATER must not latch contacted");
+
+    // A real v6 server now answers NEW_CLIENT without a challenge and succeeds.
+    w.s.version7 = false;
+    w.pass(Duration::from_secs(3));
+    assert!(w.phases.contains(&LinkPhase::Connected));
+}
+
+#[test]
+fn reset_catchup_with_packets_is_rejected_before_rekey() {
+    let mut w = World::up();
+    w.cut();
+    w.now += Duration::from_secs(2);
+    w.event(In::Tick(w.wall));
+    w.connect();
+    let m = Writer::new().bytes(3, &CHALLENGE).finish();
+    w.event(In::Received(wire::framed(&m)));
+    let salt = [42u8; 32];
+    let proof = reset_proof(&KEY, ID, &CHALLENGE, status::RETURNING_CLIENT, true, &salt);
+    let m = Writer::new()
+        .uint(1, status::RETURNING_CLIENT)
+        .uint(4, 1)
+        .bytes(5, &proof)
+        .bytes(6, &salt)
+        .finish();
+    w.event(In::Received(wire::framed(&m)));
+    let seq = Writer::new().uint(1, 0).uint(2, 1).bytes(3, &salt).finish();
+    w.event(In::Received(wire::framed(&seq)));
+    // Server injects a packet inside a reset catch-up buffer: must drop connection instead of
+    // decrypting under the pre-rekey cipher.
+    let bogus = wire::catchup(std::iter::once(&[1u8, 0, 0, 0][..]));
+    let out = w.m.step(w.now, In::Received(bogus));
+    assert!(
+        out.iter().any(|o| matches!(o, Out::HangUp)),
+        "reset catchup carrying packets must hang up: {out:?}"
+    );
+}
+
+#[test]
+fn live_connection_drops_when_server_never_echoes_keepalive() {
+    let mut w = World::up();
+    let mut hung_up = false;
+    // Server keeps sending non-keepalive heartbeats (type 254) so `heard` stays true,
+    // but never echoes KEEP_ALIVE.
+    for _ in 0..40 {
+        w.now += Duration::from_secs(1);
+        w.wall += Duration::from_secs(1);
+        let hb = wire::packet(254, &w.s.tx.seal(&[]).unwrap());
+        let _ = w.m.step(w.now, In::Received(wire::packet_frame(&hb)));
+        let out = w.m.step(w.now, In::Tick(w.wall));
+        if out.iter().any(|o| matches!(o, Out::HangUp)) {
+            hung_up = true;
+            break;
+        }
+    }
+    assert!(
+        hung_up,
+        "connection must drop when keep-alives go unacknowledged despite other traffic"
+    );
 }

@@ -2,7 +2,7 @@
 
 - Session: Linux
 - Branch: `feat/mosh-and-eternal-terminal`
-- State: verifying
+- State: in review
 - Started: 2027-01-02
 - Replaces: new
 - Follows: none

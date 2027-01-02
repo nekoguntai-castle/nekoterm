@@ -157,7 +157,7 @@ impl SshConnection {
             Bounded::TimedOut => return Err(SshError::Timeout { stage: "command" }),
             Bounded::Cancelled => return Err(SshError::Cancelled),
         };
-        let mut collector = ExecCollector::new(opts.max_bytes);
+        let mut collector = ExecCollector::new_secret(opts.max_bytes);
         collector.stdout.reserve_exact(opts.max_bytes);
         collector.stderr.reserve_exact(opts.max_bytes);
         let sent = AtomicBool::new(false);
@@ -221,6 +221,17 @@ pub(crate) struct ExecCollector {
     stderr_truncated: bool,
     exit_code: Option<i32>,
     signal: Option<String>,
+    zeroize_on_drop: bool,
+}
+
+impl Drop for ExecCollector {
+    fn drop(&mut self) {
+        if self.zeroize_on_drop {
+            use zeroize::Zeroize;
+            self.stdout.zeroize();
+            self.stderr.zeroize();
+        }
+    }
 }
 
 impl ExecCollector {
@@ -235,7 +246,14 @@ impl ExecCollector {
             exit_code: None,
             signal: None,
             session_ended: false,
+            zeroize_on_drop: false,
         }
+    }
+
+    pub(crate) fn new_secret(max_bytes: usize) -> Self {
+        let mut c = Self::new(max_bytes);
+        c.zeroize_on_drop = true;
+        c
     }
 
     pub(crate) fn push_stdout(&mut self, data: &[u8]) {
@@ -294,16 +312,16 @@ impl ExecCollector {
     }
 
     pub(crate) fn into_output(
-        self,
+        mut self,
         timed_out: bool,
         cancelled: bool,
         duration_ms: u64,
     ) -> ExecOutput {
         ExecOutput {
             exit_code: self.exit_code,
-            signal: self.signal,
-            stdout: self.stdout,
-            stderr: self.stderr,
+            signal: self.signal.take(),
+            stdout: std::mem::take(&mut self.stdout),
+            stderr: std::mem::take(&mut self.stderr),
             stdout_truncated: self.stdout_truncated,
             stderr_truncated: self.stderr_truncated,
             timed_out,

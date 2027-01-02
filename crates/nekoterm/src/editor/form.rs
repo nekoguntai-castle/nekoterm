@@ -917,12 +917,29 @@ impl FormModel {
         s.x11 = self.x11;
         s.agent_forwarding = self.agent_forwarding;
         s.transport = self.transport.clone();
-        s.transport_options = TransportOptions {
-            udp_ports: port_range(&self.mosh_ports).ok().flatten(),
-            et_port: self.et_port.trim().parse().ok(),
-            server_path: opt(&self.server_path),
-            session_address: opt(&self.session_address),
-            extra: self.transport_extra.clone(),
+        s.transport_options = match &self.transport {
+            SshTransport::Ssh => TransportOptions::default(),
+            SshTransport::Mosh => TransportOptions {
+                udp_ports: port_range(&self.mosh_ports).ok().flatten(),
+                et_port: None,
+                server_path: opt(&self.server_path),
+                session_address: opt(&self.session_address),
+                extra: self.transport_extra.clone(),
+            },
+            SshTransport::EternalTerminal => TransportOptions {
+                udp_ports: None,
+                et_port: self.et_port.trim().parse().ok(),
+                server_path: opt(&self.server_path),
+                session_address: opt(&self.session_address),
+                extra: self.transport_extra.clone(),
+            },
+            SshTransport::Unknown(_) => TransportOptions {
+                udp_ports: port_range(&self.mosh_ports).ok().flatten(),
+                et_port: self.et_port.trim().parse().ok(),
+                server_path: opt(&self.server_path),
+                session_address: opt(&self.session_address),
+                extra: self.transport_extra.clone(),
+            },
         };
         s.start_directory = opt(&self.start_dir);
         s.startup_input = opt(&self.startup_input);
@@ -3354,5 +3371,17 @@ mod ssh_config_tests {
         assert_eq!(errors(&m), ["server_path"]);
         m.transport = SshTransport::Ssh;
         assert!(errors(&m).is_empty());
+        // Applying while plain SSH must clear hidden transport options so store validation passes
+        // and Risk::ServerProgram is not leaked.
+        m.set_text("et_port", "0");
+        let mut plain = Bookmark::ssh("m", "box", "alice");
+        m.apply_to(&mut plain);
+        let Session::Ssh(ps) = &plain.session else {
+            unreachable!()
+        };
+        assert_eq!(ps.transport, SshTransport::Ssh);
+        assert!(ps.transport_options.is_default());
+        assert_eq!(ps.transport_options.problem(), None);
+        assert!(plain.risks().is_empty());
     }
 }

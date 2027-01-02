@@ -148,13 +148,30 @@ pub struct Request<'a> {
 
 /// Start the server over the logged-in connection of `lease`, let go of the connection, and attach.
 pub async fn open(lease: SharedSshLease, r: Request<'_>) -> Result<Opened, OpenError> {
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(cancel.clone());
     let conn = lease.conn().clone();
     let opts = r.opts;
     let o = &r.plan.options;
     let kind = r.plan.kind;
     let host = &opts.target.host;
     let direct = opts.jumps.is_empty() && opts.proxy.is_none();
-    let explicit = o.session_address.as_deref().filter(|a| !a.is_empty());
+    let explicit = o
+        .session_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let server_path = o
+        .server_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
     let port = match kind {
         Kind::Mosh => 0,
         Kind::Et => o.et_port.unwrap_or(DEFAULT_ET_PORT),
@@ -166,7 +183,7 @@ pub async fn open(lease: SharedSshLease, r: Request<'_>) -> Result<Opened, OpenE
         &conn,
         &StartRequest {
             transport: kind,
-            server_path: o.server_path.as_deref(),
+            server_path,
             udp_ports: o.udp_ports.unwrap_or(DEFAULT_MOSH_PORTS),
             bind: bootstrap::bind_for(direct && explicit.is_none(), addr),
             term: &opts.term,
@@ -176,7 +193,7 @@ pub async fn open(lease: SharedSshLease, r: Request<'_>) -> Result<Opened, OpenE
                 Kind::Et => None,
             },
         },
-        Arc::new(AtomicBool::new(false)),
+        cancel,
     )
     .await
     .map_err(|e| match e {

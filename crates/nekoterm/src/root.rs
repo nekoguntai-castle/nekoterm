@@ -19363,7 +19363,7 @@ impl Root {
                     .and_then(|ps| ps.view.as_ssh().cloned());
                 let target_plain = target_pane
                     .as_ref()
-                    .is_some_and(|v| v.read(cx).is_plain_override());
+                    .is_some_and(|v| v.read(cx).wants_plain_reconnect());
                 let target_independent = target_pane
                     .as_ref()
                     .is_some_and(|v| v.read(cx).is_independent());
@@ -19402,7 +19402,9 @@ impl Root {
                     force_new_connection,
                     reuse_lease: None,
                     retargets: Default::default(),
-                    resilient: (!is_files).then_some(plan.resilient).flatten(),
+                    resilient: (!is_files && !(matches!(dest, Dest::NewTabPlain) || target_plain))
+                        .then_some(plan.resilient)
+                        .flatten(),
                     plain: matches!(dest, Dest::NewTabPlain) || target_plain,
                 };
                 if start.files
@@ -19478,6 +19480,13 @@ impl Root {
                             start.label.clone(),
                             cx,
                         );
+                        if let Some(p) = self.ws.pane_mut(pane) {
+                            p.log.kind = match start.resilient.as_ref().map(|p| p.kind) {
+                                Some(crate::resilient::Kind::Mosh) => "mosh",
+                                Some(crate::resilient::Kind::Et) => "et",
+                                None => "ssh",
+                            };
+                        }
                         v.update(cx, |v, cx| {
                             if matches!(dest, Dest::ActiveIfDead) {
                                 v.on_manual_reconnect(cx);

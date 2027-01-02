@@ -631,6 +631,9 @@ pub(crate) struct Screen {
     /// The state that rang last. A diff from an older base may repeat that bell.
     rang_at: Option<u64>,
     copied: Option<Arc<(String, String)>>,
+    /// The state that last wrote OSC 52. A diff from an older base may repeat that sequence,
+    /// while a new diff from a newer base must emit even when the payload is identical (e.g. `?` queries).
+    copied_at: Option<u64>,
 }
 
 impl Screen {
@@ -648,6 +651,7 @@ impl Screen {
             bell: false,
             rang_at: None,
             copied: None,
+            copied_at: None,
         }
     }
 
@@ -657,7 +661,7 @@ impl Screen {
         &self.latest
     }
 
-    /// Bytes of all rows held, shared ones once.
+    /// Bytes of all rows held (including combining-character heap allocations), shared rows once.
     fn memory(&self) -> usize {
         let mut seen = HashSet::new();
         self.kept
@@ -666,7 +670,14 @@ impl Screen {
             .chain(self.shown.iter())
             .flat_map(|f| f.lines.iter())
             .filter(|line| seen.insert(Arc::as_ptr(line)))
-            .map(|line| line.len() * std::mem::size_of::<Cell>())
+            .map(|line| {
+                let extra: usize = line
+                    .iter()
+                    .filter_map(|c| c.extra.as_ref())
+                    .map(|s| std::mem::size_of::<String>() + s.capacity())
+                    .sum();
+                line.len() * std::mem::size_of::<Cell>() + extra
+            })
             .sum()
     }
 
@@ -742,8 +753,9 @@ impl RemoteScreen for Screen {
                 self.bell = true;
                 self.rang_at = Some(new);
             }
-            if clipboard && frame.clipboard != self.latest.clipboard {
+            if clipboard && self.copied_at.is_none_or(|at| old >= at) {
                 self.copied = frame.clipboard.clone();
+                self.copied_at = Some(new);
             }
             self.newest = new;
             self.latest = frame;

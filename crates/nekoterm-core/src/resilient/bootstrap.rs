@@ -76,8 +76,14 @@ pub async fn start(
     r: &StartRequest<'_>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Started, StartError> {
+    let _ = valid_server_path(r.server_path)?;
     match r.transport {
         Transport::Mosh => {
+            if r.udp_ports.0 == 0 || r.udp_ports.1 < r.udp_ports.0 {
+                return Err(StartError::Ssh(SshError::Io(
+                    "the UDP port range is not valid".into(),
+                )));
+            }
             for (i, locale) in LOCALES.iter().enumerate() {
                 let out = run(conn, &mosh_command(r, locale), &cancel).await?;
                 match parse_mosh(&out) {
@@ -144,6 +150,19 @@ fn env_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn valid_server_path(path: Option<&str>) -> Result<Option<&str>, StartError> {
+    let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let bad = p.chars().any(char::is_control) || p.starts_with('-') || p.contains('=');
+    if bad {
+        return Err(StartError::Ssh(SshError::Io(
+            "the server program path is not valid".into(),
+        )));
+    }
+    Ok(Some(p))
+}
+
 fn mosh_command(r: &StartRequest<'_>, locale: &str) -> String {
     let mut s = format!("exec env MOSH_SERVER_NETWORK_TMOUT={MOSH_NETWORK_TIMEOUT_SECS}");
     for (name, value) in r.env.iter().filter(|(n, _)| env_name(n)) {
@@ -151,7 +170,7 @@ fn mosh_command(r: &StartRequest<'_>, locale: &str) -> String {
         s.push_str(&shell_quote(&format!("{name}={value}")));
     }
     s.push(' ');
-    match r.server_path {
+    match r.server_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => s.push_str(&shell_quote(p)),
         None => s.push_str("mosh-server"),
     }
@@ -208,7 +227,7 @@ fn term_name(term: &str) -> &str {
 
 fn et_command(r: &StartRequest<'_>, p: &Placeholder) -> String {
     let line = format!("{}/{}_{}", p.id, p.passkey, term_name(r.term));
-    let program = match r.server_path {
+    let program = match r.server_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(path) => shell_quote(path),
         None => "etterminal".to_string(),
     };
@@ -401,6 +420,7 @@ mod tests {
     }
 
     /// What a POSIX shell makes of a quoted word.
+    #[cfg(unix)]
     fn sh_words(command: &str) -> String {
         let out = std::process::Command::new("sh")
             .args(["-c", &format!("printf '%s\\n' {command}")])

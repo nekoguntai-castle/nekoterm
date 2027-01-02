@@ -1152,7 +1152,7 @@ impl Bookmark {
                 if !s.env.is_empty() {
                     out.push(Risk::Env);
                 }
-                if text(&s.transport_options.server_path) {
+                if !s.transport.is_ssh() && text(&s.transport_options.server_path) {
                     out.push(Risk::ServerProgram);
                 }
             }
@@ -1446,6 +1446,11 @@ mod tests {
             s.transport_options.server_path = Some("/x".into());
         }
         assert_eq!(b.risks(), vec![Risk::ServerProgram]);
+        // Switching back to plain SSH must not flag Risk::ServerProgram even if server_path lingered.
+        if let Session::Ssh(s) = &mut b.session {
+            s.transport = SshTransport::Ssh;
+        }
+        assert!(b.risks().is_empty());
     }
 
     #[test]

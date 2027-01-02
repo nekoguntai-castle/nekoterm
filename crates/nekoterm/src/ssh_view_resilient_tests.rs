@@ -245,6 +245,9 @@ fn an_end_before_any_answer_is_a_failed_start_with_two_ways_on(cx: &mut TestAppC
         };
         assert!(reason.headline().contains("no answer on UDP"), "{reason:?}");
         assert!(v.term.is_none());
+        assert!(v.link.is_none(), "fail_start must clear stale Link");
+        assert!(v.resilient_kind().is_none());
+        assert!(v.flight_peer_ip().is_none());
         assert_eq!(
             v.with_banner(|m| (m.try_again, m.plain_ssh)),
             Some((true, true))
@@ -271,7 +274,7 @@ fn a_long_wait_for_the_first_answer_is_said_and_can_be_left(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     assert!(server.seen.closed.load(Ordering::SeqCst));
-    assert!(view.read_with(cx, |v, _| v.is_plain_override()));
+    assert!(view.read_with(cx, |v, _| v.wants_plain_reconnect()));
     // The client giving up afterwards changes nothing.
     server.end(CoreEnd::Failed("the server never answered".into()));
     cx.run_until_parked();
@@ -356,6 +359,31 @@ fn plain_ssh_chosen_once_holds_for_later_attempts(cx: &mut TestAppContext) {
             server: None,
         }));
         v.connect_plain(window, cx);
+    });
+    // Before restart commits (e.g. while unlock is pending or if cancelled), the banner and transport
+    // stay intact and a normal manual reconnect clears the pending plain request.
+    view.read_with(cx, |v, _| {
+        assert!(v.wants_plain_reconnect());
+        assert!(!v.is_plain_override());
+        assert!(v.start.resilient.is_some());
+        assert_eq!(
+            v.with_banner(|m| (m.try_again, m.plain_ssh)),
+            Some((true, true))
+        );
+    });
+    view.update(cx, |v, cx| v.on_manual_reconnect(cx));
+    view.read_with(cx, |v, _| {
+        assert!(!v.wants_plain_reconnect());
+        assert!(v.start.resilient.is_some());
+    });
+    // Once chosen and committed via restart, plain SSH holds across later bookmark restarts.
+    view.update_in(cx, |v, window, cx| {
+        v.connect_plain(window, cx);
+        let mut s = start(Kind::Mosh);
+        s.plain = true;
+        s.resilient = None;
+        v.restart(s, SavedSecrets::default(), window, cx);
+        v.cancel_connect_for_test();
     });
     // The root plans the bookmark again, which still names Mosh.
     view.update_in(cx, |v, window, cx| {
