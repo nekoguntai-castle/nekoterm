@@ -19311,6 +19311,9 @@ impl Root {
                 let target_pane = split_target(&dest)
                     .and_then(|id| self.ws.pane(id))
                     .and_then(|ps| ps.view.as_ssh().cloned());
+                let target_plain = target_pane
+                    .as_ref()
+                    .is_some_and(|v| v.read(cx).is_plain_override());
                 let target_independent = target_pane
                     .as_ref()
                     .is_some_and(|v| v.read(cx).is_independent());
@@ -19349,8 +19352,9 @@ impl Root {
                     force_new_connection,
                     reuse_lease: None,
                     retargets: Default::default(),
-                    resilient: None,
-                    plain: matches!(dest, Dest::NewTabPlain),
+                    resilient: (!is_files).then_some(plan.resilient).flatten(),
+                    plain: matches!(dest, Dest::NewTabPlain)
+                        || target_plain,
                 };
                 if start.files
                     && !start.force_new_connection

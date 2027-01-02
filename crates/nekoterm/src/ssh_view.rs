@@ -2966,6 +2966,11 @@ impl SshView {
         self.clear_share_state();
     }
 
+    /// This tab was made plain SSH although its bookmark names another transport: a split of it is too.
+    pub fn is_plain_override(&self) -> bool {
+        self.plain_override || self.start.plain
+    }
+
     /// True if this pane is running an explicitly independent connection that must not pool or
     /// lend to sibling Files panes.
     pub fn is_independent(&self) -> bool {
@@ -7172,6 +7177,9 @@ fn start_for_files_of(start: &SshStart, edited: bool, independent: bool) -> SshS
     let mut s = start.clone();
     s.files = true;
     s.agent_forwarding = crate::agent_fwd::Plan::QUICK;
+    // Files go over SSH, on a connection of their own beside a Mosh or Eternal Terminal session.
+    s.resilient = None;
+    s.plain = false;
     if edited {
         s.bookmark_id = None;
         s.destination = None;
