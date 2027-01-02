@@ -59,6 +59,7 @@ pub struct RemoteDesktopPlan {
     pub tls_accept_self_signed: bool,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
+    pub vnc_quality: VncQuality,
     /// What the control strip shows when a tab opens with this plan (the bookmark's settings).
     /// Read once, by `RemoteDesktopView::new`; a running tab keeps its own (`SessionToggles`).
     pub start_toggles: SessionToggles,
@@ -82,6 +83,7 @@ impl std::fmt::Debug for RemoteDesktopPlan {
             .field("has_password", &self.password.is_some())
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
+            .field("vnc_quality", &self.vnc_quality)
             .field("start_toggles", &self.start_toggles)
             .field("private", &self.private)
             .finish()
@@ -115,6 +117,7 @@ impl RemoteDesktopPlan {
                 StoreClipboardMode::Manual => RdpClipboardMode::Manual,
                 StoreClipboardMode::Bidirectional => RdpClipboardMode::Bidirectional,
             },
+            vnc_quality: VncQuality::High,
             start_toggles: SessionToggles {
                 auto_resize: r.dynamic_resize,
                 view_only: r.view_only,
@@ -148,9 +151,11 @@ impl RemoteDesktopPlan {
             tls_accept_self_signed: v.tls_accept_self_signed,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
-            // VNC has no desktop resize: Auto-resize is RDP-only and never shown for VNC.
+            vnc_quality: VncQuality::parse_lenient(&v.quality),
+            // VNC supports ExtendedDesktopSize auto-resize, off by default because resizing
+            // changes the remote desktop for everyone connected.
             start_toggles: SessionToggles {
-                auto_resize: false,
+                auto_resize: v.dynamic_resize,
                 view_only: v.view_only,
                 scale_to_fit: v.scale_to_fit,
             },
@@ -683,8 +688,8 @@ impl EditCarry {
 /// Reconnect through the bookmark (`restart` with a fresh plan), Reconnect without one
 /// (`restart_same`), Edit and retry, or a password retry. A new tab starts from the bookmark again.
 /// Auto-resize only decides at run time whether to ask the server for the pane's size; the client
-/// always negotiates the resize channel. It is RDP-only (VNC tabs start with it off and never
-/// show the chip); view-only and scale apply to both protocols.
+/// always advertises resize support (RDP Display Control or VNC ExtendedDesktopSize). All three
+/// toggles apply to both protocols (VNC starts with Auto-resize off unless the bookmark enables it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionToggles {
     pub auto_resize: bool,
@@ -694,7 +699,7 @@ pub struct SessionToggles {
 
 /// Reconnect keeps the toggles of this tab (`SessionToggles`), not the bookmark's. Each toggle
 /// whose state in the tab differs from what the bookmark starts a tab with is named, so the
-/// banner says what Reconnect will keep. `auto_resize` is skipped for VNC by the caller.
+/// banner says what Reconnect will keep.
 fn toggle_difference_notes(tab: SessionToggles, bookmark: SessionToggles) -> Vec<String> {
     let word = |on: bool| if on { "on" } else { "off" };
     let mut notes = Vec::new();
@@ -968,6 +973,7 @@ impl ResizeState {
 
 /// Why the Auto-resize chip cannot be used now, for its tooltip (`None`: it can).
 fn auto_resize_unavailable_reason(
+    protocol: RemoteDesktopProtocol,
     connected: bool,
     supported: bool,
     view_only: bool,
@@ -977,9 +983,25 @@ fn auto_resize_unavailable_reason(
     } else if view_only {
         Some("Auto-resize: off while view-only")
     } else if !supported {
-        Some("Auto-resize: this server does not offer dynamic resize")
+        match protocol {
+            RemoteDesktopProtocol::Rdp => {
+                Some("Auto-resize: this server does not offer dynamic resize")
+            }
+            RemoteDesktopProtocol::Vnc => Some(
+                "Auto-resize: this VNC server does not support resizing, refused it, or has more than one screen.",
+            ),
+        }
     } else {
         None
+    }
+}
+
+fn next_vnc_quality(q: VncQuality) -> VncQuality {
+    match q {
+        VncQuality::Lossless => VncQuality::High,
+        VncQuality::High => VncQuality::Medium,
+        VncQuality::Medium => VncQuality::Low,
+        VncQuality::Low => VncQuality::Lossless,
     }
 }
 
@@ -1168,6 +1190,11 @@ pub struct RemoteDesktopView {
     vnc_paste_told: bool,
     /// The control strip's toggles; owned by the tab, kept across restarts (`SessionToggles`).
     toggles: SessionToggles,
+    /// VNC picture quality preset; owned by the tab and kept across restarts like `toggles`.
+    vnc_quality: VncQuality,
+    /// A VNC quality change refused by a full command channel; retried until delivered or the
+    /// session ends (`_owed_quality_task`).
+    owed_vnc_quality: Option<VncQuality>,
     resize: ResizeState,
     /// The desktop size the server last reported (`Connected`, `Resized`). Kept apart from
     /// `fb_size`, which a render can update from the framebuffer before `Resized` is handled, so
@@ -1209,6 +1236,8 @@ pub struct RemoteDesktopView {
     /// Retries a `CancelResize` the full command channel refused, until it is given (or the
     /// session ends). A timer, not a frame: nothing is delivered from `render`.
     _owed_cancel_task: Option<Task<()>>,
+    /// Retries a `SetVncQuality` the full command channel refused, until delivered or session end.
+    _owed_quality_task: Option<Task<()>>,
     _dialog_focus_in: Option<Subscription>,
     _focus_in: Option<Subscription>,
     _focus_out: Option<Subscription>,
@@ -1263,6 +1292,7 @@ impl RemoteDesktopView {
         let desktop_name = crate::ui::display::title_text(&plan.label, plan.protocol.label());
         let fb_size = (plan.width.max(1), plan.height.max(1));
         let toggles = plan.start_toggles;
+        let vnc_quality = plan.vnc_quality;
         let mut view = Self {
             focus: cx.focus_handle(),
             dialog_focus: cx.focus_handle(),
@@ -1294,6 +1324,8 @@ impl RemoteDesktopView {
             last_synced_clip_hash: None,
             vnc_paste_told: false,
             toggles,
+            vnc_quality,
+            owed_vnc_quality: None,
             resize: ResizeState::new(),
             desktop_size: fb_size,
             pending_save: None,
@@ -1316,6 +1348,7 @@ impl RemoteDesktopView {
             _poll_task: None,
             _resize_task: None,
             _owed_cancel_task: None,
+            _owed_quality_task: None,
             _dialog_focus_in: None,
             _focus_in: None,
             _focus_out: None,
@@ -1668,12 +1701,9 @@ impl RemoteDesktopView {
         self.resize.reset();
     }
 
-    /// Resizing is on now: an RDP tab, connected, Auto-resize on and not view-only.
+    /// Resizing is on now: connected, Auto-resize on and not view-only.
     fn resize_allowed(&self) -> bool {
-        self.plan.protocol == RemoteDesktopProtocol::Rdp
-            && self.toggles.auto_resize
-            && !self.toggles.view_only
-            && self.is_connected()
+        self.toggles.auto_resize && !self.toggles.view_only && self.is_connected()
     }
 
     fn on_pane_focus_in(&mut self, cx: &App) {
@@ -1867,6 +1897,8 @@ impl RemoteDesktopView {
         self.session = None;
         self.ext_wait = None;
         self._poll_task = None;
+        self.owed_vnc_quality = None;
+        self._owed_quality_task = None;
         self.reset_resize_state();
         self.cancel_image_pipeline();
         self.buttons_held = 0;
@@ -1980,6 +2012,8 @@ impl RemoteDesktopView {
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
+        self.owed_vnc_quality = None;
+        self._owed_quality_task = None;
         self.reset_resize_state();
         self.clear_clipboard_state();
         self.pending_pw_prompt = None;
@@ -2143,6 +2177,8 @@ impl RemoteDesktopView {
         self.release_held_inputs();
         self.session = None;
         self._poll_task = None;
+        self.owed_vnc_quality = None;
+        self._owed_quality_task = None;
         self.reset_resize_state();
         self.clear_clipboard_state();
         self.pending_pw_prompt = None;
@@ -2191,7 +2227,7 @@ impl RemoteDesktopView {
             gfx: false,
             audio: None,
             clipboard_images: false,
-            vnc_quality: VncQuality::default(),
+            vnc_quality: self.vnc_quality,
         };
 
         let (session, mut ev_rx) = match RemoteDesktopSession::connect(cfg) {
@@ -2426,6 +2462,8 @@ impl RemoteDesktopView {
                 let was_connected = self.is_connected();
                 self.session = None;
                 self.pending_save = None;
+                self.owed_vnc_quality = None;
+                self._owed_quality_task = None;
                 self.reset_resize_state();
                 self.clear_clipboard_state();
                 self.cancel_image_pipeline();
@@ -3008,12 +3046,19 @@ impl RemoteDesktopView {
         }
         // An edited tab is no longer the bookmark's: there is nothing to compare with.
         if self.bookmark_id().is_some() {
-            let mut start = self.plan.start_toggles;
-            if self.plan.protocol != RemoteDesktopProtocol::Rdp {
-                // Auto-resize is RDP-only; a VNC tab never shows it.
-                start.auto_resize = self.toggles.auto_resize;
+            more.extend(toggle_difference_notes(
+                self.toggles,
+                self.plan.start_toggles,
+            ));
+            if self.plan.protocol == RemoteDesktopProtocol::Vnc
+                && self.vnc_quality != self.plan.vnc_quality
+            {
+                more.push(format!(
+                    "Reconnecting keeps Quality {} in this tab (the bookmark has {}).",
+                    self.vnc_quality.label(),
+                    self.plan.vnc_quality.label(),
+                ));
             }
-            more.extend(toggle_difference_notes(self.toggles, start));
         }
         let cert = match &self.phase {
             Phase::Down(Reason::RdpCertChanged { old, new }) => Some(CertChange {
@@ -3174,6 +3219,7 @@ impl RemoteDesktopView {
 
     fn auto_resize_chip_enabled(&self) -> bool {
         auto_resize_unavailable_reason(
+            self.plan.protocol,
             self.is_connected(),
             self.resize.is_supported(),
             self.toggles.view_only,
@@ -3241,6 +3287,58 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
+    fn cycle_vnc_quality(&mut self, cx: &mut Context<Self>) {
+        let next = next_vnc_quality(self.vnc_quality);
+        self.vnc_quality = next;
+        // Deliver whenever a session exists (including during `Phase::Connecting`) so the core
+        // cannot stay stuck on the initial preset; retry if the command channel is full.
+        if let Some(s) = &self.session {
+            if s.try_send(RemoteDesktopCommand::SetVncQuality(next)) {
+                self.owed_vnc_quality = None;
+                self._owed_quality_task = None;
+            } else {
+                self.owed_vnc_quality = Some(next);
+                self.retry_owed_quality(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn deliver_owed_quality(&mut self) {
+        if let Some(q) = self.owed_vnc_quality
+            && let Some(s) = &self.session
+            && s.try_send(RemoteDesktopCommand::SetVncQuality(q))
+        {
+            self.owed_vnc_quality = None;
+        }
+    }
+
+    fn retry_owed_quality(&mut self, cx: &mut Context<Self>) {
+        if self._owed_quality_task.is_some() {
+            return;
+        }
+        self._owed_quality_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let more = this
+                    .update(cx, |view, _| {
+                        view.deliver_owed_quality();
+                        let still = view.owed_vnc_quality.is_some() && view.session.is_some();
+                        if !still {
+                            view._owed_quality_task = None;
+                        }
+                        still
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn disconnect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_held_inputs();
         if let Some(s) = &self.session {
@@ -3249,6 +3347,8 @@ impl RemoteDesktopView {
         self.session = None;
         self._poll_task = None;
         self.ext_wait = None;
+        self.owed_vnc_quality = None;
+        self._owed_quality_task = None;
         self.reset_resize_state();
         self.pending_save = None;
         self.pending_pw_prompt = None;
@@ -4108,6 +4208,7 @@ impl RemoteDesktopView {
         let auto_resize_active = self.toggles.auto_resize && self.resize.is_supported();
         let auto_resize_enabled = self.auto_resize_chip_enabled();
         let auto_resize_reason = auto_resize_unavailable_reason(
+            self.plan.protocol,
             connected,
             self.resize.is_supported(),
             self.toggles.view_only,
@@ -4254,20 +4355,33 @@ impl RemoteDesktopView {
                     }),
                 ))
             })
-            .when(is_rdp, |d| {
+            .when(!is_rdp, |d| {
                 d.child(
                     chip(
-                        "rd-auto-resize",
-                        "Auto-resize".into(),
-                        auto_resize_active,
-                        auto_resize_enabled,
-                        Box::new(|this, _w, cx| this.toggle_auto_resize(cx)),
+                        "rd-vnc-quality",
+                        format!("Quality: {}", self.vnc_quality.label()),
+                        false,
+                        true,
+                        Box::new(|this, _w, cx| this.cycle_vnc_quality(cx)),
                     )
-                    .when_some(auto_resize_reason, |d, r| {
-                        d.tooltip(crate::ui::tooltip::tooltip(r, *p))
-                    }),
+                    .tooltip(crate::ui::tooltip::tooltip(
+                        "Picture quality (click to change: Lossless, High, Medium, Low)",
+                        *p,
+                    )),
                 )
             })
+            .child(
+                chip(
+                    "rd-auto-resize",
+                    "Auto-resize".into(),
+                    auto_resize_active,
+                    auto_resize_enabled,
+                    Box::new(|this, _w, cx| this.toggle_auto_resize(cx)),
+                )
+                .when_some(auto_resize_reason, |d, r| {
+                    d.tooltip(crate::ui::tooltip::tooltip(r, *p))
+                }),
+            )
             .child(chip(
                 "rd-scale",
                 scale_label.into(),
@@ -6426,17 +6540,28 @@ mod tests {
 
     #[test]
     fn auto_resize_chip_says_why_it_cannot_be_used() {
-        assert!(auto_resize_unavailable_reason(false, true, false).is_some());
-        assert!(auto_resize_unavailable_reason(true, true, true).is_some());
+        for proto in [RemoteDesktopProtocol::Rdp, RemoteDesktopProtocol::Vnc] {
+            assert!(auto_resize_unavailable_reason(proto, false, true, false).is_some());
+            assert!(auto_resize_unavailable_reason(proto, true, true, true).is_some());
+            assert_eq!(
+                auto_resize_unavailable_reason(proto, true, true, false),
+                None
+            );
+        }
         assert_eq!(
-            auto_resize_unavailable_reason(true, false, false),
+            auto_resize_unavailable_reason(RemoteDesktopProtocol::Rdp, true, false, false),
             Some("Auto-resize: this server does not offer dynamic resize")
         );
-        assert_eq!(auto_resize_unavailable_reason(true, true, false), None);
+        assert_eq!(
+            auto_resize_unavailable_reason(RemoteDesktopProtocol::Vnc, true, false, false),
+            Some(
+                "Auto-resize: this VNC server does not support resizing, refused it, or has more than one screen."
+            )
+        );
     }
 
     #[test]
-    fn start_toggles_come_from_the_bookmark_and_auto_resize_is_rdp_only() {
+    fn start_toggles_come_from_the_bookmark_for_both_rdp_and_vnc() {
         let r = RdpSession {
             dynamic_resize: false,
             view_only: true,
@@ -6444,6 +6569,7 @@ mod tests {
             ..Default::default()
         };
         let p = RemoteDesktopPlan::from_rdp("w".into(), None, &r, None);
+        assert_eq!(p.vnc_quality, VncQuality::High);
         assert_eq!(
             p.start_toggles,
             SessionToggles {
@@ -6452,12 +6578,14 @@ mod tests {
                 scale_to_fit: false
             }
         );
+        // VNC dynamic_resize defaults to false.
         let v = VncSession {
             view_only: true,
             scale_to_fit: true,
             ..Default::default()
         };
         let p = RemoteDesktopPlan::from_vnc("v".into(), None, &v, None);
+        assert_eq!(p.vnc_quality, VncQuality::High);
         assert_eq!(
             p.start_toggles,
             SessionToggles {
@@ -6466,6 +6594,37 @@ mod tests {
                 scale_to_fit: true
             }
         );
+        // VNC dynamic_resize enabled in bookmark carries into start_toggles.
+        let v_on = VncSession {
+            dynamic_resize: true,
+            ..Default::default()
+        };
+        let p_on = RemoteDesktopPlan::from_vnc("v".into(), None, &v_on, None);
+        assert!(p_on.start_toggles.auto_resize);
+    }
+
+    #[test]
+    fn from_vnc_reads_quality_leniently_and_cycles_in_order() {
+        for (raw, expected) in [
+            ("", VncQuality::High),
+            ("high", VncQuality::High),
+            ("  HIGH ", VncQuality::High),
+            ("lossless", VncQuality::Lossless),
+            ("Medium", VncQuality::Medium),
+            ("low", VncQuality::Low),
+            ("future-preset", VncQuality::High),
+        ] {
+            let v = VncSession {
+                quality: raw.into(),
+                ..Default::default()
+            };
+            let p = RemoteDesktopPlan::from_vnc("v".into(), None, &v, None);
+            assert_eq!(p.vnc_quality, expected, "raw={raw:?}");
+        }
+        assert_eq!(next_vnc_quality(VncQuality::Lossless), VncQuality::High);
+        assert_eq!(next_vnc_quality(VncQuality::High), VncQuality::Medium);
+        assert_eq!(next_vnc_quality(VncQuality::Medium), VncQuality::Low);
+        assert_eq!(next_vnc_quality(VncQuality::Low), VncQuality::Lossless);
     }
 
     #[test]
@@ -6535,8 +6694,9 @@ mod gpui_tests {
             tls_accept_self_signed: false,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
+            vnc_quality: VncQuality::High,
             start_toggles: SessionToggles {
-                auto_resize: true,
+                auto_resize: protocol == RemoteDesktopProtocol::Rdp,
                 view_only: false,
                 scale_to_fit: true,
             },
@@ -7614,14 +7774,13 @@ mod gpui_tests {
         .unwrap();
     }
 
-    /// A connected RDP view on a loopback session (commands land in the returned receiver).
+    /// A connected view on a loopback session (commands land in the returned receiver).
     fn connect_loopback(
         v: &mut RemoteDesktopView,
         fb: (u16, u16),
     ) -> tokio::sync::mpsc::Receiver<RemoteDesktopCommand> {
         let (sess, rx) =
-            RemoteDesktopSession::new_loopback_for_test(RemoteDesktopProtocol::Rdp, fb.0, fb.1)
-                .unwrap();
+            RemoteDesktopSession::new_loopback_for_test(v.plan.protocol, fb.0, fb.1).unwrap();
         // Detach the event stream of the real connection attempt `new` started.
         v._poll_task = None;
         v.session = Some(sess);
@@ -9267,5 +9426,195 @@ mod gpui_tests {
                 assert!(!disconnect || v.is_ended());
             });
         }
+    }
+
+    #[gpui::test]
+    fn vnc_quality_sends_command_and_survives_reconnect(cx: &mut gpui::TestAppContext) {
+        let plan = test_plan(RemoteDesktopProtocol::Vnc, Some("bm-vnc"));
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, _cx| {
+                    assert_eq!(v.vnc_quality, VncQuality::High);
+                    connect_loopback(v, (640, 480))
+                })
+            })
+            .unwrap();
+
+        cx.update_window(win, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.cycle_vnc_quality(cx);
+                assert_eq!(v.vnc_quality, VncQuality::Medium);
+                v.cycle_vnc_quality(cx);
+                assert_eq!(v.vnc_quality, VncQuality::Low);
+                v.cycle_vnc_quality(cx);
+                assert_eq!(v.vnc_quality, VncQuality::Lossless);
+
+                let mut cmds = Vec::new();
+                while let Ok(c) = rx.try_recv() {
+                    cmds.push(c);
+                }
+                assert_eq!(
+                    cmds,
+                    vec![
+                        RemoteDesktopCommand::SetVncQuality(VncQuality::Medium),
+                        RemoteDesktopCommand::SetVncQuality(VncQuality::Low),
+                        RemoteDesktopCommand::SetVncQuality(VncQuality::Lossless),
+                    ]
+                );
+
+                // Reconnect through the bookmark: a fresh plan with High keeps Lossless.
+                v.phase = Phase::Down(Reason::Refused);
+                v.mark_reconnect();
+                v.restart(
+                    test_plan(RemoteDesktopProtocol::Vnc, Some("bm-vnc")),
+                    window,
+                    cx,
+                );
+                assert_eq!(v.vnc_quality, VncQuality::Lossless, "bookmark reconnect");
+
+                // Reconnect without a bookmark keeps Lossless.
+                v.phase = Phase::Down(Reason::Refused);
+                v.restart_same(window, cx);
+                assert_eq!(v.vnc_quality, VncQuality::Lossless, "same-plan reconnect");
+
+                // Edit and retry keeps Lossless.
+                v.phase = Phase::Down(Reason::Refused);
+                v.open_edit('e', window, cx);
+                v.down_state.edit = Some(EditForm::open(
+                    FormKind::Vnc,
+                    &["vnc-b.example".into(), "5901".into(), String::new()],
+                    'e',
+                    |this: &mut RemoteDesktopView, ev, window, cx| {
+                        this.on_edit_event(ev, window, cx)
+                    },
+                    window,
+                    cx,
+                ));
+                v.submit_edit(window, cx);
+                assert_eq!(v.vnc_quality, VncQuality::Lossless, "edit and retry");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn vnc_auto_resize_defaults_off_and_resizes_when_enabled(cx: &mut gpui::TestAppContext) {
+        let vnc = VncSession {
+            host: "127.0.0.1".into(),
+            port: 1,
+            ..Default::default()
+        };
+        let plan =
+            RemoteDesktopPlan::from_vnc("VNC Host".into(), Some("bm-vnc".into()), &vnc, None);
+        assert!(!plan.start_toggles.auto_resize);
+
+        let (view, win) = open_test_view(cx, plan);
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    assert!(!v.toggles.auto_resize, "VNC auto-resize defaults off");
+                    let rx = connect_loopback(v, (640, 480));
+                    // Server does not support ExtendedDesktopSize -> chip disabled.
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(false), cx);
+                    assert!(!v.auto_resize_chip_enabled());
+                    // Server supports ExtendedDesktopSize -> chip enabled, still off by default.
+                    let _ = v.handle_core_event(CoreEvent::DynamicResizeSupported(true), cx);
+                    assert!(v.auto_resize_chip_enabled());
+                    rx
+                })
+            })
+            .unwrap();
+
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        assert!(
+            resize_requests(&mut rx).is_empty(),
+            "VNC auto-resize stays off by default"
+        );
+
+        // Turn Auto-resize on -> sends RequestResize for the pane size.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.toggle_auto_resize(cx);
+                assert!(v.toggles.auto_resize);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        let pane = cx.update(|cx| {
+            let (vw, vh) = view.read(cx).viewport_pixels().expect("canvas drawn");
+            aligned_resize_target(vw, vh).expect("pane big enough")
+        });
+        assert_eq!(resize_requests(&mut rx), vec![pane]);
+
+        // Disconnect banner reports the auto-resize difference against the VNC bookmark.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, _cx| {
+                v.phase = Phase::Down(Reason::Refused);
+                let more = v.with_banner(Reason::Refused, |b| b.more);
+                assert!(
+                    more.iter()
+                        .any(|line| line.contains("Auto-resize on in this tab")),
+                    "VNC disconnect banner should note Auto-resize toggle difference: {more:?}"
+                );
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn vnc_quality_delivers_while_connecting_and_retries_when_channel_full(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let plan = test_plan(RemoteDesktopProtocol::Vnc, Some("bm-vnc"));
+        let (view, win) = open_test_view(cx, plan);
+
+        // 1. While still in Phase::Connecting (with a live session), cycling sends SetVncQuality.
+        let mut rx = cx
+            .update_window(win, |_, _window, cx| {
+                view.update(cx, |v, cx| {
+                    let rx = connect_loopback(v, (640, 480));
+                    v.phase = Phase::Connecting;
+                    v.cycle_vnc_quality(cx);
+                    assert_eq!(v.vnc_quality, VncQuality::Medium);
+                    rx
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopCommand::SetVncQuality(VncQuality::Medium))
+        );
+
+        // 2. When the command channel is full, rapid cycles coalesce and deliver once room opens.
+        cx.update_window(win, |_, _window, cx| {
+            view.update(cx, |v, cx| {
+                v.phase = Phase::Connected;
+                if let Some(sess) = &v.session {
+                    while sess.try_send(RemoteDesktopCommand::SetClipboardEnabled(false)) {}
+                }
+                v.cycle_vnc_quality(cx); // Low (owed)
+                v.cycle_vnc_quality(cx); // Lossless (replaces owed)
+                assert_eq!(v.vnc_quality, VncQuality::Lossless);
+                assert_eq!(v.owed_vnc_quality, Some(VncQuality::Lossless));
+            })
+        })
+        .unwrap();
+
+        // Drain the filler commands, advance clock past 100 ms retry timer -> Lossless arrives.
+        while rx.try_recv().is_ok() {}
+        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.run_until_parked();
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(RemoteDesktopCommand::SetVncQuality(VncQuality::Lossless))
+        );
+        cx.update(|cx| {
+            assert_eq!(view.read(cx).owed_vnc_quality, None);
+        });
     }
 }

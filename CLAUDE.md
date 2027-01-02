@@ -39,7 +39,7 @@ Read `README.md` and each crate's `README.md` before changing that crate. The de
 cargo fmt --all --check                    # rustfmt defaults; CI fails on unformatted code
 cargo build --release --workspace
 cargo clippy --release --workspace --all-targets -- -D warnings
-cargo test --release --workspace          # SSH, telnet, Mosh and ET tests need Docker; a missing fixture fails unless NEKOTERM_SSH_TESTS=skip / NEKOTERM_TELNET_TESTS=skip / NEKOTERM_RESILIENT_TESTS=skip
+cargo test --release --workspace          # SSH, telnet, Mosh, ET and remote-desktop tests need Docker; a missing fixture fails unless NEKOTERM_SSH_TESTS=skip / NEKOTERM_TELNET_TESTS=skip / NEKOTERM_RESILIENT_TESTS=skip / NEKOTERM_RD_TESTS=skip
 scripts/test-update-hooks.sh              # the update tests that need the cargo feature `update-test-hooks` (own target directory target/update-hooks)
 scripts/ci/check-no-test-hooks.sh          # builds --workspace --all-targets and fails if `nekoterm --version` says "test hooks"
 scripts/e2e-update.sh                      # update check, notice, install (local throwaway server and key; uses the hook build); no fixture needed
@@ -73,6 +73,7 @@ scripts/e2e-tmux.sh                        # tmux control mode ("Open tmux sessi
 crates/nekoterm-core/tests/fixture/fixture.sh stop
 crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
 crates/nekoterm-core/tests/fixture/resilient-fixture.sh stop
+crates/nekoterm-core/tests/fixture/rd-fixture.sh stop
 ```
 
 CI runs every `scripts/e2e*.sh` (the `e2e` job; which script is in which group: `scripts/ci/e2e-groups.txt`). A new script needs one line there, or the job fails; see "End-to-end scripts in CI" in `docs/testing.md`. A script must print `ok:`/`PASS` lines, and no `FAIL` or `skip` line, to pass.

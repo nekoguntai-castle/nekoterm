@@ -4243,6 +4243,53 @@ impl BookmarkEditor {
             ));
         }
         if !is_rdp {
+            let quality_pick = |q: nekoterm_core::remote_desktop::VncQuality,
+                                cx: &mut Context<Self>| {
+                segment(
+                    eid(format!("vnc-quality-{}", q.as_str())),
+                    q.label(),
+                    m.vnc_quality == q,
+                    &p,
+                    cx.listener(move |this, _e, _w, cx| {
+                        this.sync(cx);
+                        this.m.vnc_quality = q;
+                        this.on_changed(cx);
+                    }),
+                )
+            };
+            c = c.child(form_row(
+                "Quality",
+                Some(
+                    "High uses JPEG for photos while keeping text sharp; Lossless uses no JPEG."
+                        .into(),
+                ),
+                segmented(
+                    "vnc-quality",
+                    &p,
+                    vec![
+                        quality_pick(nekoterm_core::remote_desktop::VncQuality::Lossless, cx),
+                        quality_pick(nekoterm_core::remote_desktop::VncQuality::High, cx),
+                        quality_pick(nekoterm_core::remote_desktop::VncQuality::Medium, cx),
+                        quality_pick(nekoterm_core::remote_desktop::VncQuality::Low, cx),
+                    ],
+                ),
+                &p,
+            ));
+            c = c.child(form_row(
+                "Resize",
+                Some(
+                    "Off by default: resizing a VNC desktop changes it for everyone connected. Only works with single-screen servers that support ExtendedDesktopSize."
+                        .into(),
+                ),
+                self.check(
+                    "vnc-dynamic-resize".into(),
+                    "Resize remote desktop to fit pane",
+                    m.vnc_dynamic_resize,
+                    cx,
+                    |m| m.vnc_dynamic_resize = !m.vnc_dynamic_resize,
+                ),
+                &p,
+            ));
             c = c.child(form_row(
                 "TLS",
                 Some("For servers that offer VeNCrypt (TLS with a certificate). Enable only for trusted hosts with self-signed certificates: the first certificate is remembered for the host name exactly as typed here, and a different one later is refused until you trust it. Remove it under Settings > Security. With this on, a server that offers both TLS and a plain VNC password is connected over TLS, and a server that offers no TLS is refused.".into()),

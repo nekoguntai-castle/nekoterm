@@ -181,6 +181,17 @@ while IFS= read -r f || [ -n "$f" ]; do
       e2e_mixed=true
       ;;
 
+    # Remote desktop (VNC/RDP): core real-server tests, fixture and runner.
+    crates/nekoterm-core/tests/vnc_real.rs \
+    | crates/nekoterm-core/tests/fixture/rd/* \
+    | crates/nekoterm-core/tests/fixture/rd-fixture.sh \
+    | scripts/ci/rd-tests.sh)
+      lint=true
+      rust_test=true
+      cross_windows=true
+      docker=true
+      ;;
+
     # SSH / SFTP / telnet core integration tests & runners.
     crates/nekoterm-core/tests/ssh_* \
     | crates/nekoterm-core/tests/sftp_* \

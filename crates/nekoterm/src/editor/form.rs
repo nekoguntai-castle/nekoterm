@@ -132,6 +132,8 @@ pub struct FormModel {
     pub rdp_security_mode: RdpSecurityMode,
     pub rdp_clipboard_mode: RdpClipboardMode,
     pub rdp_dynamic_resize: bool,
+    pub vnc_quality: nekoterm_core::remote_desktop::VncQuality,
+    pub vnc_dynamic_resize: bool,
     pub rd_view_only: bool,
     pub rd_scale_to_fit: bool,
     // overrides
@@ -419,6 +421,8 @@ impl FormModel {
             rdp_security_mode: RdpSecurityMode::Auto,
             rdp_clipboard_mode: RdpClipboardMode::Off,
             rdp_dynamic_resize: true,
+            vnc_quality: nekoterm_core::remote_desktop::VncQuality::High,
+            vnc_dynamic_resize: false,
             rd_view_only: false,
             rd_scale_to_fit: true,
             profile_id: b.profile_id.clone(),
@@ -610,6 +614,9 @@ impl FormModel {
                 m.rd_view_only = v.view_only;
                 m.rd_scale_to_fit = v.scale_to_fit;
                 m.rdp_tls_accept_self_signed = v.tls_accept_self_signed;
+                m.vnc_quality =
+                    nekoterm_core::remote_desktop::VncQuality::parse_lenient(&v.quality);
+                m.vnc_dynamic_resize = v.dynamic_resize;
             }
             other => {
                 m.kind = Kind::Other(other.kind_str());
@@ -810,6 +817,8 @@ impl FormModel {
                 v.view_only = self.rd_view_only;
                 v.scale_to_fit = self.rd_scale_to_fit;
                 v.tls_accept_self_signed = self.rdp_tls_accept_self_signed;
+                v.quality = self.vnc_quality.as_stored_str().to_string();
+                v.dynamic_resize = self.vnc_dynamic_resize;
                 b.session = Session::Vnc(v);
             }
             Kind::Other(_) => {}
@@ -2708,6 +2717,60 @@ mod tests {
         // An old record without the key reads as off, and off is not written.
         let json = serde_json::to_value(&saved.session).unwrap();
         assert!(json.get("tls_accept_self_signed").is_none(), "{json}");
+    }
+
+    #[test]
+    fn vnc_form_round_trips_quality_and_dynamic_resize() {
+        use nekoterm_core::remote_desktop::VncQuality;
+
+        let vnc = Bookmark::vnc("lab", "lab.example");
+        let orig = FormModel::from_bookmark(&vnc);
+        assert_eq!(orig.vnc_quality, VncQuality::High);
+        assert!(!orig.vnc_dynamic_resize);
+
+        let mut saved = vnc.clone();
+        orig.apply_to(&mut saved);
+        assert!(
+            matches!(&saved.session, Session::Vnc(v) if v.quality.is_empty() && !v.dynamic_resize)
+        );
+        let json = serde_json::to_value(&saved.session).unwrap();
+        assert!(json.get("quality").is_none(), "{json}");
+        assert!(json.get("dynamic_resize").is_none(), "{json}");
+
+        for (q, stored) in [
+            (VncQuality::Lossless, "lossless"),
+            (VncQuality::Medium, "medium"),
+            (VncQuality::Low, "low"),
+            (VncQuality::High, ""),
+        ] {
+            let mut m = orig.clone();
+            m.vnc_quality = q;
+            m.vnc_dynamic_resize = q != VncQuality::High;
+            if q != VncQuality::High {
+                assert_ne!(m, orig);
+            }
+            let mut b = vnc.clone();
+            m.apply_to(&mut b);
+            match &b.session {
+                Session::Vnc(v) => {
+                    assert_eq!(v.quality, stored);
+                    assert_eq!(v.dynamic_resize, q != VncQuality::High);
+                }
+                other => panic!("expected VNC session, got {other:?}"),
+            }
+            let reloaded = FormModel::from_bookmark(&b);
+            assert_eq!(reloaded.vnc_quality, q);
+            assert_eq!(reloaded.vnc_dynamic_resize, q != VncQuality::High);
+        }
+
+        // Lenient load for stored "high" or unknown future values.
+        for raw in ["high", "HIGH", "future-mode"] {
+            let mut b = vnc.clone();
+            if let Session::Vnc(ref mut v) = b.session {
+                v.quality = raw.into();
+            }
+            assert_eq!(FormModel::from_bookmark(&b).vnc_quality, VncQuality::High);
+        }
     }
 
     #[test]

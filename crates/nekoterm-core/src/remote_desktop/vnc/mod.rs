@@ -1,5 +1,14 @@
-//! Pure-Rust VNC / RFB 3.3, 3.7, and 3.8 client (RFC 6143).
+//! Pure-Rust VNC / RFB 3.3, 3.7, and 3.8 client (RFC 6143) with Tight, ZRLE, Zlib, CopyRect,
+//! Raw, LastRect, DesktopSize, and ExtendedDesktopSize/SetDesktopSize support.
 
+pub mod desktop_size;
+pub mod tight;
+pub mod zrle;
+
+pub use tight::decode_tight;
+pub use zrle::decode_zrle;
+
+use self::desktop_size::VncDesktopSizeState;
 use super::framebuffer::{
     DirtyRect, Framebuffer, MAX_FB_BYTES, MAX_ZLIB_COMPRESSED_BYTES, PixelFormat, ZlibDecoder,
     validate_dimensions,
@@ -7,8 +16,8 @@ use super::framebuffer::{
 use super::liveness;
 use super::{
     DisconnectReason, MAX_CLIPBOARD_BYTES, MAX_DESKTOP_NAME_LEN, NegotiatedSecurity,
-    RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent,
-    ResizeOutcome, ResizeResult, sanitize_clipboard, sanitize_text, send_frame_updated,
+    RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopError, RemoteDesktopEvent, VncQuality,
+    sanitize_clipboard, sanitize_text, send_frame_updated,
 };
 use des::Des;
 use des::cipher::{BlockCipherEncrypt, KeyInit, array::Array};
@@ -52,16 +61,123 @@ const SRV_SET_COLOUR_MAP: u8 = 1;
 const SRV_BELL: u8 = 2;
 const SRV_CUT_TEXT: u8 = 3;
 
-// Encodings (RFC 6143 §7.7)
+// Encodings (RFC 6143 §7.7 + community extensions)
 const ENC_RAW: i32 = 0;
 const ENC_COPY_RECT: i32 = 1;
 const ENC_ZLIB: i32 = 6;
+const ENC_TIGHT: i32 = 7;
+const ENC_ZRLE: i32 = 16;
 const ENC_DESKTOP_SIZE: i32 = -223;
+const ENC_LAST_RECT: i32 = -224;
+const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
+
+// Compression level pseudo-encodings (-256 + level, 0..=9)
+const ENC_COMPRESS_LEVEL_2: i32 = -254;
+const ENC_COMPRESS_LEVEL_6: i32 = -250;
+const ENC_COMPRESS_LEVEL_9: i32 = -247;
+
+// JPEG quality level pseudo-encodings (-32 + quality, 0..=9)
+const ENC_JPEG_QUALITY_2: i32 = -30;
+const ENC_JPEG_QUALITY_6: i32 = -26;
+const ENC_JPEG_QUALITY_8: i32 = -24;
 
 // Keysyms for Ctrl+Alt+Del
 const KEYSYM_CTRL_L: u32 = 0xFFE3;
 const KEYSYM_ALT_L: u32 = 0xFFE9;
 const KEYSYM_DELETE: u32 = 0xFFFF;
+
+impl VncQuality {
+    /// Whether this preset offers Tight JPEG quality pseudo-encodings.
+    pub fn jpeg_offered(self) -> bool {
+        !matches!(self, VncQuality::Lossless)
+    }
+
+    /// Ordered RFB `SetEncodings` list for this quality preset.
+    pub fn encodings(self) -> Vec<i32> {
+        let mut encs = vec![
+            ENC_TIGHT,
+            ENC_ZRLE,
+            ENC_ZLIB,
+            ENC_COPY_RECT,
+            ENC_RAW,
+            ENC_DESKTOP_SIZE,
+            ENC_LAST_RECT,
+            ENC_EXTENDED_DESKTOP_SIZE,
+        ];
+        match self {
+            VncQuality::Lossless => {
+                encs.push(ENC_COMPRESS_LEVEL_6);
+            }
+            VncQuality::High => {
+                encs.push(ENC_JPEG_QUALITY_8);
+                encs.push(ENC_COMPRESS_LEVEL_2);
+            }
+            VncQuality::Medium => {
+                encs.push(ENC_JPEG_QUALITY_6);
+                encs.push(ENC_COMPRESS_LEVEL_6);
+            }
+            VncQuality::Low => {
+                encs.push(ENC_JPEG_QUALITY_2);
+                encs.push(ENC_COMPRESS_LEVEL_9);
+            }
+        }
+        encs
+    }
+}
+
+/// Persistent zlib streams for one VNC connection: Zlib (6), ZRLE (16), and the 4 Tight (7)
+/// streams. Lives for the whole connection and is NEVER reset by resize or `SetEncodings`
+/// (Tight streams are reset only by the low 4 bits of a Tight compression-control byte).
+#[derive(Debug, Default)]
+pub struct VncDecoders {
+    pub zlib: ZlibDecoder,
+    pub zrle: ZlibDecoder,
+    pub tight: [ZlibDecoder; 4],
+}
+
+impl VncDecoders {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Tracks cumulative decoded bytes within a single `FramebufferUpdate`, capped at `2 * MAX_FB_BYTES`.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodeBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl Default for DecodeBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecodeBudget {
+    pub const DEFAULT_LIMIT: usize = 2 * MAX_FB_BYTES;
+
+    pub fn new() -> Self {
+        Self {
+            used: 0,
+            limit: Self::DEFAULT_LIMIT,
+        }
+    }
+
+    pub fn charge(&mut self, bytes: usize) -> Result<(), RemoteDesktopError> {
+        let next = self
+            .used
+            .checked_add(bytes)
+            .filter(|&b| b <= self.limit)
+            .ok_or_else(|| {
+                RemoteDesktopError::Protocol(
+                    "VNC FramebufferUpdate exceeds cumulative byte budget".into(),
+                )
+            })?;
+        self.used = next;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RfbVersion {
@@ -129,7 +245,7 @@ pub fn vnc_des_response(password: &str, challenge: &[u8; 16]) -> Zeroizing<[u8; 
     out
 }
 
-async fn read_u8<R: AsyncRead + Unpin>(r: &mut R) -> Result<u8, RemoteDesktopError> {
+pub(crate) async fn read_u8<R: AsyncRead + Unpin>(r: &mut R) -> Result<u8, RemoteDesktopError> {
     r.read_u8()
         .await
         .map_err(|e| RemoteDesktopError::Io(e.to_string()))
@@ -153,7 +269,7 @@ async fn read_i32_be<R: AsyncRead + Unpin>(r: &mut R) -> Result<i32, RemoteDeskt
         .map_err(|e| RemoteDesktopError::Io(e.to_string()))
 }
 
-async fn read_exact<R: AsyncRead + Unpin>(
+pub(crate) async fn read_exact<R: AsyncRead + Unpin>(
     r: &mut R,
     buf: &mut [u8],
 ) -> Result<(), RemoteDesktopError> {
@@ -259,19 +375,6 @@ fn encode_client_cut_text(text: &str) -> Vec<u8> {
     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     out.extend_from_slice(&bytes);
     out
-}
-
-/// Add `n` decoded bytes to the running total of one FramebufferUpdate; an error once it passes the
-/// cumulative budget.
-fn charge_decoded(total: usize, n: usize) -> Result<usize, RemoteDesktopError> {
-    total
-        .checked_add(n)
-        .filter(|&b| b <= 2 * MAX_FB_BYTES)
-        .ok_or_else(|| {
-            RemoteDesktopError::Protocol(
-                "VNC FramebufferUpdate exceeds cumulative byte budget".into(),
-            )
-        })
 }
 
 fn decode_rfb_text(raw: &[u8]) -> String {
@@ -765,12 +868,10 @@ where
             let msg = if reason.is_empty() {
                 if status == 2 {
                     "too many failed authentication attempts".into()
+                } else if negotiated.auth == SubAuth::Plain {
+                    "wrong user name or password".into()
                 } else {
-                    if negotiated.auth == SubAuth::Plain {
-                        "wrong user name or password".into()
-                    } else {
-                        "wrong VNC password".into()
-                    }
+                    "wrong VNC password".into()
                 }
             } else {
                 reason
@@ -781,10 +882,7 @@ where
 
     // 4. ClientInit (shared = 1)
     write_all(writer, &[1u8]).await?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    flush(writer).await?;
 
     // 5. ServerInit
     let init_w = read_u16_be(reader).await?;
@@ -816,22 +914,31 @@ where
     let set_pf = encode_set_pixel_format(active_pf);
     write_all(writer, &set_pf).await?;
 
-    let set_enc = encode_set_encodings(&[ENC_ZLIB, ENC_COPY_RECT, ENC_RAW, ENC_DESKTOP_SIZE]);
+    let set_enc = encode_set_encodings(&config.vnc_quality.encodings());
     write_all(writer, &set_enc).await?;
 
     let req = encode_fb_update_request(false, 0, 0, init_w, init_h);
     write_all(writer, &req).await?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+    flush(writer).await?;
 
     Ok((desktop_name, init_w, init_h))
 }
 
+struct SessionState {
+    view_only: bool,
+    fb_w: u16,
+    fb_h: u16,
+    current_quality: VncQuality,
+    /// True once JPEG has been offered in this connection. In-flight updates sent before the
+    /// server processes a switch to `Lossless` may still carry Tight JPEG, whereas a connection
+    /// that started in `Lossless` and never offered JPEG strictly rejects Tight JPEG.
+    jpeg_ever_offered: bool,
+    desktop_size: VncDesktopSizeState,
+}
+
 async fn handle_vnc_command<W: AsyncWrite + Unpin>(
     cmd: RemoteDesktopCommand,
-    view_only: &mut bool,
+    st: &mut SessionState,
     writer: &mut W,
     ev_tx: &mpsc::Sender<RemoteDesktopEvent>,
 ) -> Result<bool, RemoteDesktopError> {
@@ -845,30 +952,27 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
             return Ok(false);
         }
         RemoteDesktopCommand::SetViewOnly(v) => {
-            *view_only = v;
+            st.view_only = v;
+            if v {
+                st.desktop_size.cancel_resize();
+            }
         }
         RemoteDesktopCommand::Pointer { x, y, buttons } => {
-            if !*view_only {
+            if !st.view_only {
                 let pkt = encode_pointer_event(x, y, buttons);
                 write_all(writer, &pkt).await?;
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                flush(writer).await?;
             }
         }
         RemoteDesktopCommand::Key { keysym, down, .. } => {
-            if !*view_only && keysym != 0 {
+            if !st.view_only && keysym != 0 {
                 let pkt = encode_key_event(keysym, down);
                 write_all(writer, &pkt).await?;
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                flush(writer).await?;
             }
         }
         RemoteDesktopCommand::SendCtrlAltDel => {
-            if !*view_only {
+            if !st.view_only {
                 for (ks, down) in [
                     (KEYSYM_CTRL_L, true),
                     (KEYSYM_ALT_L, true),
@@ -880,39 +984,49 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
                     let pkt = encode_key_event(ks, down);
                     write_all(writer, &pkt).await?;
                 }
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                flush(writer).await?;
             }
         }
         RemoteDesktopCommand::ClientClipboard(text) => {
-            if !*view_only {
+            if !st.view_only {
                 let pkt = encode_client_cut_text(&text);
                 write_all(writer, &pkt).await?;
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                flush(writer).await?;
             }
         }
-        // VNC has no desktop resize; every request still gets its outcome.
-        RemoteDesktopCommand::RequestResize { width, height, id } => {
-            let _ = ev_tx
-                .send(RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
-                    id,
-                    asked: (width, height),
-                    result: ResizeResult::Unsupported,
-                }))
-                .await;
+        RemoteDesktopCommand::SetVncQuality(q) => {
+            if q != st.current_quality {
+                st.current_quality = q;
+                st.jpeg_ever_offered |= q.jpeg_offered();
+                let set_enc = encode_set_encodings(&q.encodings());
+                write_all(writer, &set_enc).await?;
+                let req = encode_fb_update_request(false, 0, 0, st.fb_w, st.fb_h);
+                write_all(writer, &req).await?;
+                flush(writer).await?;
+            }
         }
-        RemoteDesktopCommand::CancelResize
-        | RemoteDesktopCommand::SetClipboardEnabled(_)
+        RemoteDesktopCommand::RequestResize { width, height, id } => {
+            let (pkt, outcome) = st.desktop_size.request_resize(
+                width,
+                height,
+                id,
+                st.view_only,
+                tokio::time::Instant::now(),
+            );
+            if let Some(bytes) = pkt {
+                write_all(writer, &bytes).await?;
+                flush(writer).await?;
+            }
+            let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(outcome)).await;
+        }
+        RemoteDesktopCommand::CancelResize => {
+            st.desktop_size.cancel_resize();
+        }
+        RemoteDesktopCommand::SetClipboardEnabled(_)
         | RemoteDesktopCommand::ClientClipboardImage(_)
         | RemoteDesktopCommand::RequestClipboardImage
         | RemoteDesktopCommand::SetAudioMuted(_)
-        | RemoteDesktopCommand::StopFolderSharing
-        | RemoteDesktopCommand::SetVncQuality(_) => {}
+        | RemoteDesktopCommand::StopFolderSharing => {}
     }
     Ok(true)
 }
@@ -1001,15 +1115,32 @@ where
 
     // A failed read that the liveness reader marked as a lost link is reported as such.
     let result: Result<(), RemoteDesktopError> = async {
-        let mut view_only = config.view_only;
-        let mut fb_w = init_w;
-        let mut fb_h = init_h;
-        let mut zlib = ZlibDecoder::new();
+        let mut st = SessionState {
+            view_only: config.view_only,
+            fb_w: init_w,
+            fb_h: init_h,
+            current_quality: config.vnc_quality,
+            jpeg_ever_offered: config.vnc_quality.jpeg_offered(),
+            desktop_size: VncDesktopSizeState::new(init_w, init_h),
+        };
+        let mut decoders = VncDecoders::new();
         let mut scratch = Vec::<u8>::new();
         let bpp = active_pf.bytes_per_pixel()?;
 
         loop {
+            let answer_deadline = st.desktop_size.answer_deadline();
             tokio::select! {
+                // Expire an unanswered SetDesktopSize after RESIZE_ANSWER_WAIT.
+                () = async {
+                    match answer_deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(o) = st.desktop_size.expire_in_flight(tokio::time::Instant::now()) {
+                        let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
+                    }
+                }
                 // A quiet desktop sends nothing at all: ask for one pixel (not incremental, so the
                 // server must answer) and a dead link shows. Not input, so also in view-only.
                 () = tokio::time::sleep_until(
@@ -1018,39 +1149,43 @@ where
                     if prober.due(heard.last(), tokio::time::Instant::now()) {
                         let req = encode_fb_update_request(false, 0, 0, 1, 1);
                         write_all(&mut writer, &req).await?;
-                        writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                        flush(&mut writer).await?;
                     }
                 }
                 cmd_opt = cmd_rx.recv() => {
                     let Some(cmd) = cmd_opt else {
                         break;
                     };
-                    if !handle_vnc_command(cmd, &mut view_only, &mut writer, &ev_tx).await? {
+                    if !handle_vnc_command(cmd, &mut st, &mut writer, &ev_tx).await? {
                         return Ok(());
                     }
                 }
                 msg_res = read_u8(&mut reader) => {
-                    let msg_type = match msg_res {
-                        Ok(t) => t,
-                        Err(e) => return Err(e),
-                    };
+                    let msg_type = msg_res?;
                     match msg_type {
                         SRV_FB_UPDATE => {
                             let _pad = read_u8(&mut reader).await?;
                             let num_rects = read_u16_be(&mut reader).await?;
-                            if num_rects > MAX_VNC_RECTS {
+                            let expect_last_rect = num_rects == u16::MAX;
+                            if !expect_last_rect && num_rects > MAX_VNC_RECTS {
                                 return Err(RemoteDesktopError::Protocol(format!(
                                     "VNC FramebufferUpdate rectangle count {num_rects} exceeds limit {MAX_VNC_RECTS}"
                                 )));
                             }
+                            let max_iters: usize = if expect_last_rect {
+                                usize::from(MAX_VNC_RECTS) + 1
+                            } else {
+                                usize::from(num_rects)
+                            };
                             let mut dirty: Option<DirtyRect> = None;
-                            let mut resized = false;
-                            let mut total_decoded_bytes = 0usize;
+                            let mut needs_non_incremental = false;
+                            let mut budget = DecodeBudget::new();
+                            let mut saw_last_rect = false;
 
-                            for _ in 0..num_rects {
+                            for iter in 0..max_iters {
                                 match cmd_rx.try_recv() {
                                     Ok(cmd) => {
-                                        if !handle_vnc_command(cmd, &mut view_only, &mut writer, &ev_tx).await? {
+                                        if !handle_vnc_command(cmd, &mut st, &mut writer, &ev_tx).await? {
                                             return Ok(());
                                         }
                                     }
@@ -1071,6 +1206,16 @@ where
                                 let h = read_u16_be(&mut reader).await?;
                                 let enc = read_i32_be(&mut reader).await?;
 
+                                if enc == ENC_LAST_RECT {
+                                    saw_last_rect = true;
+                                    break;
+                                }
+                                if expect_last_rect && iter == usize::from(MAX_VNC_RECTS) {
+                                    return Err(RemoteDesktopError::Protocol(format!(
+                                        "VNC FramebufferUpdate with LastRect marker exceeded {MAX_VNC_RECTS} rectangles without LastRect"
+                                    )));
+                                }
+
                                 match enc {
                                     ENC_DESKTOP_SIZE => {
                                         {
@@ -1079,10 +1224,65 @@ where
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                                             guard.resize(w, h)?;
                                         }
-                                        fb_w = w;
-                                        fb_h = h;
-                                        resized = true;
+                                        st.fb_w = w;
+                                        st.fb_h = h;
+                                        st.desktop_size.on_legacy_resize(w, h);
+                                        needs_non_incremental = true;
+                                        let _ = ev_tx
+                                            .send(RemoteDesktopEvent::Resized {
+                                                width: w,
+                                                height: h,
+                                            })
+                                            .await;
                                         dirty = Some(DirtyRect { x: 0, y: 0, width: w, height: h });
+                                    }
+                                    ENC_EXTENDED_DESKTOP_SIZE => {
+                                        let mut hdr = [0u8; 4];
+                                        read_exact(&mut reader, &mut hdr).await?;
+                                        let num_screens = usize::from(hdr[0]);
+                                        let mut payload = Vec::with_capacity(4 + num_screens * 16);
+                                        payload.extend_from_slice(&hdr);
+                                        if num_screens > 0 {
+                                            payload.resize(4 + num_screens * 16, 0);
+                                            read_exact(&mut reader, &mut payload[4..]).await?;
+                                        }
+                                        let action = st.desktop_size.on_extended_desktop_size(
+                                            x,
+                                            y,
+                                            w,
+                                            h,
+                                            &payload,
+                                        )?;
+                                        if let Some(supported) = action.support_changed {
+                                            let _ = ev_tx
+                                                .send(RemoteDesktopEvent::DynamicResizeSupported(supported))
+                                                .await;
+                                        }
+                                        if let Some(outcome) = action.resize_outcome {
+                                            let _ = ev_tx
+                                                .send(RemoteDesktopEvent::ResizeOutcome(outcome))
+                                                .await;
+                                        }
+                                        if let Some((nw, nh)) = action.resize_fb {
+                                            {
+                                                let mut guard = fb
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                guard.resize(nw, nh)?;
+                                            }
+                                            st.fb_w = nw;
+                                            st.fb_h = nh;
+                                            dirty = None;
+                                            let _ = ev_tx
+                                                .send(RemoteDesktopEvent::Resized {
+                                                    width: nw,
+                                                    height: nh,
+                                                })
+                                                .await;
+                                        }
+                                        // Never set needs_non_incremental = true here: RFB spec
+                                        // forbids answering ExtendedDesktopSize with a
+                                        // non-incremental request (would cause an infinite loop).
                                     }
                                     ENC_RAW => {
                                         let rect = {
@@ -1092,7 +1292,7 @@ where
                                             guard.validate_rect(x, y, w, h)?
                                         };
                                         let raw_len = (w as usize) * (h as usize) * bpp;
-                                        total_decoded_bytes = charge_decoded(total_decoded_bytes, raw_len)?;
+                                        budget.charge(raw_len)?;
                                         if raw_len > 0 {
                                             scratch.resize(raw_len, 0);
                                             read_exact(&mut reader, &mut scratch[..raw_len]).await?;
@@ -1109,9 +1309,21 @@ where
                                     ENC_COPY_RECT => {
                                         let src_x = read_u16_be(&mut reader).await?;
                                         let src_y = read_u16_be(&mut reader).await?;
-                                        let rect = DirtyRect { x, y, width: w, height: h };
-                                        let rect_bytes = (w as usize) * (h as usize) * bpp;
-                                        total_decoded_bytes = charge_decoded(total_decoded_bytes, rect_bytes)?;
+                                        let rect = {
+                                            let guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.validate_rect(x, y, w, h)?
+                                        };
+                                        let rect_bytes = usize::from(w)
+                                            .checked_mul(usize::from(h))
+                                            .and_then(|p| p.checked_mul(bpp))
+                                            .ok_or_else(|| {
+                                                RemoteDesktopError::Protocol(
+                                                    "VNC CopyRect byte size overflow".into(),
+                                                )
+                                            })?;
+                                        budget.charge(rect_bytes)?;
                                         {
                                             let mut guard = fb
                                                 .lock()
@@ -1131,7 +1343,7 @@ where
                                             guard.validate_rect(x, y, w, h)?
                                         };
                                         let expected = (w as usize) * (h as usize) * bpp;
-                                        total_decoded_bytes = charge_decoded(total_decoded_bytes, expected)?;
+                                        budget.charge(expected)?;
                                         let comp_len = read_u32_be(&mut reader).await? as usize;
                                         if comp_len > MAX_ZLIB_COMPRESSED_BYTES {
                                             return Err(RemoteDesktopError::Protocol(format!(
@@ -1142,7 +1354,7 @@ where
                                         if comp_len > 0 {
                                             read_exact(&mut reader, &mut scratch[..comp_len]).await?;
                                         }
-                                        let decoded = zlib.decompress_exact(&scratch[..comp_len], expected)?;
+                                        let decoded = decoders.zlib.decompress_exact(&scratch[..comp_len], expected)?;
                                         if !rect.is_empty() {
                                             let mut guard = fb
                                                 .lock()
@@ -1154,12 +1366,75 @@ where
                                             None => rect,
                                         });
                                     }
+                                    ENC_ZRLE => {
+                                        let rect = {
+                                            let guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.validate_rect(x, y, w, h)?
+                                        };
+                                        let expected_bgra = usize::from(w)
+                                            .checked_mul(usize::from(h))
+                                            .and_then(|p| p.checked_mul(4))
+                                            .ok_or_else(|| {
+                                                RemoteDesktopError::Protocol(
+                                                    "ZRLE rectangle size overflow".into(),
+                                                )
+                                            })?;
+                                        budget.charge(expected_bgra)?;
+                                        let comp_len = read_u32_be(&mut reader).await? as usize;
+                                        if comp_len > MAX_ZLIB_COMPRESSED_BYTES {
+                                            return Err(RemoteDesktopError::Protocol(format!(
+                                                "ZRLE rectangle length {comp_len} exceeds limit"
+                                            )));
+                                        }
+                                        scratch.resize(comp_len, 0);
+                                        if comp_len > 0 {
+                                            read_exact(&mut reader, &mut scratch[..comp_len]).await?;
+                                        }
+                                        let mut bgra = vec![0u8; expected_bgra];
+                                        decode_zrle(&scratch[..comp_len], &mut decoders, rect, &mut bgra)?;
+                                        if !rect.is_empty() {
+                                            let mut guard = fb
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            guard.write_bgra_rect(rect, &bgra)?;
+                                        }
+                                        dirty = Some(match dirty {
+                                            Some(d) => d.union(rect),
+                                            None => rect,
+                                        });
+                                    }
+                                    ENC_TIGHT => {
+                                        let rect = DirtyRect { x, y, width: w, height: h };
+                                        decode_tight(
+                                            &mut reader,
+                                            &mut decoders,
+                                            rect,
+                                            st.jpeg_ever_offered,
+                                            &fb,
+                                            &mut budget,
+                                        )
+                                        .await?;
+                                        if !rect.is_empty() {
+                                            dirty = Some(match dirty {
+                                                Some(d) => d.union(rect),
+                                                None => rect,
+                                            });
+                                        }
+                                    }
                                     other => {
                                         return Err(RemoteDesktopError::Protocol(format!(
                                             "unsupported VNC encoding {other}"
                                         )));
                                     }
                                 }
+                            }
+
+                            if expect_last_rect && !saw_last_rect {
+                                return Err(RemoteDesktopError::Protocol(format!(
+                                    "VNC FramebufferUpdate with LastRect marker exceeded {MAX_VNC_RECTS} rectangles without LastRect"
+                                )));
                             }
 
                             if scratch.capacity() > SCRATCH_SHRINK_THRESHOLD {
@@ -1169,9 +1444,15 @@ where
                             if let Some(d) = dirty {
                                 send_frame_updated(&ev_tx, d);
                             }
-                            let req = encode_fb_update_request(!resized, 0, 0, fb_w, fb_h);
+                            let req = encode_fb_update_request(
+                                !needs_non_incremental,
+                                0,
+                                0,
+                                st.fb_w,
+                                st.fb_h,
+                            );
                             write_all(&mut writer, &req).await?;
-                            writer.flush().await.map_err(|e| RemoteDesktopError::Io(e.to_string()))?;
+                            flush(&mut writer).await?;
                         }
                         SRV_SET_COLOUR_MAP => {
                             let _pad = read_u8(&mut reader).await?;
@@ -1234,10 +1515,62 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote_desktop::{RemoteDesktopProtocol, RemoteDesktopSession};
+    use crate::remote_desktop::{
+        RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome, ResizeResult,
+    };
     use flate2::{Compress, Compression, FlushCompress};
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    /// Read client's initial SetPixelFormat (20), SetEncodings (4 + N*4), and
+    /// FramebufferUpdateRequest (10), returning the list of advertised encoding ids.
+    async fn read_vnc_setup<R: AsyncRead + Unpin>(r: &mut R) -> Vec<i32> {
+        let mut set_pf = [0u8; 20];
+        r.read_exact(&mut set_pf).await.unwrap();
+        assert_eq!(set_pf[0], MSG_SET_PIXEL_FORMAT);
+        let encs = read_set_encodings_msg(r).await;
+        let mut req = [0u8; 10];
+        r.read_exact(&mut req).await.unwrap();
+        assert_eq!(req[0], MSG_FB_UPDATE_REQUEST);
+        encs
+    }
+
+    async fn read_set_encodings_msg<R: AsyncRead + Unpin>(r: &mut R) -> Vec<i32> {
+        let mut hdr = [0u8; 4];
+        r.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], MSG_SET_ENCODINGS);
+        let count = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let mut encs = Vec::with_capacity(count);
+        for _ in 0..count {
+            encs.push(r.read_i32().await.unwrap());
+        }
+        encs
+    }
+
+    #[test]
+    fn quality_presets_emit_expected_encodings_and_jpeg_flag() {
+        assert!(!VncQuality::Lossless.jpeg_offered());
+        assert!(VncQuality::High.jpeg_offered());
+        assert!(VncQuality::Medium.jpeg_offered());
+        assert!(VncQuality::Low.jpeg_offered());
+
+        assert_eq!(
+            VncQuality::Lossless.encodings(),
+            vec![7, 16, 6, 1, 0, -223, -224, -308, -250]
+        );
+        assert_eq!(
+            VncQuality::High.encodings(),
+            vec![7, 16, 6, 1, 0, -223, -224, -308, -24, -254]
+        );
+        assert_eq!(
+            VncQuality::Medium.encodings(),
+            vec![7, 16, 6, 1, 0, -223, -224, -308, -26, -250]
+        );
+        assert_eq!(
+            VncQuality::Low.encodings(),
+            vec![7, 16, 6, 1, 0, -223, -224, -308, -30, -247]
+        );
+    }
 
     #[test]
     fn vnc_des_matches_known_rfb_vector() {
@@ -1338,12 +1671,8 @@ mod tests {
                 .unwrap();
             sock.write_all(title).await.unwrap();
 
-            // Read SetPixelFormat (20), SetEncodings (4 + 4*4 = 20), FramebufferUpdateRequest (10)
-            let mut setup = [0u8; 50];
-            sock.read_exact(&mut setup).await.unwrap();
-            assert_eq!(setup[0], MSG_SET_PIXEL_FORMAT);
-            assert_eq!(setup[20], MSG_SET_ENCODINGS);
-            assert_eq!(setup[40], MSG_FB_UPDATE_REQUEST);
+            let encs = read_vnc_setup(&mut sock).await;
+            assert_eq!(encs, VncQuality::High.encodings());
 
             // Send FramebufferUpdate with Raw (2x2 at 0,0) + CopyRect (to 2,0 from 0,0) + Zlib (2x2 at 4,0)
             let mut update = Vec::new();
@@ -1648,7 +1977,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_oversized_rect_count_and_cumulative_byte_budget() {
-        // Case 1: num_rects > MAX_VNC_RECTS (4097)
+        // Case 1: num_rects > MAX_VNC_RECTS (4097, not 65535)
         let (srv, cli) = tokio::io::duplex(4096);
         let (srv_r, mut srv_w) = tokio::io::split(srv);
         let (cli_r, cli_w) = tokio::io::split(cli);
@@ -1669,8 +1998,7 @@ mod tests {
                 .await
                 .unwrap();
             srv_w.write_all(&0u32.to_be_bytes()).await.unwrap();
-            let mut setup = [0u8; 50];
-            srv_r.read_exact(&mut setup).await.unwrap();
+            let _ = read_vnc_setup(&mut srv_r).await;
             // Send SRV_FB_UPDATE with num_rects = 4097
             srv_w
                 .write_all(&[SRV_FB_UPDATE, 0, 0x10, 0x01])
@@ -1715,8 +2043,7 @@ mod tests {
                 .await
                 .unwrap();
             srv2_w.write_all(&0u32.to_be_bytes()).await.unwrap();
-            let mut setup = [0u8; 50];
-            srv_r.read_exact(&mut setup).await.unwrap();
+            let _ = read_vnc_setup(&mut srv_r).await;
             // 3 CopyRects of 4096x2048 => 3 * MAX_FB_BYTES > 2 * MAX_FB_BYTES
             let mut upd = vec![SRV_FB_UPDATE, 0];
             upd.extend_from_slice(&3u16.to_be_bytes());
@@ -1775,8 +2102,7 @@ mod tests {
                 .await
                 .unwrap();
             srv_w.write_all(&0u32.to_be_bytes()).await.unwrap();
-            let mut setup = [0u8; 50];
-            srv_r.read_exact(&mut setup).await.unwrap();
+            let _ = read_vnc_setup(&mut srv_r).await;
 
             // Only the 2nd key (0x0062) should arrive; the 1st key (0x0061) and 3rd pointer must be blocked.
             let mut key_pkt = [0u8; 8];
@@ -1941,7 +2267,6 @@ mod tests {
             choose_security(&[SEC_VENCRYPT], false, false).unwrap(),
             SecChoice::VeNCrypt
         );
-        // No password and a password-only server that also has VeNCrypt: VeNCrypt decides later.
         // Types we do not speak: the error names them and a workaround.
         let err = choose_security(&[30, 113], true, false)
             .unwrap_err()
@@ -2065,10 +2390,10 @@ mod tests {
 
     // ---- end to end through a real TLS server -------------------------------------------
 
-    const CERT_A: &[u8] = include_bytes!("testdata/vnc-a.cert.der");
-    const KEY_A: &[u8] = include_bytes!("testdata/vnc-a.key.der");
-    const CERT_B: &[u8] = include_bytes!("testdata/vnc-b.cert.der");
-    const KEY_B: &[u8] = include_bytes!("testdata/vnc-b.key.der");
+    const CERT_A: &[u8] = include_bytes!("../testdata/vnc-a.cert.der");
+    const KEY_A: &[u8] = include_bytes!("../testdata/vnc-a.key.der");
+    const CERT_B: &[u8] = include_bytes!("../testdata/vnc-b.cert.der");
+    const KEY_B: &[u8] = include_bytes!("../testdata/vnc-b.key.der");
 
     fn fingerprint(der: &[u8]) -> String {
         use base64::Engine as _;
@@ -2174,8 +2499,7 @@ mod tests {
                 .await
                 .unwrap();
             tls.write_all(&0u32.to_be_bytes()).await.unwrap();
-            let mut setup = [0u8; 50];
-            let _ = tls.read_exact(&mut setup).await;
+            let _ = read_vnc_setup(&mut tls).await;
             true
         });
         (port, task)
@@ -2499,8 +2823,7 @@ mod tests {
                 .await
                 .unwrap();
             sock.write_all(&0u32.to_be_bytes()).await.unwrap();
-            let mut setup = [0u8; 50];
-            sock.read_exact(&mut setup).await.unwrap();
+            let _ = read_vnc_setup(&mut sock).await;
         });
 
         let cfg = RemoteDesktopConfig {
@@ -2521,31 +2844,37 @@ mod tests {
 
     use crate::remote_desktop::liveness;
 
-    /// A mock RFB 3.8 server (no login, 8x8) over an in-memory stream, handshake done.
+    /// A mock RFB 3.8 server (no login, configurable size/quality) over an in-memory stream,
+    /// handshake done.
     struct MockVnc {
         srv_r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
         srv_w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        fb: Arc<Mutex<Framebuffer>>,
         cmd_tx: mpsc::Sender<RemoteDesktopCommand>,
         ev_rx: mpsc::Receiver<RemoteDesktopEvent>,
         cli: tokio::task::JoinHandle<Result<(), RemoteDesktopError>>,
     }
 
-    async fn start_mock_vnc() -> MockVnc {
-        let (srv, cli_stream) = tokio::io::duplex(64 * 1024);
+    async fn start_mock_vnc_with(init_w: u16, init_h: u16, quality: VncQuality) -> MockVnc {
+        let (srv, cli_stream) = tokio::io::duplex(256 * 1024);
         let (mut srv_r, mut srv_w) = tokio::io::split(srv);
         let (cli_r, cli_w) = tokio::io::split(cli_stream);
         let cfg = RemoteDesktopConfig {
             protocol: RemoteDesktopProtocol::Vnc,
             host: "127.0.0.1".into(),
-            width: 8,
-            height: 8,
+            width: init_w,
+            height: init_h,
+            vnc_quality: quality,
             ..Default::default()
         };
-        let fb = Arc::new(Mutex::new(Framebuffer::new(8, 8).unwrap()));
+        let fb = Arc::new(Mutex::new(Framebuffer::new(init_w, init_h).unwrap()));
+        let fb_cli = Arc::clone(&fb);
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (ev_tx, mut ev_rx) = mpsc::channel(64);
         let cli =
-            tokio::spawn(async move { run_on_stream(cfg, cli_r, cli_w, fb, cmd_rx, ev_tx).await });
+            tokio::spawn(
+                async move { run_on_stream(cfg, cli_r, cli_w, fb_cli, cmd_rx, ev_tx).await },
+            );
         srv_w.write_all(b"RFB 003.008\n").await.unwrap();
         let mut ver = [0u8; 12];
         srv_r.read_exact(&mut ver).await.unwrap();
@@ -2553,17 +2882,16 @@ mod tests {
         assert_eq!(srv_r.read_u8().await.unwrap(), SEC_NONE);
         srv_w.write_all(&0u32.to_be_bytes()).await.unwrap();
         assert_eq!(srv_r.read_u8().await.unwrap(), 1, "shared flag");
-        srv_w.write_all(&8u16.to_be_bytes()).await.unwrap();
-        srv_w.write_all(&8u16.to_be_bytes()).await.unwrap();
+        srv_w.write_all(&init_w.to_be_bytes()).await.unwrap();
+        srv_w.write_all(&init_h.to_be_bytes()).await.unwrap();
         srv_w
             .write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
             .await
             .unwrap();
         srv_w.write_all(&4u32.to_be_bytes()).await.unwrap();
         srv_w.write_all(b"Mock").await.unwrap();
-        // SetPixelFormat, SetEncodings and the first FramebufferUpdateRequest.
-        let mut setup = [0u8; 50];
-        srv_r.read_exact(&mut setup).await.unwrap();
+        let encs = read_vnc_setup(&mut srv_r).await;
+        assert_eq!(encs, quality.encodings());
         loop {
             let ev = ev_rx.recv().await.expect("events");
             if matches!(ev, RemoteDesktopEvent::Connected { .. }) {
@@ -2573,10 +2901,15 @@ mod tests {
         MockVnc {
             srv_r,
             srv_w,
+            fb,
             cmd_tx,
             ev_rx,
             cli,
         }
+    }
+
+    async fn start_mock_vnc() -> MockVnc {
+        start_mock_vnc_with(8, 8, VncQuality::High).await
     }
 
     impl MockVnc {
@@ -2685,5 +3018,432 @@ mod tests {
         assert!(super::super::VNC_TLS_LABEL.contains("self-signed"));
         let msg = tls_not_offered().to_string();
         assert!(msg.contains(super::super::VNC_TLS_LABEL), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn last_rect_marker_stops_update_and_rejects_unbounded_65535() {
+        // 1. num_rects = 65535 with 1 Tight Fill rect + LastRect succeeds
+        let mut m = start_mock_vnc().await;
+        let mut upd = vec![SRV_FB_UPDATE, 0];
+        upd.extend_from_slice(&u16::MAX.to_be_bytes());
+        // Tight Fill 4x4 at (0,0), RGB(10, 20, 30)
+        upd.extend_from_slice(&0u16.to_be_bytes());
+        upd.extend_from_slice(&0u16.to_be_bytes());
+        upd.extend_from_slice(&4u16.to_be_bytes());
+        upd.extend_from_slice(&4u16.to_be_bytes());
+        upd.extend_from_slice(&ENC_TIGHT.to_be_bytes());
+        upd.extend_from_slice(&[0x80, 10, 20, 30]);
+        // LastRect pseudo-rectangle
+        upd.extend_from_slice(&[0; 8]);
+        upd.extend_from_slice(&ENC_LAST_RECT.to_be_bytes());
+        m.srv_w.write_all(&upd).await.unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), m.ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev, RemoteDesktopEvent::FrameUpdated { .. }),
+            "{ev:?}"
+        );
+        assert_eq!(
+            m.fb.lock().unwrap().pixel_bgra(2, 2),
+            Some([30, 20, 10, 255])
+        );
+        assert_eq!(m.read_request().await, FULL_REQUEST);
+        assert!(m.disconnect().await.is_ok());
+
+        // 2. num_rects = 65535 with MAX_VNC_RECTS + 1 data rects and NO LastRect -> Protocol error
+        let m2 = start_mock_vnc().await;
+        let mut bad = vec![SRV_FB_UPDATE, 0];
+        bad.extend_from_slice(&u16::MAX.to_be_bytes());
+        for _ in 0..=MAX_VNC_RECTS {
+            // Tiny 1x1 Tight Fill so byte budget is not exceeded first
+            bad.extend_from_slice(&0u16.to_be_bytes());
+            bad.extend_from_slice(&0u16.to_be_bytes());
+            bad.extend_from_slice(&1u16.to_be_bytes());
+            bad.extend_from_slice(&1u16.to_be_bytes());
+            bad.extend_from_slice(&ENC_TIGHT.to_be_bytes());
+            bad.extend_from_slice(&[0x80, 1, 2, 3]);
+        }
+        // Write in a spawned task so duplex buffer doesn't back-pressure deadlock.
+        let mut srv_w = m2.srv_w;
+        tokio::spawn(async move {
+            let _ = srv_w.write_all(&bad).await;
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), m2.cli)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("without LastRect"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn extended_desktop_size_resize_liveness_echo_and_prohibited() {
+        let mut m = start_mock_vnc_with(640, 480, VncQuality::High).await;
+
+        let make_eds = |reason: u16, status: u16, w: u16, h: u16, screen_id: u32, flags: u32| {
+            let mut u = vec![SRV_FB_UPDATE, 0, 0, 1];
+            u.extend_from_slice(&reason.to_be_bytes());
+            u.extend_from_slice(&status.to_be_bytes());
+            u.extend_from_slice(&w.to_be_bytes());
+            u.extend_from_slice(&h.to_be_bytes());
+            u.extend_from_slice(&ENC_EXTENDED_DESKTOP_SIZE.to_be_bytes());
+            u.extend_from_slice(&[1, 0, 0, 0]);
+            u.extend_from_slice(&screen_id.to_be_bytes());
+            u.extend_from_slice(&0u16.to_be_bytes());
+            u.extend_from_slice(&0u16.to_be_bytes());
+            u.extend_from_slice(&w.to_be_bytes());
+            u.extend_from_slice(&h.to_be_bytes());
+            u.extend_from_slice(&flags.to_be_bytes());
+            u
+        };
+
+        // 1. Initial ExtendedDesktopSize at 640x480: enables dynamic resize, NO Resized event,
+        // and the follow-up FramebufferUpdateRequest MUST be incremental (1), never 0!
+        m.srv_w
+            .write_all(&make_eds(0, 0, 640, 480, 42, 0xABCD))
+            .await
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), m.ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev, RemoteDesktopEvent::DynamicResizeSupported(true));
+        let req = m.read_request().await;
+        assert_eq!(req[0], MSG_FB_UPDATE_REQUEST);
+        assert_eq!(
+            req[1], 1,
+            "must NOT answer ExtendedDesktopSize with incremental=0"
+        );
+
+        // Paint a pixel so we can prove an unchanged-size echo does NOT clear the framebuffer.
+        {
+            let mut fill = vec![SRV_FB_UPDATE, 0, 0, 1];
+            fill.extend_from_slice(&0u16.to_be_bytes());
+            fill.extend_from_slice(&0u16.to_be_bytes());
+            fill.extend_from_slice(&2u16.to_be_bytes());
+            fill.extend_from_slice(&2u16.to_be_bytes());
+            fill.extend_from_slice(&ENC_TIGHT.to_be_bytes());
+            fill.extend_from_slice(&[0x80, 11, 22, 33]);
+            m.srv_w.write_all(&fill).await.unwrap();
+            let _ = m.ev_rx.recv().await.unwrap();
+            let _ = m.read_request().await;
+            assert_eq!(
+                m.fb.lock().unwrap().pixel_bgra(0, 0),
+                Some([33, 22, 11, 255])
+            );
+        }
+
+        // 2. Echo at 640x480 (like after a liveness probe): must NOT clear fb or emit Resized.
+        m.srv_w
+            .write_all(&make_eds(0, 0, 640, 480, 42, 0xABCD))
+            .await
+            .unwrap();
+        let req = m.read_request().await;
+        assert_eq!(req[1], 1);
+        assert_eq!(
+            m.fb.lock().unwrap().pixel_bgra(0, 0),
+            Some([33, 22, 11, 255])
+        );
+        assert!(
+            m.ev_rx.try_recv().is_err(),
+            "no Resized event on unchanged size"
+        );
+
+        // 3. RequestResize(1024, 600, id=7) -> SetDesktopSize preserving id=42, flags=0xABCD
+        m.cmd_tx
+            .send(RemoteDesktopCommand::RequestResize {
+                width: 1024,
+                height: 600,
+                id: 7,
+            })
+            .await
+            .unwrap();
+        let mut sds = [0u8; 24];
+        m.srv_r.read_exact(&mut sds).await.unwrap();
+        assert_eq!(sds[0], desktop_size::MSG_SET_DESKTOP_SIZE);
+        assert_eq!(&sds[2..4], &1024u16.to_be_bytes());
+        assert_eq!(&sds[4..6], &600u16.to_be_bytes());
+        assert_eq!(&sds[8..12], &42u32.to_be_bytes());
+        assert_eq!(&sds[20..24], &0xABCDu32.to_be_bytes());
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                id: 7,
+                asked: (1024, 600),
+                result: ResizeResult::Sent { size: (1024, 600) },
+            })
+        );
+
+        // Server accepts resize
+        m.srv_w
+            .write_all(&make_eds(1, 0, 1024, 600, 42, 0xABCD))
+            .await
+            .unwrap();
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::Resized {
+                width: 1024,
+                height: 600,
+            }
+        );
+        let req = m.read_request().await;
+        assert_eq!(req[1], 1, "incremental request after ExtendedDesktopSize");
+        assert_eq!(&req[6..8], &1024u16.to_be_bytes());
+        assert_eq!(&req[8..10], &600u16.to_be_bytes());
+
+        // 4. RequestResize(800, 600, id=8) -> server replies status 1 (prohibited)
+        m.cmd_tx
+            .send(RemoteDesktopCommand::RequestResize {
+                width: 800,
+                height: 600,
+                id: 8,
+            })
+            .await
+            .unwrap();
+        m.srv_r.read_exact(&mut sds).await.unwrap();
+        let _ = m.ev_rx.recv().await.unwrap(); // Sent
+        // Prohibited reply with bogus 0x0 dims and 0 screens
+        let mut prohib = vec![SRV_FB_UPDATE, 0, 0, 1];
+        prohib.extend_from_slice(&1u16.to_be_bytes()); // reason 1
+        prohib.extend_from_slice(&1u16.to_be_bytes()); // status 1 prohibited
+        prohib.extend_from_slice(&0u16.to_be_bytes()); // undefined w
+        prohib.extend_from_slice(&0u16.to_be_bytes()); // undefined h
+        prohib.extend_from_slice(&ENC_EXTENDED_DESKTOP_SIZE.to_be_bytes());
+        prohib.extend_from_slice(&[0, 0, 0, 0]);
+        m.srv_w.write_all(&prohib).await.unwrap();
+
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::DynamicResizeSupported(false)
+        );
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                id: 8,
+                asked: (800, 600),
+                result: ResizeResult::Unsupported,
+            })
+        );
+        assert!(m.disconnect().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn mid_session_set_vnc_quality_sends_encodings_and_preserves_zrle_stream() {
+        let mut m = start_mock_vnc_with(16, 16, VncQuality::High).await;
+        let mut zrle_comp = Compress::new(Compression::default(), true);
+        let mut send_zrle_solid = |b: u8, g: u8, r: u8| {
+            let before = zrle_comp.total_out() as usize;
+            let mut z = vec![0u8; 64];
+            zrle_comp
+                .compress(&[1, b, g, r], &mut z, FlushCompress::Sync)
+                .unwrap();
+            z.truncate(zrle_comp.total_out() as usize - before);
+            let mut upd = vec![SRV_FB_UPDATE, 0, 0, 1];
+            upd.extend_from_slice(&0u16.to_be_bytes());
+            upd.extend_from_slice(&0u16.to_be_bytes());
+            upd.extend_from_slice(&16u16.to_be_bytes());
+            upd.extend_from_slice(&16u16.to_be_bytes());
+            upd.extend_from_slice(&ENC_ZRLE.to_be_bytes());
+            upd.extend_from_slice(&(z.len() as u32).to_be_bytes());
+            upd.extend_from_slice(&z);
+            upd
+        };
+
+        // First ZRLE update before quality switch
+        m.srv_w.write_all(&send_zrle_solid(1, 2, 3)).await.unwrap();
+        let _ = m.ev_rx.recv().await.unwrap();
+        let _ = m.read_request().await;
+        assert_eq!(m.fb.lock().unwrap().pixel_bgra(5, 5), Some([1, 2, 3, 255]));
+
+        // Switch quality mid-session to Lossless -> sends SetEncodings + non-incremental update request
+        m.cmd_tx
+            .send(RemoteDesktopCommand::SetVncQuality(VncQuality::Lossless))
+            .await
+            .unwrap();
+        let encs = read_set_encodings_msg(&mut m.srv_r).await;
+        assert_eq!(encs, VncQuality::Lossless.encodings());
+        let req = m.read_request().await;
+        assert_eq!(req[0], MSG_FB_UPDATE_REQUEST);
+        assert_eq!(req[1], 0, "non-incremental full refresh on quality switch");
+        assert_eq!(&req[6..8], &16u16.to_be_bytes());
+        assert_eq!(&req[8..10], &16u16.to_be_bytes());
+
+        // Second ZRLE update on the SAME persistent zlib stream must succeed (NOT reset by SetEncodings)!
+        m.srv_w
+            .write_all(&send_zrle_solid(40, 50, 60))
+            .await
+            .unwrap();
+        let _ = m.ev_rx.recv().await.unwrap();
+        let _ = m.read_request().await;
+        assert_eq!(
+            m.fb.lock().unwrap().pixel_bgra(5, 5),
+            Some([40, 50, 60, 255])
+        );
+        assert!(m.disconnect().await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_set_desktop_size_expires_after_answer_wait() {
+        let mut m = start_mock_vnc_with(640, 480, VncQuality::High).await;
+        let mut eds = vec![SRV_FB_UPDATE, 0, 0, 1];
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&640u16.to_be_bytes());
+        eds.extend_from_slice(&480u16.to_be_bytes());
+        eds.extend_from_slice(&ENC_EXTENDED_DESKTOP_SIZE.to_be_bytes());
+        eds.extend_from_slice(&[1, 0, 0, 0]);
+        eds.extend_from_slice(&1u32.to_be_bytes());
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&640u16.to_be_bytes());
+        eds.extend_from_slice(&480u16.to_be_bytes());
+        eds.extend_from_slice(&0u32.to_be_bytes());
+        m.srv_w.write_all(&eds).await.unwrap();
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::DynamicResizeSupported(true)
+        );
+        let _ = m.read_request().await;
+
+        m.cmd_tx
+            .send(RemoteDesktopCommand::RequestResize {
+                width: 800,
+                height: 600,
+                id: 99,
+            })
+            .await
+            .unwrap();
+        let mut sds = [0u8; 24];
+        m.srv_r.read_exact(&mut sds).await.unwrap();
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                id: 99,
+                asked: (800, 600),
+                result: ResizeResult::Sent { size: (800, 600) },
+            })
+        );
+
+        // Server never answers: expires after RESIZE_ANSWER_WAIT (10 s)
+        let ev = tokio::time::timeout(Duration::from_secs(15), m.ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev,
+            RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                id: 99,
+                asked: (800, 600),
+                result: ResizeResult::NoAnswer { size: (800, 600) },
+            })
+        );
+        assert!(m.disconnect().await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shrinking_extended_desktop_size_clears_earlier_dirty_rect() {
+        let mut m = start_mock_vnc_with(16, 16, VncQuality::Lossless).await;
+        // Single update: Raw rect at (10, 10, 4, 4) followed by ExtendedDesktopSize shrinking to 8x8.
+        let mut upd = vec![SRV_FB_UPDATE, 0, 0, 2];
+        // Rect 1: Raw 4x4 at (10, 10)
+        upd.extend_from_slice(&10u16.to_be_bytes());
+        upd.extend_from_slice(&10u16.to_be_bytes());
+        upd.extend_from_slice(&4u16.to_be_bytes());
+        upd.extend_from_slice(&4u16.to_be_bytes());
+        upd.extend_from_slice(&ENC_RAW.to_be_bytes());
+        upd.extend_from_slice(&[0xAA; 4 * 4 * 4]);
+        // Rect 2: ExtendedDesktopSize shrinking to 8x8 (1 screen)
+        upd.extend_from_slice(&0u16.to_be_bytes());
+        upd.extend_from_slice(&0u16.to_be_bytes());
+        upd.extend_from_slice(&8u16.to_be_bytes());
+        upd.extend_from_slice(&8u16.to_be_bytes());
+        upd.extend_from_slice(&ENC_EXTENDED_DESKTOP_SIZE.to_be_bytes());
+        upd.extend_from_slice(&[1, 0, 0, 0]);
+        upd.extend_from_slice(&1u32.to_be_bytes());
+        upd.extend_from_slice(&0u16.to_be_bytes());
+        upd.extend_from_slice(&0u16.to_be_bytes());
+        upd.extend_from_slice(&8u16.to_be_bytes());
+        upd.extend_from_slice(&8u16.to_be_bytes());
+        upd.extend_from_slice(&0u32.to_be_bytes());
+        m.srv_w.write_all(&upd).await.unwrap();
+
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::DynamicResizeSupported(true)
+        );
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::Resized {
+                width: 8,
+                height: 8
+            }
+        );
+        let req = m.read_request().await;
+        assert_eq!(req[1], 1, "ExtendedDesktopSize must keep incremental=1");
+        // No out-of-bounds FrameUpdated should follow Resized.
+        assert!(
+            m.ev_rx.try_recv().is_err(),
+            "stale dirty rect must be cleared on shrinking ExtendedDesktopSize"
+        );
+        assert!(m.disconnect().await.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_view_only_cancels_in_flight_resize_timer() {
+        let mut m = start_mock_vnc_with(640, 480, VncQuality::High).await;
+        let mut eds = vec![SRV_FB_UPDATE, 0, 0, 1];
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&640u16.to_be_bytes());
+        eds.extend_from_slice(&480u16.to_be_bytes());
+        eds.extend_from_slice(&ENC_EXTENDED_DESKTOP_SIZE.to_be_bytes());
+        eds.extend_from_slice(&[1, 0, 0, 0]);
+        eds.extend_from_slice(&1u32.to_be_bytes());
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&0u16.to_be_bytes());
+        eds.extend_from_slice(&640u16.to_be_bytes());
+        eds.extend_from_slice(&480u16.to_be_bytes());
+        eds.extend_from_slice(&0u32.to_be_bytes());
+        m.srv_w.write_all(&eds).await.unwrap();
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::DynamicResizeSupported(true)
+        );
+        let _ = m.read_request().await;
+
+        m.cmd_tx
+            .send(RemoteDesktopCommand::RequestResize {
+                width: 800,
+                height: 600,
+                id: 7,
+            })
+            .await
+            .unwrap();
+        let mut sds = [0u8; 24];
+        m.srv_r.read_exact(&mut sds).await.unwrap();
+        assert_eq!(
+            m.ev_rx.recv().await.unwrap(),
+            RemoteDesktopEvent::ResizeOutcome(ResizeOutcome {
+                id: 7,
+                asked: (800, 600),
+                result: ResizeResult::Sent { size: (800, 600) },
+            })
+        );
+
+        // Turn view-only on directly without CancelResize; 12 s later no NoAnswer fires.
+        m.cmd_tx
+            .send(RemoteDesktopCommand::SetViewOnly(true))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(12), m.ev_rx.recv())
+                .await
+                .is_err(),
+            "SetViewOnly(true) must clear in_flight resize timer"
+        );
+        assert!(m.disconnect().await.is_ok());
     }
 }

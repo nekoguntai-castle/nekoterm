@@ -425,6 +425,7 @@ jobs:
           NEKOTERM_TELNET_TESTS: skip
           NEKOTERM_INBAND_TESTS: skip
           NEKOTERM_RESILIENT_TESTS: skip
+          NEKOTERM_RD_TESTS: skip
         run: |
           set -euo pipefail
           if command -v cargo-nextest >/dev/null 2>&1; then
@@ -788,6 +789,7 @@ jobs:
           )
           [ -f crates/nekoterm-core/tests/fixture/telnet-fixture.sh ] && test_args+=(--test telnet_docker)
           [ -f crates/nekoterm-core/tests/fixture/resilient-fixture.sh ] && test_args+=(--test resilient_start --test mosh --test et)
+          [ -f crates/nekoterm-core/tests/fixture/rd-fixture.sh ] && test_args+=(--test vnc_real)
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
@@ -832,6 +834,13 @@ jobs:
             pid_resilient=$!
           fi
 
+          pid_rd=""
+          if [ -f crates/nekoterm-core/tests/fixture/rd-fixture.sh ]; then
+            NEKOTERM_CI_MATRIX=rd RD_TEST_LOG="$WORK/rd.log" \
+              scripts/ci/rd-tests.sh >"$WORK/rd.out" 2>&1 &
+            pid_rd=$!
+          fi
+
           wait "$pid_ssh"; st_ssh=$?
           st_telnet=0
           [ -n "$pid_telnet" ] && { wait "$pid_telnet"; st_telnet=$?; }
@@ -839,6 +848,8 @@ jobs:
           [ -n "$pid_inband" ] && { wait "$pid_inband"; st_inband=$?; }
           st_resilient=0
           [ -n "$pid_resilient" ] && { wait "$pid_resilient"; st_resilient=$?; }
+          st_rd=0
+          [ -n "$pid_rd" ] && { wait "$pid_rd"; st_rd=$?; }
 
           echo "::group::SSH integration tests (exit $st_ssh)"
           cat "$WORK/ssh.out"
@@ -860,8 +871,14 @@ jobs:
             echo "::endgroup::"
           fi
 
-          echo "summary: ssh=$st_ssh telnet=$st_telnet inband=$st_inband resilient=$st_resilient"
-          [ "$st_ssh" -eq 0 ] && [ "$st_telnet" -eq 0 ] && [ "$st_inband" -eq 0 ] && [ "$st_resilient" -eq 0 ]
+          if [ -n "$pid_rd" ]; then
+            echo "::group::Remote desktop tests (exit $st_rd)"
+            cat "$WORK/rd.out"
+            echo "::endgroup::"
+          fi
+
+          echo "summary: ssh=$st_ssh telnet=$st_telnet inband=$st_inband resilient=$st_resilient rd=$st_rd"
+          [ "$st_ssh" -eq 0 ] && [ "$st_telnet" -eq 0 ] && [ "$st_inband" -eq 0 ] && [ "$st_resilient" -eq 0 ] && [ "$st_rd" -eq 0 ]
 
       # Diagnostic check on failure or manual dispatch (the fixture tests already fail fast if
       # the socket or port forwarding is broken).

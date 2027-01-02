@@ -360,6 +360,28 @@ impl Framebuffer {
         self.write_raw_pixels(rect, src_bgra, &PixelFormat::bgra32())
     }
 
+    /// Fill `rect` with a solid opaque BGRA color (`[b, g, r, 0xff]`).
+    pub fn fill_rect_bgra(
+        &mut self,
+        rect: DirtyRect,
+        bgra: [u8; 4],
+    ) -> Result<(), RemoteDesktopError> {
+        let rect = self.validate_rect(rect.x, rect.y, rect.width, rect.height)?;
+        if rect.is_empty() {
+            return Ok(());
+        }
+        let pixel = [bgra[0], bgra[1], bgra[2], 0xff];
+        let fb_stride = (self.width as usize) * 4;
+        let row_bytes = (rect.width as usize) * 4;
+        for row in 0..rect.height as usize {
+            let d_off = (rect.y as usize + row) * fb_stride + (rect.x as usize) * 4;
+            for px in self.data[d_off..d_off + row_bytes].as_chunks_mut::<4>().0 {
+                *px = pixel;
+            }
+        }
+        Ok(())
+    }
+
     /// Overlap-safe copy of `(src_x, src_y, width, height)` to `(dst_x, dst_y, width, height)`.
     pub fn copy_rect(
         &mut self,
@@ -417,6 +439,80 @@ impl ZlibDecoder {
         Self {
             inner: Decompress::new(true),
         }
+    }
+
+    /// Reset the persistent zlib stream so the next block starts from a fresh zlib header.
+    pub fn reset(&mut self) {
+        self.inner.reset(true);
+    }
+
+    /// Decompress `compressed` into a buffer bounded by `max_out.min(MAX_FB_BYTES)`, rejecting any
+    /// stream that expands past that bound (zip bomb) or leaves trailing unconsumed bytes.
+    pub fn decompress_bounded(
+        &mut self,
+        compressed: &[u8],
+        max_out: usize,
+    ) -> Result<Vec<u8>, RemoteDesktopError> {
+        if compressed.len() > MAX_ZLIB_COMPRESSED_BYTES {
+            return Err(RemoteDesktopError::Protocol(format!(
+                "compressed zlib rectangle exceeds {} bytes",
+                MAX_ZLIB_COMPRESSED_BYTES
+            )));
+        }
+        let cap = max_out.min(MAX_FB_BYTES);
+        let mut out = Vec::new();
+        let mut in_pos = 0usize;
+        let mut chunk = [0u8; 16 * 1024];
+
+        loop {
+            let rem = cap.saturating_sub(out.len());
+            let before_in = self.inner.total_in();
+            let before_out = self.inner.total_out();
+            let (status, probing) = if rem == 0 {
+                let mut probe = [0u8; 1];
+                let st = self
+                    .inner
+                    .decompress(&compressed[in_pos..], &mut probe, FlushDecompress::Sync)
+                    .map_err(|e| RemoteDesktopError::Protocol(format!("zlib decode error: {e}")))?;
+                (st, true)
+            } else {
+                let take = rem.min(chunk.len());
+                let st = self
+                    .inner
+                    .decompress(
+                        &compressed[in_pos..],
+                        &mut chunk[..take],
+                        FlushDecompress::Sync,
+                    )
+                    .map_err(|e| RemoteDesktopError::Protocol(format!("zlib decode error: {e}")))?;
+                (st, false)
+            };
+            let read = (self.inner.total_in() - before_in) as usize;
+            let wrote = (self.inner.total_out() - before_out) as usize;
+            in_pos += read;
+
+            if probing {
+                if wrote > 0 {
+                    return Err(RemoteDesktopError::Protocol(
+                        "zlib rectangle expanded past declared bounds (rejected)".into(),
+                    ));
+                }
+            } else if wrote > 0 {
+                out.extend_from_slice(&chunk[..wrote]);
+            }
+
+            if status == Status::StreamEnd || (read == 0 && wrote == 0) {
+                break;
+            }
+        }
+
+        if in_pos < compressed.len() {
+            return Err(RemoteDesktopError::Protocol(
+                "zlib rectangle contained trailing unconsumed bytes".into(),
+            ));
+        }
+
+        Ok(out)
     }
 
     /// Decompress `compressed` into an exact `expected_len` buffer, rejecting any stream that
@@ -720,5 +816,152 @@ mod tests {
                 .decompress_exact(&[0x78, 0x9c, 0xff, 0xff], 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn zlib_decoder_reset_restarts_stream() {
+        let mut dec = ZlibDecoder::new();
+
+        // First stream
+        let mut c1 = Compress::new(Compression::default(), true);
+        let mut z1 = vec![0u8; 128];
+        c1.compress(b"first stream payload", &mut z1, FlushCompress::Sync)
+            .unwrap();
+        z1.truncate(c1.total_out() as usize);
+        assert_eq!(
+            dec.decompress_exact(&z1, b"first stream payload".len())
+                .unwrap(),
+            b"first stream payload"
+        );
+
+        // Reset and decode a completely fresh zlib stream (with its own zlib header)
+        dec.reset();
+        let mut c2 = Compress::new(Compression::default(), true);
+        let mut z2 = vec![0u8; 128];
+        c2.compress(b"second fresh stream", &mut z2, FlushCompress::Sync)
+            .unwrap();
+        z2.truncate(c2.total_out() as usize);
+        assert_eq!(
+            dec.decompress_exact(&z2, b"second fresh stream".len())
+                .unwrap(),
+            b"second fresh stream"
+        );
+    }
+
+    #[test]
+    fn zlib_decoder_decompress_bounded_enforces_cap_and_persists_stream() {
+        let mut comp = Compress::new(Compression::best(), true);
+        let mut dec = ZlibDecoder::new();
+
+        // Persistent multi-chunk decompression
+        let p1 = vec![0x11u8; 300];
+        let mut z1 = vec![0u8; 512];
+        let b1 = comp.total_out() as usize;
+        comp.compress(&p1, &mut z1, FlushCompress::Sync).unwrap();
+        z1.truncate(comp.total_out() as usize - b1);
+
+        let p2 = vec![0x22u8; 25_000]; // larger than 16 KiB internal chunk
+        let mut z2 = vec![0u8; 1024];
+        let b2 = comp.total_out() as usize;
+        comp.compress(&p2, &mut z2, FlushCompress::Sync).unwrap();
+        z2.truncate(comp.total_out() as usize - b2);
+
+        assert_eq!(dec.decompress_bounded(&z1, 1000).unwrap(), p1);
+        assert_eq!(dec.decompress_bounded(&z2, 25_000).unwrap(), p2);
+
+        // Zip bomb: expands past max_out by 1 byte -> rejected
+        let mut comp_bomb = Compress::new(Compression::best(), true);
+        let bomb_src = vec![0xAAu8; 5000];
+        let mut zbomb = vec![0u8; 512];
+        comp_bomb
+            .compress(&bomb_src, &mut zbomb, FlushCompress::Sync)
+            .unwrap();
+        zbomb.truncate(comp_bomb.total_out() as usize);
+        let mut dec_bomb = ZlibDecoder::new();
+        assert!(dec_bomb.decompress_bounded(&zbomb, 4999).is_err());
+
+        // Exact cap succeeds
+        let mut dec_exact = ZlibDecoder::new();
+        assert_eq!(
+            dec_exact.decompress_bounded(&zbomb, 5000).unwrap(),
+            bomb_src
+        );
+
+        // Trailing bytes after Finish are rejected
+        let mut comp_fin = Compress::new(Compression::default(), true);
+        let mut zfin = vec![0u8; 128];
+        comp_fin
+            .compress(b"hello", &mut zfin, FlushCompress::Finish)
+            .unwrap();
+        zfin.truncate(comp_fin.total_out() as usize);
+        zfin.extend_from_slice(&[0xde, 0xad]);
+        let mut dec_fin = ZlibDecoder::new();
+        assert!(dec_fin.decompress_bounded(&zfin, 64).is_err());
+
+        // Empty sync block with max_out = 0 succeeds; non-empty with max_out = 0 fails
+        let mut comp_empty = Compress::new(Compression::default(), true);
+        let mut zempty = vec![0u8; 64];
+        comp_empty
+            .compress(&[], &mut zempty, FlushCompress::Sync)
+            .unwrap();
+        zempty.truncate(comp_empty.total_out() as usize);
+        let mut dec_empty = ZlibDecoder::new();
+        assert!(dec_empty.decompress_bounded(&zempty, 0).unwrap().is_empty());
+        let mut dec_zero_bomb = ZlibDecoder::new();
+        assert!(dec_zero_bomb.decompress_bounded(&zbomb, 0).is_err());
+    }
+
+    #[test]
+    fn fill_rect_bgra_fills_in_bounds_and_rejects_out_of_bounds() {
+        let mut fb = Framebuffer::new(6, 5).unwrap();
+        fb.fill_rect_bgra(
+            DirtyRect {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 2,
+            },
+            [0x10, 0x20, 0x30, 0x00],
+        )
+        .unwrap();
+
+        for y in 0..5u16 {
+            for x in 0..6u16 {
+                let inside = (1..4).contains(&x) && (2..4).contains(&y);
+                let expected = if inside {
+                    [0x10, 0x20, 0x30, 0xff]
+                } else {
+                    [0, 0, 0, 0xff]
+                };
+                assert_eq!(fb.pixel_bgra(x, y), Some(expected), "at ({x}, {y})");
+            }
+        }
+
+        // Empty rect is a no-op
+        fb.fill_rect_bgra(
+            DirtyRect {
+                x: 6,
+                y: 5,
+                width: 0,
+                height: 0,
+            },
+            [1, 2, 3, 4],
+        )
+        .unwrap();
+
+        // Out-of-bounds rect is rejected without mutating framebuffer
+        assert!(
+            fb.fill_rect_bgra(
+                DirtyRect {
+                    x: 4,
+                    y: 4,
+                    width: 3,
+                    height: 1,
+                },
+                [9, 9, 9, 255],
+            )
+            .is_err()
+        );
+        assert_eq!(fb.pixel_bgra(4, 4), Some([0, 0, 0, 0xff]));
     }
 }

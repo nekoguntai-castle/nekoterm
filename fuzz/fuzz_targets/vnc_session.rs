@@ -8,7 +8,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use nekoterm_core::remote_desktop::vnc::run_on_stream;
-use nekoterm_core::remote_desktop::{Framebuffer, RemoteDesktopConfig};
+use nekoterm_core::remote_desktop::{Framebuffer, RemoteDesktopConfig, VncQuality};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use tokio::io::BufReader;
@@ -29,6 +29,12 @@ fuzz_target!(|data: &[u8]| {
         cfg.password = Some(Zeroizing::new("secret".to_string()));
     }
     cfg.view_only = mode & 2 != 0;
+    cfg.vnc_quality = match (mode >> 2) & 3 {
+        0 => VncQuality::Lossless,
+        1 => VncQuality::High,
+        2 => VncQuality::Medium,
+        _ => VncQuality::Low,
+    };
     let fb = Arc::new(Mutex::new(Framebuffer::new(64, 48).unwrap()));
     let (_cmd_tx, cmd_rx) = mpsc::channel(16);
     let (ev_tx, mut ev_rx) = mpsc::channel(16);
