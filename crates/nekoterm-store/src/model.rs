@@ -578,6 +578,16 @@ pub struct RdpSession {
     pub clipboard_mode: RdpClipboardMode,
     #[serde(default = "t", skip_serializing_if = "is_true")]
     pub dynamic_resize: bool,
+    /// Whether to negotiate the RDP Graphics Pipeline Extension (`MS-RDPEGFX`).
+    /// `None` uses the app's default so the default can evolve without rewriting bookmarks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gfx: Option<bool>,
+    /// Redirect remote audio playback (`rdpsnd`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub play_sound: bool,
+    /// Also share images over `cliprdr` when clipboard redirection is enabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipboard_images: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -597,6 +607,9 @@ impl Default for RdpSession {
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
             dynamic_resize: true,
+            gfx: None,
+            play_sound: false,
+            clipboard_images: false,
             extra: Extra::new(),
         }
     }
@@ -642,6 +655,11 @@ impl RdpSession {
     }
 }
 
+fn is_default_vnc_quality(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("high")
+}
+
 /// VNC (RFB) bookmark details. Passwords live in the secret store.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VncSession {
@@ -658,6 +676,15 @@ pub struct VncSession {
     /// later is refused (the pins are shared with RDP, keyed by host and port).
     #[serde(default, skip_serializing_if = "is_false")]
     pub tls_accept_self_signed: bool,
+    /// VNC quality preset (`"lossless"`, `"high"`, `"medium"`, `"low"`). Read leniently;
+    /// empty or unknown values count as High. Both `""` and `"high"` are omitted on serialization
+    /// so default bookmarks keep a single canonical wire form.
+    #[serde(default, skip_serializing_if = "is_default_vnc_quality")]
+    pub quality: String,
+    /// Request VNC ExtendedDesktopSize resize when the pane changes size. Off by default
+    /// because resizing changes the real desktop for everyone connected.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dynamic_resize: bool,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -671,6 +698,8 @@ impl Default for VncSession {
             view_only: false,
             scale_to_fit: true,
             tls_accept_self_signed: false,
+            quality: String::new(),
+            dynamic_resize: false,
             extra: Extra::new(),
         }
     }
@@ -693,6 +722,9 @@ impl VncSession {
                 "the user name must not contain control characters (it is one line of plain text)"
                     .into(),
             );
+        }
+        if crate::util::has_control_chars(&self.quality) || self.quality.len() > 64 {
+            return Some("the VNC quality preset must be short plain text".into());
         }
         None
     }
@@ -1747,12 +1779,18 @@ mod tests {
         assert_eq!(legacy.security_mode, RdpSecurityMode::Auto);
         assert_eq!(legacy.clipboard_mode, RdpClipboardMode::Off);
         assert!(legacy.dynamic_resize);
+        assert_eq!(legacy.gfx, None);
+        assert!(!legacy.play_sound);
+        assert!(!legacy.clipboard_images);
 
         // Default values are omitted on serialization for clean bookmarks.
         let serialized_default = serde_json::to_value(&legacy).unwrap();
         assert!(serialized_default.get("security_mode").is_none());
         assert!(serialized_default.get("clipboard_mode").is_none());
         assert!(serialized_default.get("dynamic_resize").is_none());
+        assert!(serialized_default.get("gfx").is_none());
+        assert!(serialized_default.get("play_sound").is_none());
+        assert!(serialized_default.get("clipboard_images").is_none());
 
         // Non-default values round-trip cleanly as snake_case.
         let custom = RdpSession {
@@ -1760,13 +1798,126 @@ mod tests {
             security_mode: RdpSecurityMode::NlaOnly,
             clipboard_mode: RdpClipboardMode::Bidirectional,
             dynamic_resize: false,
+            gfx: Some(true),
+            play_sound: true,
+            clipboard_images: true,
             ..Default::default()
         };
         let v = serde_json::to_value(&custom).unwrap();
         assert_eq!(v["security_mode"], "nla_only");
         assert_eq!(v["clipboard_mode"], "bidirectional");
         assert_eq!(v["dynamic_resize"], false);
+        assert_eq!(v["gfx"], true);
+        assert_eq!(v["play_sound"], true);
+        assert_eq!(v["clipboard_images"], true);
         let decoded: RdpSession = serde_json::from_value(v).unwrap();
         assert_eq!(decoded, custom);
+
+        // Explicit `gfx: Some(false)` is distinct from `None` and survives round-trip.
+        let gfx_off = RdpSession {
+            host: "win.example".into(),
+            gfx: Some(false),
+            ..Default::default()
+        };
+        let v_off = serde_json::to_value(&gfx_off).unwrap();
+        assert_eq!(v_off["gfx"], false);
+        assert_eq!(
+            serde_json::from_value::<RdpSession>(v_off).unwrap(),
+            gfx_off
+        );
+    }
+
+    #[test]
+    fn vnc_session_new_fields_serde_roundtrip_and_backwards_compat() {
+        let legacy: VncSession = serde_json::from_value(json!({
+            "host": "vnc.example",
+            "port": 5900
+        }))
+        .unwrap();
+        assert!(legacy.quality.is_empty());
+        assert!(!legacy.dynamic_resize);
+
+        let serialized_default = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_default.get("quality").is_none());
+        assert!(serialized_default.get("dynamic_resize").is_none());
+
+        // Explicit `"high"` (case-insensitive) is the default and omitted on serialization.
+        for q in ["high", "High", "  HIGH "] {
+            let explicit_high = VncSession {
+                host: "vnc.example".into(),
+                quality: q.into(),
+                ..Default::default()
+            };
+            assert!(
+                serde_json::to_value(&explicit_high)
+                    .unwrap()
+                    .get("quality")
+                    .is_none(),
+                "quality={q:?} should be omitted"
+            );
+        }
+
+        // Control characters or excessive length in `quality` are rejected by validation.
+        let ctrl = VncSession {
+            host: "vnc.example".into(),
+            quality: "high\n".into(),
+            ..Default::default()
+        };
+        assert!(ctrl.problem().is_some());
+        let long = VncSession {
+            host: "vnc.example".into(),
+            quality: "a".repeat(65),
+            ..Default::default()
+        };
+        assert!(long.problem().is_some());
+
+        let custom = VncSession {
+            host: "vnc.example".into(),
+            quality: "lossless".into(),
+            dynamic_resize: true,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&custom).unwrap();
+        assert_eq!(v["quality"], "lossless");
+        assert_eq!(v["dynamic_resize"], true);
+        let decoded: VncSession = serde_json::from_value(v).unwrap();
+        assert_eq!(decoded, custom);
+
+        // Unknown future quality strings deserialize without error (lenient parsing).
+        let future: VncSession = serde_json::from_value(json!({
+            "host": "vnc.example",
+            "quality": "future_preset"
+        }))
+        .unwrap();
+        assert_eq!(future.quality, "future_preset");
+
+        // Default serialization emits no keys for the new optional fields.
+        let rdp_def = serde_json::to_value(RdpSession {
+            host: "win.example".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let vnc_def = serde_json::to_value(VncSession {
+            host: "vnc.example".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            rdp_def,
+            json!({
+                "host": "win.example",
+                "port": 3389,
+                "username": "",
+                "width": 1280,
+                "height": 720
+            })
+        );
+        assert_eq!(
+            vnc_def,
+            json!({
+                "host": "vnc.example",
+                "port": 5900
+            })
+        );
     }
 }

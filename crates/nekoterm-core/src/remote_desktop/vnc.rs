@@ -906,7 +906,13 @@ async fn handle_vnc_command<W: AsyncWrite + Unpin>(
                 }))
                 .await;
         }
-        RemoteDesktopCommand::CancelResize | RemoteDesktopCommand::SetClipboardEnabled(_) => {}
+        RemoteDesktopCommand::CancelResize
+        | RemoteDesktopCommand::SetClipboardEnabled(_)
+        | RemoteDesktopCommand::ClientClipboardImage(_)
+        | RemoteDesktopCommand::RequestClipboardImage
+        | RemoteDesktopCommand::SetAudioMuted(_)
+        | RemoteDesktopCommand::StopFolderSharing
+        | RemoteDesktopCommand::SetVncQuality(_) => {}
     }
     Ok(true)
 }
@@ -1479,6 +1485,11 @@ mod tests {
                 | RemoteDesktopEvent::DynamicResizeSupported(_)
                 | RemoteDesktopEvent::ResizeOutcome(_)
                 | RemoteDesktopEvent::UnicodeInputUnavailable
+                | RemoteDesktopEvent::ServerClipboardImageOffered
+                | RemoteDesktopEvent::ServerClipboardImage(_)
+                | RemoteDesktopEvent::GraphicsUnsupported { .. }
+                | RemoteDesktopEvent::FolderActivity { .. }
+                | RemoteDesktopEvent::FolderSharingStopped
                 | RemoteDesktopEvent::CertPin(_) => {}
                 RemoteDesktopEvent::Disconnected(_) => break,
             }

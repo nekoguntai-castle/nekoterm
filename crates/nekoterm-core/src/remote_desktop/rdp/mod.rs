@@ -3004,7 +3004,17 @@ where
                         Some(RemoteDesktopCommand::SetClipboardEnabled(en)) => {
                             cliprdr.set_enabled(en);
                         }
-                        _ => {}
+                        Some(
+                            RemoteDesktopCommand::Pointer { .. }
+                            | RemoteDesktopCommand::Key { .. }
+                            | RemoteDesktopCommand::SendCtrlAltDel
+                            | RemoteDesktopCommand::ClientClipboard(_)
+                            | RemoteDesktopCommand::ClientClipboardImage(_)
+                            | RemoteDesktopCommand::RequestClipboardImage
+                            | RemoteDesktopCommand::SetAudioMuted(_)
+                            | RemoteDesktopCommand::StopFolderSharing
+                            | RemoteDesktopCommand::SetVncQuality(_),
+                        ) => {}
                     }
                 }
                 pdu_res = pdu_reader.next_pdu(reader) => {
@@ -3378,6 +3388,11 @@ where
                                 let _ = ev_tx.send(RemoteDesktopEvent::ResizeOutcome(o)).await;
                             }
                         }
+                        RemoteDesktopCommand::ClientClipboardImage(_)
+                        | RemoteDesktopCommand::RequestClipboardImage
+                        | RemoteDesktopCommand::SetAudioMuted(_)
+                        | RemoteDesktopCommand::StopFolderSharing
+                        | RemoteDesktopCommand::SetVncQuality(_) => {}
                     }
                 }
                 pdu_res = pdu_reader.next_pdu(&mut reader) => {

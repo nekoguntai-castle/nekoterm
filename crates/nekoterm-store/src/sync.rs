@@ -4961,6 +4961,23 @@ mod tests {
     }
 
     #[test]
+    fn vnc_default_quality_representations_share_sync_hash() {
+        let mut empty = Bookmark::new(
+            "vnc",
+            crate::model::Session::Vnc(crate::model::VncSession {
+                host: "vnc.example".into(),
+                ..Default::default()
+            }),
+        );
+        empty.id = "vnc-1".into();
+        let mut high = empty.clone();
+        if let crate::model::Session::Vnc(v) = &mut high.session {
+            v.quality = "high".into();
+        }
+        assert_eq!(hash_bookmark(&empty), hash_bookmark(&high));
+    }
+
+    #[test]
     fn sync_carries_references_and_never_approvals() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("sync.nts");

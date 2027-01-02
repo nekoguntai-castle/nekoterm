@@ -97,6 +97,71 @@ pub enum RdpClipboardMode {
     Bidirectional,
 }
 
+/// VNC encoding quality preset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VncQuality {
+    Lossless,
+    #[default]
+    High,
+    Medium,
+    Low,
+}
+
+impl VncQuality {
+    /// Parse a stored preset name leniently; empty or unknown values count as `High`.
+    pub fn parse_lenient(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lossless" => Self::Lossless,
+            "high" => Self::High,
+            "medium" => Self::Medium,
+            "low" => Self::Low,
+            _ => Self::High,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    /// Stored bookmark form: empty string for the default (`High`) so bookmarks stay compact.
+    pub fn as_stored_str(self) -> &'static str {
+        match self {
+            Self::High => "",
+            other => other.as_str(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lossless => "Lossless",
+            Self::High => "High",
+            Self::Medium => "Medium",
+            Self::Low => "Low",
+        }
+    }
+}
+
+/// Uncompressed PCM audio format negotiated for RDP audio output (`rdpsnd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PcmFormat {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+}
+
+/// UI-free audio playback sink supplied by the app (`nekoterm-core` stays free of audio crates).
+pub trait AudioSink: Send + Sync {
+    fn open(&self, format: PcmFormat) -> Result<(), String>;
+    /// Enqueue PCM bytes without blocking; returns the number of bytes accepted.
+    fn push(&self, pcm: &[u8]) -> usize;
+    fn close(&self);
+}
+
 /// Summary of an X.509 certificate presented during RDP or VNC (VeNCrypt) TLS negotiation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertificateInfo {
@@ -169,6 +234,14 @@ pub struct RemoteDesktopConfig {
     pub cert_pins: Option<Arc<dyn CertPins>>,
     pub security_mode: RdpSecurityMode,
     pub clipboard_mode: RdpClipboardMode,
+    /// Negotiate the RDP Graphics Pipeline Extension (`MS-RDPEGFX`). Resolved by the app.
+    pub gfx: bool,
+    /// Audio playback sink for RDP sound (`rdpsnd`). `None` keeps audio redirection off.
+    pub audio: Option<Arc<dyn AudioSink>>,
+    /// Also share images over `cliprdr` when clipboard redirection is enabled.
+    pub clipboard_images: bool,
+    /// VNC encoding quality preset.
+    pub vnc_quality: VncQuality,
 }
 
 impl Default for RemoteDesktopConfig {
@@ -189,6 +262,10 @@ impl Default for RemoteDesktopConfig {
             cert_pins: None,
             security_mode: RdpSecurityMode::Auto,
             clipboard_mode: RdpClipboardMode::Off,
+            gfx: false,
+            audio: None,
+            clipboard_images: false,
+            vnc_quality: VncQuality::High,
         }
     }
 }
@@ -211,6 +288,10 @@ impl fmt::Debug for RemoteDesktopConfig {
             .field("cert_pins", &self.cert_pins.is_some())
             .field("security_mode", &self.security_mode)
             .field("clipboard_mode", &self.clipboard_mode)
+            .field("gfx", &self.gfx)
+            .field("audio", &self.audio.is_some())
+            .field("clipboard_images", &self.clipboard_images)
+            .field("vnc_quality", &self.vnc_quality)
             .finish()
     }
 }
@@ -476,7 +557,7 @@ impl NegotiatedSecurity {
 }
 
 /// Events emitted by a running remote desktop session toward the UI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RemoteDesktopEvent {
     Connected {
         desktop_name: String,
@@ -501,10 +582,77 @@ pub enum RemoteDesktopEvent {
     /// takes no Unicode keyboard input. Sent once per session.
     UnicodeInputUnavailable,
     ServerClipboard(String),
+    /// The remote clipboard offered an image; fetch on user request with `RequestClipboardImage`.
+    ServerClipboardImageOffered,
+    /// Re-encoded PNG bytes received from the remote clipboard on user request.
+    ServerClipboardImage(Arc<[u8]>),
+    /// Terminal event: the RDP graphics pipeline sent an unsupported codec id (e.g. AVC) and the
+    /// session ended; no separate `Disconnected` event follows.
+    GraphicsUnsupported {
+        codec: u16,
+    },
+    /// Cumulative counts of files read from and written to the shared folder in this session.
+    FolderActivity {
+        read: u64,
+        written: u64,
+    },
+    /// Folder sharing ended for this session (user stopped it or channel closed).
+    FolderSharingStopped,
     /// What the pin store said about the server's certificate (RDP with a pin store only), sent
     /// once after the TLS handshake and before `Connected`.
     CertPin(PinStatus),
     Disconnected(DisconnectReason),
+}
+
+impl fmt::Debug for RemoteDesktopEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connected {
+                desktop_name,
+                width,
+                height,
+                security,
+            } => f
+                .debug_struct("Connected")
+                .field("desktop_name", desktop_name)
+                .field("width", width)
+                .field("height", height)
+                .field("security", security)
+                .finish(),
+            Self::FrameUpdated { dirty } => f
+                .debug_struct("FrameUpdated")
+                .field("dirty", dirty)
+                .finish(),
+            Self::Resized { width, height } => f
+                .debug_struct("Resized")
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::DynamicResizeSupported(v) => {
+                f.debug_tuple("DynamicResizeSupported").field(v).finish()
+            }
+            Self::ResizeOutcome(o) => f.debug_tuple("ResizeOutcome").field(o).finish(),
+            Self::Bell => f.write_str("Bell"),
+            Self::UnicodeInputUnavailable => f.write_str("UnicodeInputUnavailable"),
+            Self::ServerClipboard(s) => write!(f, "ServerClipboard([REDACTED {} bytes])", s.len()),
+            Self::ServerClipboardImageOffered => f.write_str("ServerClipboardImageOffered"),
+            Self::ServerClipboardImage(b) => {
+                write!(f, "ServerClipboardImage([REDACTED {} bytes])", b.len())
+            }
+            Self::GraphicsUnsupported { codec } => f
+                .debug_struct("GraphicsUnsupported")
+                .field("codec", codec)
+                .finish(),
+            Self::FolderActivity { read, written } => f
+                .debug_struct("FolderActivity")
+                .field("read", read)
+                .field("written", written)
+                .finish(),
+            Self::FolderSharingStopped => f.write_str("FolderSharingStopped"),
+            Self::CertPin(s) => f.debug_tuple("CertPin").field(s).finish(),
+            Self::Disconnected(r) => f.debug_tuple("Disconnected").field(r).finish(),
+        }
+    }
 }
 
 /// What became of a desktop resize the UI asked for (`RemoteDesktopCommand::RequestResize`).
@@ -541,7 +689,7 @@ pub enum ResizeResult {
 }
 
 /// Commands sent from the UI to a running remote desktop session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RemoteDesktopCommand {
     Pointer {
         x: u16,
@@ -555,7 +703,17 @@ pub enum RemoteDesktopCommand {
     },
     SendCtrlAltDel,
     ClientClipboard(String),
+    /// Send local PNG image bytes to the remote clipboard.
+    ClientClipboardImage(Arc<[u8]>),
+    /// Fetch the remote clipboard image currently offered by the server.
+    RequestClipboardImage,
     SetClipboardEnabled(bool),
+    /// Mute or unmute remote audio playback for this session.
+    SetAudioMuted(bool),
+    /// Stop folder sharing for the remainder of this session.
+    StopFolderSharing,
+    /// Change the VNC encoding quality preset mid-session.
+    SetVncQuality(VncQuality),
     RequestResize {
         width: u16,
         height: u16,
@@ -567,6 +725,48 @@ pub enum RemoteDesktopCommand {
     CancelResize,
     SetViewOnly(bool),
     Disconnect,
+}
+
+impl fmt::Debug for RemoteDesktopCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pointer { x, y, buttons } => f
+                .debug_struct("Pointer")
+                .field("x", x)
+                .field("y", y)
+                .field("buttons", buttons)
+                .finish(),
+            Self::Key {
+                keysym,
+                scancode,
+                down,
+            } => f
+                .debug_struct("Key")
+                .field("keysym", keysym)
+                .field("scancode", scancode)
+                .field("down", down)
+                .finish(),
+            Self::SendCtrlAltDel => f.write_str("SendCtrlAltDel"),
+            Self::ClientClipboard(s) => write!(f, "ClientClipboard([REDACTED {} bytes])", s.len()),
+            Self::ClientClipboardImage(b) => {
+                write!(f, "ClientClipboardImage([REDACTED {} bytes])", b.len())
+            }
+            Self::RequestClipboardImage => f.write_str("RequestClipboardImage"),
+            Self::SetClipboardEnabled(v) => f.debug_tuple("SetClipboardEnabled").field(v).finish(),
+            Self::SetAudioMuted(v) => f.debug_tuple("SetAudioMuted").field(v).finish(),
+            Self::StopFolderSharing => f.write_str("StopFolderSharing"),
+            Self::SetVncQuality(q) => f.debug_tuple("SetVncQuality").field(q).finish(),
+            Self::RequestResize { width, height, id } => f
+                .debug_struct("RequestResize")
+                .field("width", width)
+                .field("height", height)
+                .field("id", id)
+                .finish(),
+            Self::CancelResize => f.write_str("CancelResize"),
+            Self::SetViewOnly(v) => f.debug_tuple("SetViewOnly").field(v).finish(),
+            Self::Disconnect => f.write_str("Disconnect"),
+        }
+    }
 }
 
 /// Sanitize untrusted server text (desktop name, reason string) into single-line plain text.
@@ -872,5 +1072,64 @@ mod tests {
             silent.to_string(),
             "connection lost: no data from the server for 60 s"
         );
+    }
+
+    #[test]
+    fn vnc_quality_parses_leniently_and_round_trips() {
+        for q in [
+            VncQuality::Lossless,
+            VncQuality::High,
+            VncQuality::Medium,
+            VncQuality::Low,
+        ] {
+            assert_eq!(VncQuality::parse_lenient(q.as_str()), q);
+            assert_eq!(
+                VncQuality::parse_lenient(&format!("  {}  ", q.as_str().to_uppercase())),
+                q
+            );
+            assert!(!q.label().is_empty());
+        }
+        assert_eq!(VncQuality::default(), VncQuality::High);
+        assert_eq!(VncQuality::High.as_stored_str(), "");
+        assert_eq!(VncQuality::Lossless.as_stored_str(), "lossless");
+        assert_eq!(VncQuality::parse_lenient(""), VncQuality::High);
+        assert_eq!(VncQuality::parse_lenient("future_preset"), VncQuality::High);
+    }
+
+    #[test]
+    fn debug_redacts_clipboard_text_and_bounds_image_bytes() {
+        let ev_txt = RemoteDesktopEvent::ServerClipboard("secret-clip-text".into());
+        let ev_img =
+            RemoteDesktopEvent::ServerClipboardImage(Arc::from([0x89u8, 0x50, 0x4e, 0x47]));
+        let cmd_txt = RemoteDesktopCommand::ClientClipboard("local-secret-pw".into());
+        let cmd_img = RemoteDesktopCommand::ClientClipboardImage(Arc::from(vec![42u8; 4096]));
+
+        let s_ev_txt = format!("{ev_txt:?}");
+        let s_ev_img = format!("{ev_img:?}");
+        let s_cmd_txt = format!("{cmd_txt:?}");
+        let s_cmd_img = format!("{cmd_img:?}");
+
+        assert!(!s_ev_txt.contains("secret-clip-text"), "{s_ev_txt}");
+        assert!(s_ev_txt.contains("REDACTED 16 bytes"), "{s_ev_txt}");
+        assert!(!s_ev_img.contains("137"), "{s_ev_img}");
+        assert!(s_ev_img.contains("REDACTED 4 bytes"), "{s_ev_img}");
+        assert!(!s_cmd_txt.contains("local-secret-pw"), "{s_cmd_txt}");
+        assert!(s_cmd_txt.contains("REDACTED 15 bytes"), "{s_cmd_txt}");
+        assert!(s_cmd_img.len() < 80, "{s_cmd_img}");
+        assert!(s_cmd_img.contains("REDACTED 4096 bytes"), "{s_cmd_img}");
+    }
+
+    #[test]
+    fn config_defaults_keep_new_features_off() {
+        let cfg = RemoteDesktopConfig::default();
+        assert!(!cfg.gfx);
+        assert!(cfg.audio.is_none());
+        assert!(!cfg.clipboard_images);
+        assert_eq!(cfg.vnc_quality, VncQuality::High);
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("gfx: false"), "{dbg}");
+        assert!(dbg.contains("audio: false"), "{dbg}");
+        assert!(dbg.contains("clipboard_images: false"), "{dbg}");
+        assert!(dbg.contains("vnc_quality: High"), "{dbg}");
     }
 }

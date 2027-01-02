@@ -25,7 +25,7 @@ use gpui::{
 use nekoterm_core::remote_desktop::{
     CertFault, CertPins, DisconnectReason, PinOutcome, PinStatus, RdpClipboardMode,
     RdpSecurityMode, RemoteDesktopCommand, RemoteDesktopConfig, RemoteDesktopEvent as CoreEvent,
-    RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome, ResizeResult,
+    RemoteDesktopProtocol, RemoteDesktopSession, ResizeOutcome, ResizeResult, VncQuality,
 };
 use nekoterm_store::lease::Leased;
 use nekoterm_store::model::{
@@ -2188,6 +2188,10 @@ impl RemoteDesktopView {
             cert_pins: self.cert_pins(cx),
             security_mode: self.plan.security_mode,
             clipboard_mode: self.effective_clipboard_mode(),
+            gfx: false,
+            audio: None,
+            clipboard_images: false,
+            vnc_quality: VncQuality::default(),
         };
 
         let (session, mut ev_rx) = match RemoteDesktopSession::connect(cfg) {
@@ -2413,6 +2417,11 @@ impl RemoteDesktopView {
                 }
                 (true, false)
             }
+            CoreEvent::ServerClipboardImageOffered
+            | CoreEvent::ServerClipboardImage(_)
+            | CoreEvent::GraphicsUnsupported { .. }
+            | CoreEvent::FolderActivity { .. }
+            | CoreEvent::FolderSharingStopped => (true, false),
             CoreEvent::Disconnected(reason) => {
                 let was_connected = self.is_connected();
                 self.session = None;
