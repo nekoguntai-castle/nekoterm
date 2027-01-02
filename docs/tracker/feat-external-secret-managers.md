@@ -6,7 +6,7 @@
 - Started: 2027-01-01
 - Replaces: new
 - Follows: none
-- PR: pending
+- PR: #497
 
 A bookmark can name a password in 1Password, Bitwarden, KeePassXC, HashiCorp Vault or `pass` instead of
 saving it in NekoTerm. It is looked up when connecting and is never written to disk. See
