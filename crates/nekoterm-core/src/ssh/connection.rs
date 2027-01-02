@@ -416,7 +416,9 @@ impl SshConnection {
     }
 
     /// A new session channel, with a limit on how long the server may take to open it.
-    async fn session_channel(&self) -> Result<russh::Channel<russh::client::Msg>, SshError> {
+    pub(super) async fn session_channel(
+        &self,
+    ) -> Result<russh::Channel<russh::client::Msg>, SshError> {
         let handle = self.handle.clone();
         match shell::open_bounded(async move { handle.channel_open_session().await }).await {
             Some(r) => r.map_err(SshError::from),
