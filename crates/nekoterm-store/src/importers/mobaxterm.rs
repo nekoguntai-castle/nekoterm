@@ -8,8 +8,8 @@ use crate::importers::common::{self, IdMint, MAX_BOOKMARKS, MAX_DEPTH, MAX_FIELD
 use crate::importers::{CompetitorFormat, ParsedImport};
 use crate::model::{
     Bookmark, Extra, Group, InlineHost, JumpHost, PortForward, RdpSession, SerialFlow,
-    SerialParity, SerialSession, Session, SshSession, TelnetLogin, TelnetSession, VncSession,
-    X11Mode,
+    SerialParity, SerialSession, Session, SshSession, SshTransport, TelnetLogin, TelnetSession,
+    VncSession, X11Mode,
 };
 
 /// True when `text` looks like a MobaXterm `.mxtsessions` INI export.
@@ -385,6 +385,28 @@ fn parse_session_entry(
 
             Session::Ssh(ssh)
         }
+        "11" => {
+            // Mosh: 11%host%port%user%...; only these three are read.
+            let (host, extracted_user, host_dropped) = common::sanitize_host_and_user(get_field(1));
+            if host_dropped {
+                *dropped_secrets += 1;
+            }
+            if host.is_empty() {
+                warnings.push(format!(
+                    "MobaXterm Mosh session {title:?} skipped: missing host"
+                ));
+                return;
+            }
+            Session::Ssh(SshSession {
+                host,
+                port: common::parse_port(get_field(2)).unwrap_or(22),
+                username: common::sanitize_optional_line(get_field(3), 256)
+                    .or(extracted_user)
+                    .unwrap_or_default(),
+                transport: SshTransport::Mosh,
+                ..Default::default()
+            })
+        }
         "1" => {
             // Telnet: 1%host%port%user%...
             let (host, extracted_user, host_dropped) = common::sanitize_host_and_user(get_field(1));
@@ -512,7 +534,6 @@ fn parse_session_entry(
                 "7" => "SFTP".to_string(),
                 "9" => "Shell".to_string(),
                 "10" => "Browser".to_string(),
-                "11" => "Mosh".to_string(),
                 "12" => "S3".to_string(),
                 "13" => "WSL".to_string(),
                 "14" => "CMD".to_string(),
