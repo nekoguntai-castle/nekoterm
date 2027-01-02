@@ -194,8 +194,6 @@ pub(super) struct Machine<S, C> {
     assembly: Assembly,
     instruction: u64,
     closing: Closing,
-    /// The server's last state, with the number that says it is closing, was applied: that is what we acknowledge.
-    server_done: bool,
     dirty: bool,
     dropped: u64,
 }
@@ -234,7 +232,6 @@ impl<S: RemoteScreen, C: Chunk> Machine<S, C> {
             assembly: Assembly::default(),
             instruction: 0,
             closing: Closing::No,
-            server_done: false,
             dirty: false,
             dropped: 0,
         }
@@ -395,11 +392,7 @@ impl<S: RemoteScreen, C: Chunk> Machine<S, C> {
         let instruction = Instruction::new(
             base.num,
             new_num,
-            if self.server_done {
-                SHUTDOWN
-            } else {
-                self.screen.newest()
-            },
+            self.screen.newest(),
             self.acked.num,
             diff,
         );
@@ -607,7 +600,6 @@ impl<S: RemoteScreen, C: Chunk> Machine<S, C> {
         self.screen.throwaway(i.throwaway_num);
 
         let server_ends = i.new_num == SHUTDOWN && i.new_num > i.old_num;
-        self.server_done |= server_ends && applied;
         match self.closing {
             Closing::Ours { .. } if i.ack_num == SHUTDOWN => {
                 if server_ends {
