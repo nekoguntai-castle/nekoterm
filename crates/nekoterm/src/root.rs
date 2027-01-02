@@ -3873,7 +3873,9 @@ impl Root {
                     SshEvent::ContextMenu(r) => this.open_term_menu(id, r.clone(), window, cx),
                     SshEvent::OpenLink(u) => this.confirm_open_link(u.clone(), window, cx),
                     SshEvent::Bell => {}
-                    SshEvent::OpenPlain(start) => this.open_plain_ssh((**start).clone(), window, cx),
+                    SshEvent::OpenPlain(start) => {
+                        this.open_plain_ssh((**start).clone(), window, cx)
+                    }
                     SshEvent::PasteRequested {
                         text,
                         hidden,
@@ -18362,7 +18364,9 @@ impl Root {
                     private,
                     session,
                 } => {
-                    if let Err(r) = this.connect_quick_text_as(text, *private, *session, true, window, cx) {
+                    if let Err(r) =
+                        this.connect_quick_text_as(text, *private, *session, true, window, cx)
+                    {
                         if this.quick.is_none() {
                             // The bar closed before the tab failed to open: say it where it can be seen.
                             this.toast(ToastLevel::Warning, r.message.clone(), cx);
@@ -19399,8 +19403,7 @@ impl Root {
                     reuse_lease: None,
                     retargets: Default::default(),
                     resilient: (!is_files).then_some(plan.resilient).flatten(),
-                    plain: matches!(dest, Dest::NewTabPlain)
-                        || target_plain,
+                    plain: matches!(dest, Dest::NewTabPlain) || target_plain,
                 };
                 if start.files
                     && !start.force_new_connection

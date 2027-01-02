@@ -7,13 +7,11 @@
 
 use crate::disconnect::{Reason, Transport};
 use crate::streams::adapter::{self, Flavour};
+use crate::tmux_ui::TmuxCcMode;
 use nekoterm_core::resilient::bootstrap::{self, StartError, StartRequest, Started};
 use nekoterm_core::resilient::{self, EtOptions, LinkPhase, MoshOptions};
 use nekoterm_core::ssh::{ConnectOptions, SharedSshLease, SshError};
-use nekoterm_store::model::{
-    DEFAULT_ET_PORT, DEFAULT_MOSH_PORTS, SshTransport, TransportOptions,
-};
-use crate::tmux_ui::TmuxCcMode;
+use nekoterm_store::model::{DEFAULT_ET_PORT, DEFAULT_MOSH_PORTS, SshTransport, TransportOptions};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -260,7 +258,9 @@ fn start_reason(kind: Kind, host: &str, e: &StartError) -> Reason {
             };
             (
                 format!("{program} was not found on {host}."),
-                Some(format!("Install {what} there, or set its path in the bookmark.")),
+                Some(format!(
+                    "Install {what} there, or set its path in the bookmark."
+                )),
                 None,
             )
         }
@@ -330,7 +330,10 @@ pub fn no_contact_reason(
             "UDP",
             format!("A firewall may block UDP ports {}–{}.", ports.0, ports.1),
         ),
-        Kind::Et => ("TCP", format!("A firewall may block TCP port {}.", addr.port())),
+        Kind::Et => (
+            "TCP",
+            format!("A firewall may block TCP port {}.", addr.port()),
+        ),
     };
     Reason::Session {
         headline: format!(
@@ -383,7 +386,9 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Plan::new(&SshTransport::Ssh, &o), Ok(None));
-        let p = Plan::new(&SshTransport::EternalTerminal, &o).unwrap().unwrap();
+        let p = Plan::new(&SshTransport::EternalTerminal, &o)
+            .unwrap()
+            .unwrap();
         assert_eq!((p.kind, p.options.et_port), (Kind::Et, Some(7)));
         assert_eq!(
             Plan::new(&SshTransport::Unknown("quic".into()), &o),
@@ -446,7 +451,10 @@ mod tests {
         let other = SessionEnd::Failed("the key was not accepted".into());
         let r = no_contact_reason(Kind::Et, "box", addr, &other, (60000, 61000));
         assert_eq!(r.headline(), "The Eternal Terminal session did not start.");
-        assert_eq!(r.shown().detail.as_deref(), Some("the key was not accepted"));
+        assert_eq!(
+            r.shown().detail.as_deref(),
+            Some("the key was not accepted")
+        );
     }
 
     #[test]

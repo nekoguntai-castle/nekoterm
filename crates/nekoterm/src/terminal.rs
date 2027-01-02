@@ -1419,7 +1419,8 @@ impl Terminal {
             crate::tab_activity::resize_quiet_ns(local),
             Ordering::Relaxed,
         );
-        let screen_only = connected.session.kind() == Some(nekoterm_core::stream::SessionKind::Mosh);
+        let screen_only =
+            connected.session.kind() == Some(nekoterm_core::stream::SessionKind::Mosh);
         shared.screen_only.store(screen_only, Ordering::Relaxed);
         if let Some(l) = log {
             shared.attach_log(l);

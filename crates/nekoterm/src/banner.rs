@@ -961,8 +961,6 @@ mod tests {
             details_open: false,
             try_again: false,
             plain_ssh: false,
-            try_again: false,
-            plain_ssh: false,
         };
         let with_cd = DownBanner {
             shown: &shown,
@@ -982,8 +980,6 @@ mod tests {
             review_open: false,
             open_pins: false,
             details_open: false,
-            try_again: false,
-            plain_ssh: false,
             try_again: false,
             plain_ssh: false,
         };
@@ -1012,8 +1008,6 @@ mod tests {
             review_open: false,
             open_pins: false,
             details_open: false,
-            try_again: false,
-            plain_ssh: false,
             try_again: false,
             plain_ssh: false,
         }
@@ -1148,8 +1142,6 @@ mod tests {
                 review_open: false,
                 open_pins: false,
                 details_open: false,
-            try_again: false,
-            plain_ssh: false,
                 try_again: false,
                 plain_ssh: false,
             };

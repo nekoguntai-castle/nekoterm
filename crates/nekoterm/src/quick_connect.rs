@@ -865,9 +865,10 @@ impl Render for QuickConnect {
                     )
                 })
                 .collect();
-            options = options
-                .child(dim_text(&p, "Session"))
-                .child(segmented_fit("qc-session", &p, segs));
+            options =
+                options
+                    .child(dim_text(&p, "Session"))
+                    .child(segmented_fit("qc-session", &p, segs));
         }
         if proto.uses_user() {
             options = options

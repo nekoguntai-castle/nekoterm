@@ -1459,7 +1459,9 @@ fn build_path(
     echo: Option<Arc<Mutex<LocalEcho>>>,
 ) -> Path {
     match flavour {
-        Flavour::Telnet | Flavour::Serial | Flavour::Mosh | Flavour::Et => Path::Direct(Direct { echo, local, told }),
+        Flavour::Telnet | Flavour::Serial | Flavour::Mosh | Flavour::Et => {
+            Path::Direct(Direct { echo, local, told })
+        }
         Flavour::Local | Flavour::Ssh => Path::Queued(LazyInput::new()),
     }
 }

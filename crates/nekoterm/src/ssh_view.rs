@@ -460,11 +460,7 @@ enum UiMsg {
     /// The engine's latest agent-forwarding status (sent at most once per throttle window).
     AgentFwdStatus(Box<nekoterm_core::ssh::AgentForwardStatus>),
     /// A Mosh or Eternal Terminal session was started over SSH, or could not be.
-    Started(
-        Result<Box<crate::resilient::Opened>, Box<Reason>>,
-        u16,
-        u16,
-    ),
+    Started(Result<Box<crate::resilient::Opened>, Box<Reason>>, u16, u16),
     Connected(
         Result<
             (
@@ -6100,7 +6096,11 @@ impl SshView {
                 }
             }
             (State::Connecting | State::Authenticating, "escape")
-                if accepts && self.shown_term().is_none() && !m.control && !m.alt && !m.platform =>
+                if accepts
+                    && self.shown_term().is_none()
+                    && !m.control
+                    && !m.alt
+                    && !m.platform =>
             {
                 cx.stop_propagation();
                 self.cancel_connect(cx);
@@ -9007,6 +9007,8 @@ mod question_shape_tests {
             review_open: false,
             open_pins: false,
             details_open: false,
+            try_again: false,
+            plain_ssh: false,
         })
     }
 
@@ -10946,3 +10948,7 @@ mod touch_view_tests {
         });
     }
 }
+
+#[cfg(all(test, not(windows)))]
+#[path = "ssh_view_resilient_tests.rs"]
+mod resilient_view_tests;

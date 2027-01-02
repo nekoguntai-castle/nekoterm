@@ -24,9 +24,9 @@
 //! can read; run on Windows: see `docs/windows-arm64.md`). The request is one JSON line, the
 //! answer is `ok` or a sentence.
 
-use nekoterm_store::model::SshTransport;
 use crate::SshArgs;
 use futures::channel::mpsc;
+use nekoterm_store::model::SshTransport;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};

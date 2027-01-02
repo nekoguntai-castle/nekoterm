@@ -6,9 +6,9 @@ pub use super::ref_form::{RefForm, field_id, parse_field_id};
 use nekoterm_core::ssh::{KeyFileInfo, valid_host, valid_user};
 use nekoterm_store::Bookmark;
 use nekoterm_store::model::{
-    SshTransport, TransportOptions,
     AuthMethod, InlineHost, JumpHost, LocalSession, PortForward, Proxy, RdpClipboardMode,
-    RdpSecurityMode, RdpSession, Session, SshSession, VncSession, default_auth_order,
+    RdpSecurityMode, RdpSession, Session, SshSession, SshTransport, TransportOptions, VncSession,
+    default_auth_order,
 };
 use nekoterm_store::secrets::slots;
 use nekoterm_store::util::has_control_chars;
@@ -502,7 +502,13 @@ impl FormModel {
                 m.transport = s.transport.clone();
                 m.mosh_ports = o
                     .udp_ports
-                    .map(|(l, h)| if l == h { l.to_string() } else { format!("{l}:{h}") })
+                    .map(|(l, h)| {
+                        if l == h {
+                            l.to_string()
+                        } else {
+                            format!("{l}:{h}")
+                        }
+                    })
                     .unwrap_or_default();
                 m.et_port = o.et_port.map(|p| p.to_string()).unwrap_or_default();
                 m.server_path = o.server_path.clone().unwrap_or_default();
@@ -1484,8 +1490,10 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
         _ => {}
     }
     let program = m.server_path.trim();
-    if matches!(m.transport, SshTransport::Mosh | SshTransport::EternalTerminal)
-        && (program.starts_with('-') || program.contains('='))
+    if matches!(
+        m.transport,
+        SshTransport::Mosh | SshTransport::EternalTerminal
+    ) && (program.starts_with('-') || program.contains('='))
     {
         out.push(err(
             "server_path",
@@ -1659,8 +1667,8 @@ pub fn fold_of_field(kind: &Kind, id: &str) -> Option<Fold> {
         _ if advanced && id.starts_with("jump.") => Some(Fold::Jumps),
         _ if advanced && id.starts_with("fwd.") => Some(Fold::Forwards),
         "auth" | "cert_path" | "agent_path" | "keepalive_interval" | "keepalive_max" | "term"
-        | "proxy_host" | "proxy_port" | "proxy_user" | "proxy_command" | "mosh_ports" | "et_port"
-        | "server_path" | "session_address"
+        | "proxy_host" | "proxy_port" | "proxy_user" | "proxy_command" | "mosh_ports"
+        | "et_port" | "server_path" | "session_address"
             if *kind == Kind::Ssh =>
         {
             Some(Fold::Advanced)

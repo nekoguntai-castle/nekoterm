@@ -2664,6 +2664,7 @@ mod tests {
         );
         // Already tmux wins over everything else.
         let everything_else = OpenTmuxFacts {
+            mosh: true,
             is_tmux: true,
             supports_tmux: false,
             mode: TmuxCcMode::Off,

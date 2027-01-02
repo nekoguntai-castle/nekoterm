@@ -1858,7 +1858,10 @@ impl TerminalView {
 
     pub fn inband_control(&self) -> Option<nekoterm_core::inband::InbandControl> {
         // A Mosh session shows screens only: a file protocol cannot run through it.
-        self.terminal().filter(|t| !t.screen_only())?.session.inband()
+        self.terminal()
+            .filter(|t| !t.screen_only())?
+            .session
+            .inband()
     }
 
     /// Sync the driver's automatic signature detection with `ui.inband_transfers`.
