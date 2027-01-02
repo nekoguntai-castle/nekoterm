@@ -25,16 +25,19 @@ env_out() {
 
 start() {
   if ! $RT image inspect "$IMG" >/dev/null 2>&1; then
-    $RT build -q -t "$IMG" "$HERE/telnet" >/dev/null
+    case "$IMG" in
+      *@sha256:*) $RT pull -q "$IMG" >/dev/null ;;
+      *) $RT build -q -t "$IMG" "$HERE/telnet" >/dev/null ;;
+    esac
   fi
   if ! $RT inspect "$NAME" >/dev/null 2>&1; then
     $RT run -d --name "$NAME" --label "nekoterm-telnet-fixture=$FID" -p 127.0.0.1::23 "$IMG" >/dev/null
   fi
   # Wait until it accepts connections.
   port=$($RT port "$NAME" 23/tcp | head -1 | sed 's/.*://')
-  for _ in $(seq 1 50); do
+  for _ in $(seq 1 100); do
     if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then break; fi
-    sleep 0.2
+    sleep 0.05
   done
 }
 

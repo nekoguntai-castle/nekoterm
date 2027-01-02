@@ -25,7 +25,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-secrets-offers}
 rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
-E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=1.2
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.05 E2E_READY_SIDEBAR=1
 . "$ROOT/scripts/lib-e2e.sh"
 cleanup_extra() { kill ${HOLD:-} 2>/dev/null; }
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
@@ -38,6 +38,7 @@ CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
+until_ok() { for _ in $(seq $(( ${2:-15} * 10 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 reseed() {
   rm -rf "$DATA"
   NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
@@ -56,17 +57,25 @@ PY
 # password was decrypted into the attempt before the lock; answering afterwards must not use it.
 reseed; rm -f "$OUT/known_hosts"
 start_app
-key ctrl+shift+l 0.5; $XI type "Alpha"; sleep 0.8; key Down 0.4; key Return 2.5
-$XI type "$MASTER"; key Return 4.0
+$XI seq key ctrl+shift+l sleep 0.3 type "Alpha" sleep 0.4 key Down sleep 0.2 key Return sleep 0.8
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 0.25
 shot e20-host-key-prompt-saved-password-decrypted
 EA0=$(accepted)
-key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 1.5
+$XI seq key ctrl+shift+p sleep 0.4 type "lock the" sleep 0.3 key Return sleep 0.8
 shot e21-locked-during-the-attempt
-sleep 1.5; key y 5.0
+sleep 1.2
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI key y
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot e22-after-yes-no-saved-password-used
 EA1=$(accepted)
 check "E: after the lock, answering the host-key prompt did not log in with the saved password" '[ "$EA1" = "$EA0" ]'
-$XI type "$PASSWORD"; key Return 4.0
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
+until_ok '[ "$(accepted)" -gt "$EA0" ]' 10; sleep 0.2
 shot e23-typed-password-after-lock
 check "E: the attempt went on to ask for the password itself, and the typed one logs in" '[ "$(accepted)" -gt "$EA0" ]'
 stop_app
@@ -76,12 +85,16 @@ stop_app
 # the old host's password for the new place.
 reseed
 start_app
-key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
-key Tab 0.3; key Return 1.2
-$XI type "$MASTER"; key Return 5.0
-key Escape 1.0
-key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
-$XI type "$PASSWORD"; key Return 4.0
+$XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
+$XI seq key Tab sleep 0.2 key Return sleep 0.6
+$XI seq type "$MASTER" key Return sleep 1.5
+key Escape 0.5
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.5
 shot f30-offer-bar
 python3 -I - "$DATA/nekoterm.db" <<'PY'
 import sqlite3, sys, json
@@ -99,26 +112,31 @@ walk(d)
 c.execute("update bookmarks set host='retargeted.example.net', data=? where id=?", (json.dumps(d), bid))
 c.commit()
 PY
-sleep 0.5
-$XI click $((WX+876)) $((WY+612)); sleep 2.5
+sleep 0.3
+$XI click $((WX+876)) $((WY+612)); sleep 1.0
 shot f31-after-save-click-on-a-retargeted-bookmark
 check "F: no password was saved for a bookmark that now points to another host" '[ -z "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]'
 stop_app
 
 # --- G: Save password with a locked vault does not throw the password away: the offer stays, Save goes
-# through the unlock dialog, and the 8 s countdown (set here; 2 minutes normally) does not run while that
+# through the unlock dialog, and the 4 s countdown (set here; 2 minutes normally) does not run while that
 # dialog is open.
 reseed
 # Host key is already in $OUT/known_hosts from scenario E, so Typed goes straight to the password prompt.
-NEKOTERM_OFFER_SECONDS=8 start_app
-key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
-$XI type "$PASSWORD"; key Return 4.0
+NEKOTERM_OFFER_SECONDS=4 start_app
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.5
 shot g40-offer-with-the-vault-locked
-$XI click $((WX+876)) $((WY+612)); sleep 2.0
+$XI click $((WX+876)) $((WY+612)); sleep 0.8
 shot g41-save-asks-for-the-master-password
-sleep 11
+sleep 5.5
 shot g42-countdown-did-not-run-while-the-dialog-is-open
-$XI type "$MASTER"; key Return 6.0
+$XI seq type "$MASTER" key Return
+until_ok '[ -n "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]' 15; sleep 0.2
 shot g43-saved-after-unlock
 check "G: the password was saved once the vault was unlocked" '[ -n "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]'
 check "G: with a binding to the destination it was saved for" '[ -n "$(dbq "select dest from secret_bindings where owner=(select id from bookmarks where title=\"Typed\")")" ]'
@@ -126,43 +144,52 @@ stop_app
 
 # --- H: cancelling that unlock leaves the offer in place (and the countdown, when it runs out, removes it).
 reseed
-NEKOTERM_OFFER_SECONDS=8 start_app
-key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
-$XI type "$PASSWORD"; key Return 4.0
-$XI click $((WX+876)) $((WY+612)); sleep 2.0
-key Escape 1.5
+NEKOTERM_OFFER_SECONDS=4 start_app
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.5
+$XI click $((WX+876)) $((WY+612)); sleep 0.8
+key Escape 0.6
 shot h50-unlock-cancelled-offer-still-there
 check "H: nothing was saved by a cancelled unlock" '[ -z "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]'
 stop_app
 
 # --- I: lock the vault while "Save password" is still saving. The save finds the vault locked when it finally runs;
 # the offer is gone by then (the lock withdrew it), so no Unlock dialog may open for it (it used to, and kept the keyboard).
-# The database's write lock is held for 3.5 s to keep the save in the background long enough to lock in the middle.
+# The database's write lock is held for 3.0 s to keep the save in the background long enough to lock in the middle.
 reseed
 docker exec "$BASTION_CONTAINER" sh -c "rm -f /home/*/i-ok" >/dev/null 2>&1
 start_app
-key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
-key Tab 0.3; key Return 1.2
-$XI type "$MASTER"; key Return 5.0
-key Escape 1.0
-key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.8; key Down 0.4; key Return 3.5
-$XI type "$PASSWORD"; key Return 4.0
+$XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
+$XI seq key Tab sleep 0.2 key Return sleep 0.6
+$XI seq type "$MASTER" key Return sleep 1.5
+key Escape 0.5
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.5
 shot i60-offer-bar-vault-unlocked
 python3 -I - "$DATA/nekoterm.db" <<'PY' &
 import sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0)
 c.execute("BEGIN IMMEDIATE")
-time.sleep(4.0)
+time.sleep(3.0)
 c.execute("ROLLBACK")
 PY
 HOLD=$!
-sleep 0.8
-$XI click $((WX+876)) $((WY+612)); sleep 0.6
+sleep 0.4
+$XI click $((WX+876)) $((WY+612)); sleep 0.4
 shot i61-saving-the-database-is-busy
-key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 0.5
-wait $HOLD; sleep 3.0
+$XI seq key ctrl+shift+p sleep 0.4 type "lock the" sleep 0.3 key Return sleep 0.3
+wait $HOLD; sleep 1.0
 shot i62-after-the-lock-and-the-late-save-result
-$XI type "touch i-ok"; key Return 1.5
+$XI seq type "touch i-ok" key Return
+until_ok 'docker exec "$BASTION_CONTAINER" sh -c "ls /home/*/i-ok"' 10
 check "I: no Unlock dialog opened for an offer that no longer exists (the next command reached the shell)" 'docker exec "$BASTION_CONTAINER" sh -c "ls /home/*/i-ok" >/dev/null 2>&1'
 check "I: nothing was saved by the save that raced the lock" '[ -z "$(dbq "select owner from vault_secrets where owner=(select id from bookmarks where title=\"Typed\")")" ]'
 stop_app

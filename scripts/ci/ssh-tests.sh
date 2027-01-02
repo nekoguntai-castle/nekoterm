@@ -27,6 +27,9 @@ fi
 
 export NEKOTERM_FIXTURE_RUNTIME=$ROOT/scripts/ci/docker-publish-all.sh
 export NEKOTERM_FIXTURE_DIR=${NEKOTERM_FIXTURE_DIR:-$ROOT/target/ssh-fixture}
+if [[ "${NEKOTERM_FIXTURE_IMAGE:-}" == *@sha256:* ]]; then
+  export NEKOTERM_FIXTURE_REUSE_IMAGE=1
+fi
 mkdir -p "$ROOT/target"
 
 stop() {
@@ -74,23 +77,40 @@ else
   profile_args=(--profile "$profile")
 fi
 
-# Pre-compile all SSH test binaries once, then run each binary concurrently in its own process
-# (their container files/markers are disjoint, and ssh_leaks checks process-local FDs/tasks).
-cargo test "${profile_args[@]}" -p nekoterm-core --all-features "${test_args[@]}" --no-run
+if [ -n "${NEKOTERM_DOCKER_FEATURES:-}" ]; then
+  feature_args=(--no-default-features --features "$NEKOTERM_DOCKER_FEATURES")
+else
+  feature_args=(--all-features)
+fi
 
 WORK=$(mktemp -d)
 cleanup_work() { rm -rf "$WORK"; stop; }
 trap cleanup_work EXIT
 
+ARTIFACTS_JSON=${NEKOTERM_DOCKER_ARTIFACTS_JSON:-}
+if [ -z "$ARTIFACTS_JSON" ] || [ ! -r "$ARTIFACTS_JSON" ]; then
+  ARTIFACTS_JSON=$WORK/artifacts.json
+  # Pre-compile all SSH test binaries once, then run each binary concurrently in its own process
+  # (their container files/markers are disjoint, and ssh_leaks checks process-local FDs/tasks).
+  cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" "${test_args[@]}" --no-run --message-format=json >"$ARTIFACTS_JSON"
+fi
+
 : >"$LOG"
 pids=()
 set +e
 for name in "${test_names[@]}"; do
-  # Cap per-binary concurrency so 5 parallel binaries do not oversubscribe the
-  # shared bastion/inner sshd daemons (ssh-tests still finishes well ahead of inband-tests).
+  # Cap per-binary concurrency so parallel binaries do not oversubscribe the
+  # shared bastion/inner sshd daemons (direct binary execution avoids cargo target-lock contention).
   threads=2
   [ "$name" = "ssh_docker" ] && threads=3
-  cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test "$name" --no-fail-fast -- --nocapture --test-threads "$threads" >"$WORK/$name.log" 2>&1 &
+  (
+    exe=$(python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$ARTIFACTS_JSON" test "$name") || exit 1
+    echo "     Running tests/$name ($exe)"
+    cd "$ROOT/crates/nekoterm-core"
+    export CARGO_MANIFEST_DIR="$ROOT/crates/nekoterm-core"
+    export CARGO_PKG_NAME="nekoterm-core"
+    "$exe" --nocapture --test-threads "$threads"
+  ) >"$WORK/$name.log" 2>&1 &
   pids+=($!)
 done
 

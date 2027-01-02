@@ -408,6 +408,12 @@ while IFS= read -r f || [ -n "$f" ]; do
     | scripts/ci/run-test-bins-parallel.sh \
     | scripts/ci/test-run-test-bins-parallel.sh \
     | scripts/ci/test-seed-features-match.sh \
+    | scripts/ci/check-no-doctests.sh \
+    | scripts/ci/compile-unit-tests.sh \
+    | scripts/ci/core-features.sh \
+    | scripts/ci/lookup-test-bin.py \
+    | scripts/ci/prebaked-fixture-env.sh \
+    | scripts/ci/test-ci-helpers.sh \
     | scripts/ci/classify-changes.sh \
     | scripts/ci/test-classify-changes.sh \
     | *)

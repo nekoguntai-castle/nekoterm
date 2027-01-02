@@ -70,35 +70,60 @@ else
   profile_args=(--profile "$profile")
 fi
 
-cargo test "${profile_args[@]}" -p nekoterm-core --all-features \
-  --lib \
-  --test inband_suite --test inband_regress --test inband_interop \
-  --no-run
+if [ -n "${NEKOTERM_DOCKER_FEATURES:-}" ]; then
+  feature_args=(--no-default-features --features "$NEKOTERM_DOCKER_FEATURES")
+else
+  feature_args=(--all-features)
+fi
 
 WORK=$(mktemp -d)
 cleanup_work() { rm -rf "$WORK"; stop; }
 trap cleanup_work EXIT
 
+ARTIFACTS_JSON=${NEKOTERM_DOCKER_ARTIFACTS_JSON:-}
+if [ -z "$ARTIFACTS_JSON" ] || [ ! -r "$ARTIFACTS_JSON" ]; then
+  ARTIFACTS_JSON=$WORK/artifacts.json
+  cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" \
+    --lib \
+    --test inband_suite --test inband_regress --test inband_interop \
+    --no-run --message-format=json >"$ARTIFACTS_JSON"
+fi
+
+run_bin() {
+  local kind=$1 target=$2
+  shift 2
+  local exe
+  exe=$(python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$ARTIFACTS_JSON" "$kind" "$target") || return 1
+  if [ "$kind" = "test" ]; then
+    echo "     Running tests/$target ($exe)"
+  else
+    echo "     Running unittests ($exe)"
+  fi
+  (
+    cd "$ROOT/crates/nekoterm-core"
+    export CARGO_MANIFEST_DIR="$ROOT/crates/nekoterm-core"
+    export CARGO_PKG_NAME="nekoterm-core"
+    "$exe" "$@"
+  )
+}
+
 : >"$LOG"
 set +e
 (
-  cargo test "${profile_args[@]}" -p nekoterm-core --all-features --lib inband --no-fail-fast -- --nocapture
+  run_bin lib nekoterm_core inband --nocapture
   s1=$?
-  cargo test "${profile_args[@]}" -p nekoterm-core --all-features --lib inband::trzsz --no-fail-fast -- --ignored --nocapture --test-threads 1
+  run_bin lib nekoterm_core inband::trzsz --ignored --nocapture --test-threads 1
   s2=$?
-  cargo test "${profile_args[@]}" -p nekoterm-core --all-features \
-    --test inband_regress --no-fail-fast -- --nocapture
+  run_bin test inband_regress --nocapture
   s3=$?
   [ "$s1" -eq 0 ] && [ "$s2" -eq 0 ] && [ "$s3" -eq 0 ]
 ) >"$WORK/1-core.log" 2>&1 &
 pid1=$!
 
-cargo test "${profile_args[@]}" -p nekoterm-core --all-features \
-  --test inband_suite --no-fail-fast -- --nocapture --test-threads 4 >"$WORK/2-suite.log" 2>&1 &
+run_bin test inband_suite --nocapture --test-threads 4 >"$WORK/2-suite.log" 2>&1 &
 pid2=$!
 
-cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test inband_interop \
-  --no-fail-fast -- --nocapture --test-threads 5 >"$WORK/3-interop.log" 2>&1 &
+run_bin test inband_interop --nocapture --test-threads 6 >"$WORK/3-interop.log" 2>&1 &
 pid3=$!
 
 wait "$pid1"; st1=$?

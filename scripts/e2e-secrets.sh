@@ -31,7 +31,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/target/e2e-secrets}
 rm -rf "$OUT"; mkdir -p "$OUT"
 export PATH="$HOME/.cargo/bin:$PATH"
-E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.1 E2E_SETTLE=1.2
+E2E_WIN_RE=1000x640 E2E_WIN_TRIES=150 E2E_WIN_SLEEP=0.05 E2E_READY_SIDEBAR=1
 . "$ROOT/scripts/lib-e2e.sh"
 eval "$(bash "$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh" start)" || { echo "fixture failed"; exit 1; }
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWORD="$PASSWORD" \
@@ -46,13 +46,12 @@ export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_ho
 unset SSH_AUTH_SOCK
 accepted() { docker exec "$BASTION_CONTAINER" sh -c "grep -c 'Accepted password' /tmp/sshd_2201.conf.log 2>/dev/null || true" | tr -d '\r\n'; }
 connections() { ss -Htnp state established "( dport = :$PORT_MODERN )" 2>/dev/null | grep -c "pid=$APP,"; }
+until_ok() { for _ in $(seq $(( ${2:-15} * 10 ))); do eval "$1" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 
 # --- A: a password in the quick-connect address
 start_app
 shot a00-start
-key ctrl+shift+g 1.0
-$XI type "bob:hunter2@127.0.0.1:$PORT_MODERN"; sleep 0.3
-key Return 2.0
+$XI seq key ctrl+shift+g sleep 0.5 type "bob:hunter2@127.0.0.1:$PORT_MODERN" sleep 0.2 key Return sleep 0.8
 shot a01-quick-userpass-refused
 TITLE=$(xprop -id "$W" _NET_WM_NAME 2>/dev/null)
 check "A: the window title does not contain the typed password" '! echo "$TITLE" | grep -q hunter2'
@@ -60,51 +59,57 @@ check "A: nothing connected with it" '[ "$(connections)" = 0 ]'
 check "A: the log does not contain it" '! grep -aq hunter2 "$OUT/app.log"'
 check "A: the history does not contain it" '! grep -aq hunter2 "$DATA/nekoterm.db"'
 check "A: the server saw no login for that user" '! docker exec "$BASTION_CONTAINER" sh -c "grep -q hunter2 /tmp/sshd_2201.conf.log" 2>/dev/null'
-key Escape 0.5
+key Escape 0.3
 stop_app
 
 # --- B: cancel an unlock that a connect waited for, then unlock for another purpose
 start_app
-sleep 1.0
-key ctrl+shift+e 0.5
-key Down 0.3
+$XI seq key ctrl+shift+e sleep 0.3 key Down sleep 0.2
 shot b02-sidebar-selection
-key Return 2.0
+key Return 0.8
 shot b03-unlock-dialog-for-alpha
-key Escape 0.8
+key Escape 0.4
 shot b04-unlock-cancelled
-key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
+$XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
 shot b05-secrets-manager
-key Tab 0.3; key Return 1.2
+$XI seq key Tab sleep 0.2 key Return sleep 0.6
 shot b06-unlock-for-the-manager
-$XI type "$MASTER"; key Return 4.0
+$XI seq type "$MASTER" key Return sleep 1.5
 shot b07-manager-unlocked
 check "B: the app is still running" alive
 check "B: unlocking for the saved-passwords manager did not start the cancelled connection" '[ "$(connections)" = 0 ]'
-key Escape 1.0
+key Escape 0.4
 shot b08-manager-closed
 stop_app
 
 # --- C: lock the vault; a dropped tab must ask for the master password to reconnect
 start_app
-sleep 1.0
-key ctrl+shift+e 0.5; key Down 0.3; key Return 2.5
+$XI seq key ctrl+shift+e sleep 0.3 key Down sleep 0.2 key Return sleep 0.8
 shot c09-unlock-to-connect
-$XI type "$MASTER"; key Return 3.0
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.25
 shot c10-host-key-prompt
-sleep 1.5; key y 4.0
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI key y
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
+until_ok '[ "$(accepted)" -ge 1 ]' 10; sleep 0.2
 shot c11-connected-with-saved-password
 ACC1=$(accepted)
 check "C: the saved password logged in without a password prompt" '[ "$ACC1" -ge 1 ]'
-key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 1.2
+$XI seq key ctrl+shift+p sleep 0.4 type "lock the" sleep 0.3 key Return sleep 0.6
 shot c12-locked-while-connected
+END_EV=$(log_count "E2E_EVENT ssh_state=ended")
 docker exec "$BASTION_CONTAINER" sh -c "pkill -9 -f 'sshd-session.*tester'" >/dev/null 2>&1
-sleep 3
+wait_log_gt "E2E_EVENT ssh_state=ended" "$END_EV" 15; sleep 1.25
 shot c13-session-dropped
-key Return 3.0
+key Return 1.0
 shot c14-reconnect-needs-the-master-password
 check "C: reconnecting after the lock did not log in with a remembered password" '[ "$(accepted)" = "$ACC1" ]'
-$XI type "$MASTER"; key Return 4.0
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
+until_ok '[ "$(accepted)" -gt "$ACC1" ]' 10; sleep 0.2
 shot c15-reconnected-after-unlock
 check "C: after the unlock the same tab reconnected" '[ "$(accepted)" -gt "$ACC1" ]'
 stop_app
@@ -112,16 +117,20 @@ stop_app
 # --- D: a typed password that works is offered in a notice bar; the next command still reaches the shell
 docker exec "$BASTION_CONTAINER" sh -c "rm -f /home/*/f4-ok" >/dev/null 2>&1
 start_app
-key ctrl+shift+l 0.5; $XI type "Typed"; sleep 0.6; key Down 0.4; key Return 2.5
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+l sleep 0.3 type "Typed" sleep 0.4 key Down sleep 0.2 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.25
 shot d16-typed-bookmark-password-prompt
-$XI type "$PASSWORD"; key Return 0.0
-sleep 1.2
-$XI type "touch f4-ok"; key Return 1.5
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "$PASSWORD" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15; sleep 0.4
+$XI seq type "touch f4-ok" key Return
+until_ok 'docker exec "$BASTION_CONTAINER" sh -c "ls /home/*/f4-ok"' 10
 shot d17-offer-bar-and-command
 check "D: the command typed right after login reached the shell" 'docker exec "$BASTION_CONTAINER" sh -c "ls /home/*/f4-ok" >/dev/null 2>&1'
-key Return 1.0
+key Return 0.4
 shot d18-enter-did-not-confirm-the-offer
-$XI click $((WX+950)) $((WY+612)); sleep 1.0
+$XI click $((WX+950)) $((WY+612)); sleep 0.4
 shot d19-not-now
 stop_app
 
@@ -152,18 +161,25 @@ NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_PASSWO
 rm -f "$OUT/known_hosts"
 K0=$(accepted)
 start_app
-key ctrl+shift+l 0.5; $XI type "Aliased"; sleep 0.8; key Down 0.4; key Return 2.5
+$XI seq key ctrl+shift+l sleep 0.3 type "Aliased" sleep 0.4 key Down sleep 0.2 key Return sleep 0.8
 shot k70-alias-unlock
-$XI type "$MASTER"; key Return 4.0
+HK_EV=$(log_count "E2E_EVENT ssh_prompt kind=host_key")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=host_key" "$HK_EV" 15; sleep 1.25
 shot k71-alias-host-key-prompt
-sleep 1.5; key y 4.5
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI key y
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
+until_ok '[ "$(accepted)" -gt "$K0" ]' 10; sleep 0.2
 shot k72-alias-connected-with-the-saved-password
 check "K: the alias bookmark logged in with its saved password (HostName, Port and User came from ssh_config)" '[ "$(accepted)" -gt "$K0" ]'
 check "K: the host key was recorded for the resolved address" 'grep -q "^\[127.0.0.1\]:$PORT_MODERN ssh-" "$OUT/known_hosts"'
 K1=$(accepted)
 KF1=$(failed_logins)
 sed -i 's/User tester/User somebody-else/' "$OUT/ssh_config"
-key ctrl+shift+e 0.5; key Return 4.0
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq key ctrl+shift+e sleep 0.3 key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.3
 shot k73-config-changed-the-saved-password-is-not-used
 check "K: after ssh_config changed the user, the saved password was not sent" '[ "$(accepted)" = "$K1" ]'
 check "K: nor was it tried and refused by the server" '[ "$(failed_logins)" = "$KF1" ]'
@@ -182,15 +198,15 @@ Host *
 CFG
 L0=$(accepted)
 start_app
-key ctrl+shift+l 0.5; $XI type "Legacy"; sleep 0.8; key Down 0.4; key Return 2.5
-$XI type "$MASTER"; key Return 4.0
+$XI seq key ctrl+shift+l sleep 0.3 type "Legacy" sleep 0.4 key Down sleep 0.2 key Return sleep 0.8
+PW_EV=$(log_count "E2E_EVENT ssh_prompt kind=password")
+$XI seq type "$MASTER" key Return
+wait_log_gt "E2E_EVENT ssh_prompt kind=password" "$PW_EV" 15; sleep 0.3
 shot l80-legacy-host-key-or-password-prompt
-sleep 1.0
 check "L: the password saved before digests was not used for the login" '[ "$(accepted)" = "$L0" ]'
-key Escape 1.0
-key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 2.5
+$XI seq key Escape sleep 0.4 key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
 shot l81-manager-marks-the-unusable-password
-key Escape 1.0
+key Escape 0.4
 stop_app
 
 # --- M: another process changes the master password while the app has the vault open. The app finds out when it next
@@ -198,17 +214,20 @@ stop_app
 # old key.
 reseed
 start_app
-key ctrl+shift+p 0.8; $XI type "saved pass"; sleep 0.4; key Return 1.5
-key Tab 0.3; key Return 1.2
-$XI type "$MASTER"; key Return 5.0
+$XI seq key ctrl+shift+p sleep 0.4 type "saved pass" sleep 0.3 key Return sleep 0.8
+$XI seq key Tab sleep 0.2 key Return sleep 0.6
+$XI seq type "$MASTER" key Return sleep 1.5
 shot m90-unlocked-manager
 NEKOTERM_DATA_DIR="$DATA" NEKOTERM_SEED_NEWMASTER="another long passphrase 42" cargo test -q --release -p nekoterm-seed rekey_vault -- --ignored >"$OUT/rekey.log" 2>&1 || { cat "$OUT/rekey.log"; FAIL=1; }
 M0=$(accepted)
-key Escape 1.0
-key ctrl+shift+l 0.5; $XI type "Alpha"; sleep 0.8; key Down 0.4; key Return 3.0
+key Escape 0.4
+$XI seq key ctrl+shift+l sleep 0.3 type "Alpha" sleep 0.4 key Down sleep 0.2 key Return sleep 1.0
 shot m91-after-the-vault-was-re-keyed-elsewhere
 check "M: nothing logged in with the saved password while the key was stale" '[ "$(accepted)" = "$M0" ]'
-$XI type "another long passphrase 42"; key Return 5.0
+CONN_EV=$(log_count "E2E_EVENT ssh_state=connected")
+$XI seq type "another long passphrase 42" key Return
+wait_log_gt "E2E_EVENT ssh_state=connected" "$CONN_EV" 15
+until_ok '[ "$(accepted)" -gt "$M0" ]' 10; sleep 0.2
 shot m92-unlocked-with-the-new-master-password
 check "M: after unlocking with the new master password the saved password works" '[ "$(accepted)" -gt "$M0" ]'
 stop_app

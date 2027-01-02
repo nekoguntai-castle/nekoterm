@@ -769,8 +769,8 @@ EOF
   # 2. Mismatched path: or restore-keys:.
   cp "$ci_src" "$tmp/ci2.yml"
   awk '
-    !done && /trixie-lint-v5-\r?$/ {
-      sub(/trixie-lint-v5-/, "trixie-lint-v99-")
+    !done && /trixie-lint-v[0-9]+-\r?$/ {
+      sub(/trixie-lint-v[0-9]+-/, "trixie-lint-v99-")
       done = 1
     }
     { print }
@@ -823,9 +823,11 @@ EOF
 
   # 7. actions/cache/save step in ci.yml missing forgejo-mq/* guard.
   awk '
-    !done && /!startsWith\(github\.ref,[[:space:]]*'\''refs\/heads\/forgejo-mq\/'\''\)[[:space:]]*&&[[:space:]]*/ {
+    /^      - name: Save cargo and target cache/ { in_save = 1 }
+    in_save && !done && /!startsWith\(github\.ref,[[:space:]]*'\''refs\/heads\/forgejo-mq\/'\''\)[[:space:]]*&&[[:space:]]*/ {
       sub(/!startsWith\(github\.ref,[[:space:]]*'\''refs\/heads\/forgejo-mq\/'\''\)[[:space:]]*&&[[:space:]]*/, "")
       done = 1
+      in_save = 0
     }
     { print }
   ' "$ci_src" > "$tmp/ci7.yml"
@@ -836,9 +838,11 @@ EOF
 
   # 8. actions/cache/save step in ci.yml missing cache-hit != 'true' guard.
   awk '
-    !done && /[[:space:]]*&&[[:space:]]*steps\.[A-Za-z0-9_-]+\.outputs\.cache-hit[[:space:]]*!=[[:space:]]*'\''true'\''/ {
+    /^      - name: Save cargo and target cache/ { in_save = 1 }
+    in_save && !done && /[[:space:]]*&&[[:space:]]*steps\.[A-Za-z0-9_-]+\.outputs\.cache-hit[[:space:]]*!=[[:space:]]*'\''true'\''/ {
       sub(/[[:space:]]*&&[[:space:]]*steps\.[A-Za-z0-9_-]+\.outputs\.cache-hit[[:space:]]*!=[[:space:]]*'\''true'\''/, "")
       done = 1
+      in_save = 0
     }
     { print }
   ' "$ci_src" > "$tmp/ci8.yml"

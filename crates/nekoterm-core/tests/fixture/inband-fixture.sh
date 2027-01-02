@@ -14,7 +14,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
 RT=${NEKOTERM_FIXTURE_RUNTIME:-docker}
-IMG=nekoterm-inband-fixture:1
+IMG=${NEKOTERM_INBAND_IMAGE:-nekoterm-inband-fixture:1}
 FID=${NEKOTERM_FIXTURE_ID:-$(printf %s "$ROOT/target/inband-fixture" | cksum | cut -d' ' -f1)}
 NAME=nekoterm-inband-fixture-$FID
 
@@ -28,15 +28,18 @@ env_out() {
 
 start() {
   if ! $RT image inspect "$IMG" >/dev/null 2>&1; then
-    $RT build -q -t "$IMG" "$HERE/inband" >/dev/null
+    case "$IMG" in
+      *@sha256:*) $RT pull -q "$IMG" >/dev/null ;;
+      *) $RT build -q -t "$IMG" "$HERE/inband" >/dev/null ;;
+    esac
   fi
   if ! $RT inspect "$NAME" >/dev/null 2>&1; then
     $RT run -d --name "$NAME" --label "nekoterm-inband-fixture=$FID" -p 127.0.0.1::22 "$IMG" >/dev/null
   fi
   port=$($RT port "$NAME" 22/tcp | head -1 | sed 's/.*://')
-  for _ in $(seq 1 100); do
+  for _ in $(seq 1 200); do
     if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then break; fi
-    sleep 0.2
+    sleep 0.05
   done
 }
 

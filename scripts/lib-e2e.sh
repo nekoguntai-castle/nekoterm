@@ -24,7 +24,12 @@ export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_NO_SHELL_HINT=1 NEKOTERM_REDUCE_MOTION
 export HISTFILE="$OUT/shell-history"
 [ -n "${E2E_KEEP_SHELL:-}" ] || export SHELL=/bin/bash
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
-N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
+if [ -n "${NEKOTERM_E2E_DISPLAY:-}" ]; then
+  N=$NEKOTERM_E2E_DISPLAY
+else
+  N=$((90 + RANDOM % 500))
+fi
+while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
 export DISPLAY=:$N
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -noreset >"$OUT/xvfb.log" 2>&1 & XVFB=$!
 cleanup_lib() {

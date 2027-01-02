@@ -280,11 +280,15 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   export NEKOTERM_FIXTURE_RUNTIME=$ROOT/scripts/ci/docker-publish-all.sh
   # Groups on one container host build the fixture images at the same time: a tag per run keeps one
   # group's build (or removal) from touching the image another group is starting containers from.
-  export NEKOTERM_FIXTURE_IMAGE="nekoterm-sshd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
-  export NEKOTERM_TELNET_IMAGE="nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
-  export NEKOTERM_RESILIENT_IMAGE="nekoterm-resilient-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
-  # Only reuse the built image when tagged with a unique per-run id (removed by cleanup).
-  [ -z "${NEKOTERM_FIXTURE_ID:-}" ] || export NEKOTERM_FIXTURE_REUSE_IMAGE=1
+  # Preserve digest-pinned pre-baked registry images when provided by CI.
+  export NEKOTERM_FIXTURE_IMAGE="${NEKOTERM_FIXTURE_IMAGE:-nekoterm-sshd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
+  export NEKOTERM_TELNET_IMAGE="${NEKOTERM_TELNET_IMAGE:-nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
+  export NEKOTERM_RESILIENT_IMAGE="${NEKOTERM_RESILIENT_IMAGE:-nekoterm-resilient-fixture:${NEKOTERM_FIXTURE_ID:-e2e}}"
+  # Only reuse the built image when tagged with a unique per-run id or digest-pinned.
+  if [ -n "${NEKOTERM_FIXTURE_ID:-}" ] || [[ "$NEKOTERM_FIXTURE_IMAGE" == *@sha256:* ]] \
+      || [[ "$NEKOTERM_TELNET_IMAGE" == *@sha256:* ]] || [[ "$NEKOTERM_RESILIENT_IMAGE" == *@sha256:* ]]; then
+    export NEKOTERM_FIXTURE_REUSE_IMAGE=1
+  fi
   export NEKOTERM_FIXTURE_MODERN_ONLY=${NEKOTERM_FIXTURE_MODERN_ONLY:-1}
 fi
 BASE_FID=${NEKOTERM_FIXTURE_ID:-}
@@ -295,7 +299,13 @@ case "${1:-}" in
   cleanup)
     fixtures_stop_all
     if [ "${E2E_FIXTURES:-0}" = 1 ]; then
-      docker rmi -f "$NEKOTERM_FIXTURE_IMAGE" "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1 || true
+      # Never delete shared digest-pinned pre-baked registry images so subsequent jobs reuse them.
+      for img in "$NEKOTERM_FIXTURE_IMAGE" "$NEKOTERM_TELNET_IMAGE" "$NEKOTERM_RESILIENT_IMAGE"; do
+        case "$img" in
+          *@sha256:*) ;;
+          *) docker rmi -f "$img" >/dev/null 2>&1 || true ;;
+        esac
+      done
     fi
     exit 0 ;;
 esac
@@ -432,22 +442,49 @@ else
   if [ "${E2E_FIXTURES:-0}" = 1 ]; then
     need_ssh_img=0
     need_telnet_img=0
+    need_resilient_img=0
     for s in $scripts; do
       grep -q 'fixture/fixture\.sh' "$ROOT/scripts/$s" && need_ssh_img=1
       grep -q 'telnet-fixture\.sh' "$ROOT/scripts/$s" && need_telnet_img=1
+      grep -q 'resilient-fixture\.sh' "$ROOT/scripts/$s" && need_resilient_img=1
     done
     if [ "$need_ssh_img" = 1 ]; then
-      if [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_FIXTURE_IMAGE" >/dev/null 2>&1; then
+      if [[ "$NEKOTERM_FIXTURE_IMAGE" == *@sha256:* ]]; then
+        if ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_FIXTURE_IMAGE" >/dev/null 2>&1; then
+          echo "e2e-run: pulling pre-baked $NEKOTERM_FIXTURE_IMAGE"
+          "$NEKOTERM_FIXTURE_RUNTIME" pull -q "$NEKOTERM_FIXTURE_IMAGE" >/dev/null \
+            || { echo "e2e-run: failed to pull $NEKOTERM_FIXTURE_IMAGE" >&2; exit 1; }
+        fi
+      elif [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_FIXTURE_IMAGE" >/dev/null 2>&1; then
         echo "e2e-run: pre-building $NEKOTERM_FIXTURE_IMAGE"
         "$NEKOTERM_FIXTURE_RUNTIME" build -q -t "$NEKOTERM_FIXTURE_IMAGE" "$ROOT/crates/nekoterm-core/tests/fixture" >/dev/null \
           || { echo "e2e-run: failed to build $NEKOTERM_FIXTURE_IMAGE" >&2; exit 1; }
       fi
     fi
     if [ "$need_telnet_img" = 1 ]; then
-      if [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1; then
+      if [[ "$NEKOTERM_TELNET_IMAGE" == *@sha256:* ]]; then
+        if ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1; then
+          echo "e2e-run: pulling pre-baked $NEKOTERM_TELNET_IMAGE"
+          "$NEKOTERM_FIXTURE_RUNTIME" pull -q "$NEKOTERM_TELNET_IMAGE" >/dev/null \
+            || { echo "e2e-run: failed to pull $NEKOTERM_TELNET_IMAGE" >&2; exit 1; }
+        fi
+      elif [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_TELNET_IMAGE" >/dev/null 2>&1; then
         echo "e2e-run: pre-building $NEKOTERM_TELNET_IMAGE"
         "$NEKOTERM_FIXTURE_RUNTIME" build -q -t "$NEKOTERM_TELNET_IMAGE" "$ROOT/crates/nekoterm-core/tests/fixture/telnet" >/dev/null \
           || { echo "e2e-run: failed to build $NEKOTERM_TELNET_IMAGE" >&2; exit 1; }
+      fi
+    fi
+    if [ "$need_resilient_img" = 1 ]; then
+      if [[ "$NEKOTERM_RESILIENT_IMAGE" == *@sha256:* ]]; then
+        if ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_RESILIENT_IMAGE" >/dev/null 2>&1; then
+          echo "e2e-run: pulling pre-baked $NEKOTERM_RESILIENT_IMAGE"
+          "$NEKOTERM_FIXTURE_RUNTIME" pull -q "$NEKOTERM_RESILIENT_IMAGE" >/dev/null \
+            || { echo "e2e-run: failed to pull $NEKOTERM_RESILIENT_IMAGE" >&2; exit 1; }
+        fi
+      elif [ -z "${BASE_FID:-}" ] || ! "$NEKOTERM_FIXTURE_RUNTIME" image inspect "$NEKOTERM_RESILIENT_IMAGE" >/dev/null 2>&1; then
+        echo "e2e-run: pre-building $NEKOTERM_RESILIENT_IMAGE"
+        "$NEKOTERM_FIXTURE_RUNTIME" build -q -t "$NEKOTERM_RESILIENT_IMAGE" "$ROOT/crates/nekoterm-core/tests/fixture/resilient" >/dev/null \
+          || { echo "e2e-run: failed to build $NEKOTERM_RESILIENT_IMAGE" >&2; exit 1; }
       fi
     fi
     export NEKOTERM_FIXTURE_REUSE_IMAGE=1
@@ -469,8 +506,6 @@ else
       summary+=("NOT RUN $s: the group's ${BUDGET}s budget was used up")
       continue
     fi
-    # Stagger concurrent launches to reduce Xvfb's $RANDOM display-picking races.
-    [ "${#active_pids[@]}" -eq 0 ] || sleep 2
 
     idx=$((idx + 1))
     name=${s%.sh}
@@ -479,6 +514,8 @@ else
     rm -rf "$out" "$OUTROOT/.result.$idx" "$OUTROOT/.result.$idx.tmp"
 
     (
+      # Assign a disjoint Xvfb display per worker slot so launches need no 2s stagger.
+      export NEKOTERM_E2E_DISPLAY=$((100 + idx * 10))
       if [ "${E2E_FIXTURES:-0}" = 1 ]; then
         export NEKOTERM_FIXTURE_ID
         NEKOTERM_FIXTURE_ID=$(worker_fixture_id "$BASE_FID" "$idx")

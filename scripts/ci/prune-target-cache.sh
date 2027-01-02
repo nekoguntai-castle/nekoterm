@@ -92,6 +92,44 @@ for raw_dir in "$@"; do
           remove_file "$f"
         fi
       done
+
+      # Sweep stale older-hash duplicates left behind across fallback cache restores.
+      # Two hashes built during the same job (e.g. host + target or lib + test) have mtimes
+      # within seconds of each other and are both kept; any older hash lagging the newest
+      # hash for the same (stem, ext) by more than STALE_AGE_SECS (default 300s) is stale.
+      if command -v python3 >/dev/null 2>&1; then
+        stale_age=${PRUNE_STALE_HASH_AGE_SECS:-300}
+        while IFS= read -r -d '' stale_f; do
+          remove_file "$stale_f"
+        done < <(python3 - "$deps_dir" "$stale_age" <<'PY'
+import os, re, sys
+deps_dir = sys.argv[1]
+age = float(sys.argv[2])
+pat = re.compile(r'^(.+?)-([0-9a-f]{16})(\..+)?$')
+groups = {}
+for name in os.listdir(deps_dir):
+    m = pat.match(name)
+    if not m:
+        continue
+    p = os.path.join(deps_dir, name)
+    if not os.path.isfile(p) or os.path.islink(p):
+        continue
+    key = (m.group(1), m.group(3) or "")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        continue
+    groups.setdefault(key, []).append((mt, p))
+for items in groups.values():
+    if len(items) < 2:
+        continue
+    newest = max(mt for mt, _ in items)
+    for mt, p in items:
+        if newest - mt > age:
+            sys.stdout.buffer.write(p.encode("utf-8", "surrogateescape") + b"\0")
+PY
+        )
+      fi
     fi
   done
 done

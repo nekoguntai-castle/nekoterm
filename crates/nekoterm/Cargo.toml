@@ -8,10 +8,12 @@ description = "NekoTerm: a native, performance-first terminal and SSH client"
 [lib]
 name = "nekoterm"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "nekoterm"
 path = "src/main.rs"
+test = false
 
 [features]
 # Test overrides for the update check (a local server and a throwaway key, see src/update/hooks.rs).

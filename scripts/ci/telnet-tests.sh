@@ -62,9 +62,31 @@ else
   profile_args=(--profile "$profile")
 fi
 
+if [ -n "${NEKOTERM_DOCKER_FEATURES:-}" ]; then
+  feature_args=(--no-default-features --features "$NEKOTERM_DOCKER_FEATURES")
+else
+  feature_args=(--all-features)
+fi
+
+ARTIFACTS_JSON=${NEKOTERM_DOCKER_ARTIFACTS_JSON:-}
 set +e
-cargo test "${profile_args[@]}" -p nekoterm-core --all-features --test telnet_docker --no-fail-fast -- --nocapture --test-threads 1 2>&1 | tee "$LOG"
-status=${PIPESTATUS[0]}
+if [ -n "$ARTIFACTS_JSON" ] && [ -r "$ARTIFACTS_JSON" ]; then
+  exe=$(python3 "$ROOT/scripts/ci/lookup-test-bin.py" "$ARTIFACTS_JSON" test telnet_docker)
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    (
+      echo "     Running tests/telnet_docker ($exe)"
+      cd "$ROOT/crates/nekoterm-core"
+      export CARGO_MANIFEST_DIR="$ROOT/crates/nekoterm-core"
+      export CARGO_PKG_NAME="nekoterm-core"
+      "$exe" --nocapture --test-threads 4
+    ) 2>&1 | tee "$LOG"
+    status=${PIPESTATUS[0]}
+  fi
+else
+  cargo test "${profile_args[@]}" -p nekoterm-core "${feature_args[@]}" --test telnet_docker --no-fail-fast -- --nocapture --test-threads 4 2>&1 | tee "$LOG"
+  status=${PIPESTATUS[0]}
+fi
 set -e
 [ "$status" -eq 0 ] || exit "$status"
 

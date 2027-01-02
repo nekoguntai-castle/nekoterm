@@ -54,7 +54,7 @@ jobs:
     name: changes
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 5
     outputs:
       lint: ${{ steps.filter.outputs.lint }}
@@ -73,25 +73,46 @@ jobs:
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Run CI helper self-tests
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         shell: bash
         run: |
-          bash scripts/ci/test-classify-changes.sh
-          bash scripts/ci/test-restore-third-party-mtime.sh
-          bash scripts/ci/test-cache-keys-match.sh
-          bash scripts/ci/test-fixture-id.sh
-          bash scripts/ci/test-e2e-run.sh
-          bash scripts/ci/test-run-test-bins-parallel.sh
-          bash scripts/ci/test-seed-features-match.sh
-          bash scripts/ci/test-xvfb-noreset.sh
-          bash scripts/ci/test-prune-target-cache.sh
-          bash scripts/ci/test-setup-ci-build-env.sh
-          bash scripts/ci/e2e-run.sh check
-          python3 scripts/ci/test-xwd2png.py
-          python3 scripts/ci/test-xinput.py
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
+          tests=(
+            "bash scripts/ci/test-classify-changes.sh"
+            "bash scripts/ci/test-restore-third-party-mtime.sh"
+            "bash scripts/ci/test-cache-keys-match.sh"
+            "bash scripts/ci/test-fixture-id.sh"
+            "bash scripts/ci/test-e2e-run.sh"
+            "bash scripts/ci/test-run-test-bins-parallel.sh"
+            "bash scripts/ci/test-seed-features-match.sh"
+            "bash scripts/ci/test-xvfb-noreset.sh"
+            "bash scripts/ci/test-prune-target-cache.sh"
+            "bash scripts/ci/test-setup-ci-build-env.sh"
+            "bash scripts/ci/test-ci-helpers.sh"
+            "bash scripts/ci/e2e-run.sh check"
+            "python3 scripts/ci/test-xwd2png.py"
+            "python3 scripts/ci/test-xinput.py"
+          )
+          pids=()
+          for i in "${!tests[@]}"; do
+            bash -c "${tests[$i]}" >"$WORK/$i.log" 2>&1 &
+            pids+=($!)
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "FAIL: ${tests[$i]}"
+              cat "$WORK/$i.log"
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ] || exit 1
+          echo "All ${#tests[@]} CI helper self-tests passed"
 
       - name: Classify changed files
         id: filter
@@ -108,21 +129,40 @@ jobs:
             is_mq_push=true
           fi
 
+          fetch_merge_base() {
+            local target=$1 depth
+            for depth in 50 200; do
+              git fetch --filter=blob:none --no-tags --depth="$depth" origin "$target" 2>/dev/null || true
+              git fetch --filter=blob:none --no-tags --depth="$depth" origin HEAD 2>/dev/null || true
+              if git merge-base "$target" HEAD >/dev/null 2>&1; then
+                return 0
+              fi
+            done
+            git fetch --filter=blob:none --no-tags --unshallow 2>/dev/null || true
+            git fetch --filter=blob:none --no-tags origin "$target" 2>/dev/null || true
+          }
+
           files=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
             mkdir -p "$HOME"
             printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
-            git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA" 2>/dev/null || true
+            fetch_merge_base "$BASE_SHA"
             files=$(git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA...HEAD" 2>/dev/null \
               || git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA" HEAD 2>/dev/null || true)
           elif [ "$is_mq_push" = "true" ]; then
             mkdir -p "$HOME"
             printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
-            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null || true
+            git fetch --filter=blob:none --no-tags --depth=50 origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null || true
+            git fetch --filter=blob:none --no-tags --depth=50 origin HEAD 2>/dev/null || true
+            if ! git merge-base origin/main HEAD >/dev/null 2>&1; then
+              git fetch --filter=blob:none --no-tags --unshallow 2>/dev/null || true
+              git fetch --filter=blob:none --no-tags origin +refs/heads/main:refs/remotes/origin/main 2>/dev/null || true
+            fi
             files=$(git -c core.quotepath=false diff --no-renames --name-only "origin/main...HEAD" 2>/dev/null || true)
           elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
             mkdir -p "$HOME"
             printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+            fetch_merge_base "$BEFORE_SHA"
             files=$(git -c core.quotepath=false diff --no-renames --name-only "$BEFORE_SHA..HEAD" 2>/dev/null || true)
           fi
 
@@ -156,9 +196,9 @@ jobs:
     if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     # Pre-baked Debian 13 image (scripts/ci/images/nekoterm-ci-linux.Dockerfile): Rust 1.98.1,
-    # clippy, rustfmt, lld, zstd, and all Linux build/test/GUI/Docker dependencies.
+    # clippy, rustfmt, mold, lld, sccache, nextest, cargo-audit, zstd, and all Linux deps.
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -185,10 +225,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-lint-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-lint-v5-
+            ${{ runner.os }}-trixie-lint-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-lint-v6-
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
@@ -198,13 +238,17 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Prune target cache
+        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
+        run: bash scripts/ci/prune-target-cache.sh target
 
       - name: Save cargo and target cache
         if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
@@ -230,7 +274,7 @@ jobs:
     if: needs.changes.outputs.need_gui_artifact == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -250,10 +294,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-build-v9-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-build-v8-
+            ${{ runner.os }}-trixie-build-v9-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-build-v9-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -266,13 +310,9 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast --threads=8
 
-      - name: Run update-hooks tests
-        shell: bash
-        run: NEKOTERM_HOOKS_TARGET="$PWD/target" NEKOTERM_TEST_PROFILE=ci-test scripts/test-update-hooks.sh
-
-      - name: Build GUI binary
+      - name: Build GUI binary and check CLI hooks
         shell: bash
         run: |
           set -euo pipefail
@@ -284,9 +324,21 @@ jobs:
             *) echo "FAIL: the control build does not say 'update test hooks': this check could not fail"; exit 1 ;;
           esac
           echo "OK: control build reports update test hooks"
+          # Equivalent to crates/nekoterm/tests/non_unicode_arg.rs (run here against the already-built
+          # GUI binary so `test` does not compile a duplicate libnekoterm.rlib + nekoterm binary).
+          python3 - "$PWD/target/ci-test/nekoterm" <<'PY'
+          import subprocess, sys
+          p = subprocess.run([sys.argv[1].encode(), b"--dir", b"a\xffb"], capture_output=True)
+          err = p.stderr.decode("utf-8", "replace")
+          assert p.returncode == 2, f"expected exit 2, got {p.returncode}: {err}"
+          assert "not valid Unicode" in err and "panicked" not in err, err
+          print("OK: non-unicode --dir refused with exit 2")
+          PY
 
       # Share the Debian 13 GUI binary, seed test binary, and update fixture binary with `selftest`
       # and `e2e` so the workspace is compiled once instead of rebuilding in every GUI job.
+      # Passing the unified nekoterm-core feature set (+ update-test-hooks) reuses libnekoterm_core.rlib
+      # compiled above instead of rebuilding nekoterm-core three times.
       - name: Stage test helper binaries
         shell: bash
         env:
@@ -295,22 +347,23 @@ jobs:
           RUN_E2E: ${{ needs.changes.outputs.run_e2e }}
           STAGE_DIR: ${{ runner.temp }}/ci-bin
         run: |
+          set -euo pipefail
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
           cp target/ci-test/nekoterm "$STAGE_DIR/nekoterm"
           if { [ "$EVENT_NAME" != "push" ] || [[ "$REF" == refs/heads/forgejo-mq/* ]]; } && [ "$RUN_E2E" = "true" ]; then
-            seed_bin=$(cargo test --profile ci-test -p nekoterm-seed --lib --no-run --message-format=json \
+            CORE_FEATS=$(bash scripts/ci/core-features.sh --with-update-hooks)
+            seed_bin=$(cargo test --profile ci-test -p nekoterm-seed --features nekoterm-core/update-test-hooks --lib --no-run --message-format=json \
               | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
             [ -n "$seed_bin" ] && [ -x "$seed_bin" ] || { echo "could not locate nekoterm-seed test binary" >&2; exit 1; }
             cp "$seed_bin" "$STAGE_DIR/nekoterm-seed-tests"
-            fix_bin=$(cargo test --profile ci-test -p nekoterm-core --features update-test-hooks --test update_fixture --no-run --message-format=json \
+            fix_bin=$(cargo test --profile ci-test -p nekoterm-core --no-default-features --features "$CORE_FEATS" --test update_fixture --no-run --message-format=json \
               | python3 -c 'import json,sys; bins=[d["executable"] for l in sys.stdin if l.startswith("{") for d in [json.loads(l)] if d.get("reason")=="compiler-artifact" and d.get("profile",{}).get("test") and d.get("executable")]; print(bins[-1] if bins else "")')
             [ -n "$fix_bin" ] && [ -x "$fix_bin" ] || { echo "could not locate update_fixture test binary" >&2; exit 1; }
             cp "$fix_bin" "$STAGE_DIR/nekoterm-update-fixture"
           fi
-
-      - name: Stamp third_party trees
-        run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+          # Strip symbol tables from staged binaries (~40% smaller upload + 5x downloads).
+          strip --strip-all "$STAGE_DIR"/* || true
 
       - name: Upload GUI binary
         uses: https://data.forgejo.org/actions/upload-artifact@c6a3b2bd78b3985e4b2f15397fec357f0fd808de # v3.2.2-node20
@@ -319,20 +372,9 @@ jobs:
           path: ${{ runner.temp }}/ci-bin
           retention-days: 1
 
-      - name: Prune target cache
-        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
-        run: bash scripts/ci/prune-target-cache.sh target
-
-      - name: Save cargo and target cache
-        if: "!startsWith(github.ref, 'refs/heads/forgejo-mq/') && steps.cache.outputs.cache-hit != 'true'"
-        uses: https://data.forgejo.org/actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            /usr/local/cargo/registry/index
-            /usr/local/cargo/registry/cache
-            /usr/local/cargo/git
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Run update-hooks tests
+        shell: bash
+        run: NEKOTERM_HOOKS_TARGET="$PWD/target" NEKOTERM_TEST_PROFILE=ci-test NEKOTERM_CORE_UNIFIED_FEATURES=1 scripts/test-update-hooks.sh
 
       - name: Show sccache stats
         if: always()
@@ -347,7 +389,7 @@ jobs:
     if: needs.changes.outputs.rust_test == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 45
     env:
       NEKOTERM_TEST_PROFILE: ci-unit
@@ -369,10 +411,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-test-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-test-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-test-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-test-v7-
+            ${{ runner.os }}-trixie-test-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-test-v8-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -385,39 +427,16 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast --threads=8
 
-      # Pre-compile workspace tests with full CPU when falling back to the parallel binary runner;
-      # cargo-nextest compiles and executes in one pass below.
+      # Compile non-Docker workspace unit and integration test binaries once (skipping
+      # Docker-only test binaries and duplicate libnekoterm.rlib / nekoterm bin).
       - name: Compile workspace tests
         shell: bash
-        env:
-          ARTIFACTS_JSON: ${{ runner.temp }}/test-artifacts.json
-        run: |
-          if command -v cargo-nextest >/dev/null 2>&1; then
-            echo "cargo-nextest detected; next step will compile and run tests"
-            exit 0
-          fi
-          if ! cargo test --profile ci-unit --workspace --no-run --message-format=json > "$ARTIFACTS_JSON"; then
-            python3 - "$ARTIFACTS_JSON" <<'PY' || true
-          import json, sys
-          with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-            for l in f:
-              if l.startswith("{"):
-                try:
-                  d = json.loads(l)
-                except ValueError:
-                  continue
-                if d.get("reason") == "compiler-message":
-                  m = d.get("message", {}).get("rendered")
-                  if m:
-                    sys.stderr.write(m)
-          PY
-            exit 1
-          fi
+        run: bash scripts/ci/compile-unit-tests.sh "$RUNNER_TEMP/test-artifacts.json"
 
-      # The SSH integration tests need containers and run for real in the
-      # `docker` job, which fails if any is skipped. Skip them here on purpose.
+      # Run compiled test binaries directly in parallel via libtest (avoids nextest spawning
+      # the 268 MiB nekoterm test binary ~4,000 times). Docker suites run in the `docker` job.
       - name: Run workspace tests and feature checks
         shell: bash
         env:
@@ -428,12 +447,8 @@ jobs:
           NEKOTERM_RD_TESTS: skip
         run: |
           set -euo pipefail
-          if command -v cargo-nextest >/dev/null 2>&1; then
-            cargo nextest run --profile ci --cargo-profile ci-unit --workspace
-          else
-            TEST_JOBS=6 bash scripts/ci/run-test-bins-parallel.sh "$RUNNER_TEMP/test-artifacts.json"
-          fi
-          cargo test --profile ci-unit --workspace --doc
+          TEST_JOBS=8 bash scripts/ci/run-test-bins-parallel.sh "$RUNNER_TEMP/test-artifacts.json"
+          bash scripts/ci/check-no-doctests.sh
           scripts/ci/check-no-test-hooks.sh --check-features
 
       - name: Stamp third_party trees
@@ -540,10 +555,10 @@ jobs:
         uses: https://data.forgejo.org/actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-
+            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v7-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -556,7 +571,7 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
 
       - name: Check cargo-xwin
         run: scripts/ci/setup-xwin.sh
@@ -567,6 +582,9 @@ jobs:
       - name: Cross-check for Windows
         env:
           BAKED_XWIN: ${{ steps.xwin_sdk.outputs.baked }}
+          # Run full Clippy on the primary shipping target (aarch64) and fast `check` on x86_64
+          # (zero #[cfg(target_arch)] items in crates/nekoterm; sccache cannot cache clippy-driver).
+          CROSS_SKIP_CLIPPY: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1' || '0' }}
         run: |
           export PATH="$LLVM_BIN:$CARGO_HOME/bin:$PATH"
           if [ "$BAKED_XWIN" != "true" ]; then
@@ -624,35 +642,23 @@ jobs:
     name: audit
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      - name: Configure CI build environment
-        env:
-          SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
-          SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
-          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
-
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
 
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --version 0.23.0 --locked --root "/tmp/audit-tools"
-
       - name: Audit Cargo.lock
         run: |
-          # Exit status is non-zero for vulnerabilities only (no --deny warnings).
-          "/tmp/audit-tools/bin/cargo-audit" audit
-
-      - name: Show sccache stats
-        if: always()
-        run: |
-          if [ "${RUSTC_WRAPPER:-}" = "sccache" ]; then
-            sccache --stop-server </dev/null || true
+          # Prefer pre-baked cargo-audit 0.23.0 from nekoterm-ci-linux; fall back to source build if absent.
+          if command -v cargo-audit >/dev/null 2>&1 && cargo audit --version | grep -q '0\.23\.0'; then
+            cargo audit
+          else
+            cargo install cargo-audit --version 0.23.0 --locked --root "/tmp/audit-tools"
+            "/tmp/audit-tools/bin/cargo-audit" audit
           fi
 
   # Runs in the pre-baked Debian 13 image using the GUI binary built by `build`:
@@ -663,7 +669,7 @@ jobs:
     if: needs.changes.outputs.selftest == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -722,7 +728,7 @@ jobs:
     if: needs.changes.outputs.docker == 'true'
     runs-on: docker-socket
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 45
     env:
       NEKOTERM_DOCKER_PROFILE: ci-test
@@ -748,10 +754,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-ssh-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
+          key: ${{ runner.os }}-trixie-ssh-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-ssh-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-ssh-v7-
+            ${{ runner.os }}-trixie-ssh-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-ssh-v8-
 
       - name: Check Rust toolchain
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
@@ -767,19 +773,29 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast --threads=8
 
-      # Build nekoterm-core once with --all-features for every Docker test target so
-      # ssh-tests.sh, telnet-tests.sh and inband-tests.sh never recompile or contend on
-      # cargo's target lock when running concurrently.
+      - name: Configure pre-baked fixture images
+        if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
+        env:
+          CI_REGISTRY: ${{ vars.CI_REGISTRY }}
+        run: bash scripts/ci/prebaked-fixture-env.sh
+
+      # Build nekoterm-core once with the unified feature set shared with `build` (reusing WebDAV
+      # sccache objects) and save binary paths so ssh-tests.sh, telnet-tests.sh and inband-tests.sh
+      # execute compiled test binaries directly without cargo target-lock contention.
       - name: Build container test binaries
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
         shell: bash
         run: |
+          set -euo pipefail
+          CORE_FEATS=$(bash scripts/ci/core-features.sh --with-update-hooks)
+          echo "NEKOTERM_DOCKER_FEATURES=$CORE_FEATS" >> "$GITHUB_ENV"
+          echo "NEKOTERM_DOCKER_ARTIFACTS_JSON=$RUNNER_TEMP/docker-artifacts.json" >> "$GITHUB_ENV"
           test_args=(--lib)
           while IFS= read -r name; do
             case "$name" in
-              common | inband_* | perf_benches | *_bench | *_bench_*) continue ;;
+              common | inband_* | et | mosh | resilient_* | perf_benches | *_bench | *_bench_*) continue ;;
             esac
             test_args+=(--test "$name")
           done < <(
@@ -793,7 +809,7 @@ jobs:
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
-          cargo test --profile "$NEKOTERM_DOCKER_PROFILE" -p nekoterm-core --all-features "${test_args[@]}" --no-run
+          cargo test --profile "$NEKOTERM_DOCKER_PROFILE" -p nekoterm-core --no-default-features --features "$CORE_FEATS" "${test_args[@]}" --no-run --message-format=json > "$RUNNER_TEMP/docker-artifacts.json"
 
       - name: Stamp third_party trees
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
@@ -925,19 +941,19 @@ jobs:
     if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && (needs.changes.outputs.e2e_ssh1 == 'true' || needs.changes.outputs.e2e_ssh2 == 'true' || needs.changes.outputs.e2e_mixed == 'true')
     runs-on: ${{ matrix.runner }}
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {group: ssh-1, runner: docker-socket, fixtures: "1"}
-          - {group: ssh-2, runner: docker-socket, fixtures: "1"}
-          - {group: mixed, runner: docker-socket, fixtures: "1"}
+          - {group: ssh-1, runner: docker-socket, fixtures: "1", jobs: "5"}
+          - {group: ssh-2, runner: docker-socket, fixtures: "1", jobs: "5"}
+          - {group: mixed, runner: docker-socket, fixtures: "1", jobs: "7"}
     env:
       E2E_FIXTURES: ${{ matrix.fixtures }}
       NEKOTERM_CI_MATRIX: ${{ matrix.group }}
-      E2E_JOBS: "5"
+      E2E_JOBS: ${{ matrix.jobs }}
       LP_NUM_THREADS: "2"
     steps:
       - name: Check if group is affected
@@ -967,6 +983,12 @@ jobs:
         run: |
           mkdir -p "$HOME"
           printf '[safe]\n\tdirectory = %s\n' "$PWD" >> "$HOME/.gitconfig"
+
+      - name: Configure pre-baked fixture images
+        if: steps.gate.outputs.run == 'true' && matrix.fixtures == '1'
+        env:
+          CI_REGISTRY: ${{ vars.CI_REGISTRY }}
+        run: bash scripts/ci/prebaked-fixture-env.sh
 
       - name: Check the script list
         if: steps.gate.outputs.run == 'true'
@@ -1025,12 +1047,12 @@ jobs:
     if: (github.event_name != 'push' || startsWith(github.ref, 'refs/heads/forgejo-mq/')) && needs.changes.outputs.e2e_gui == 'true'
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 40
     env:
       E2E_FIXTURES: "0"
       NEKOTERM_CI_MATRIX: "gui"
-      E2E_JOBS: "5"
+      E2E_JOBS: "6"
       LP_NUM_THREADS: "2"
     steps:
       - name: Checkout

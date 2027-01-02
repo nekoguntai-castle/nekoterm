@@ -130,36 +130,41 @@ run (including conservative subsystem-to-E2E targeting for isolated modules unde
 `crates/nekoterm/src/`, `crates/nekoterm-report/`, and `crates/nekoterm-ipc/`, while shared UI
 files and unknown paths fail safe to all 4 E2E groups; nightly schedules and manual runs always run
 the full suite):
-- `lint`: format check and clippy (`--workspace --all-targets -- -D warnings`).
-- `audit`: `cargo audit` (pinned cargo-audit, built with `--locked`) against the RustSec database; runs on every event with no path filter and fails only on vulnerabilities, not on unmaintained, unsound or yanked warnings.
+- `lint`: format check and clippy (`--workspace --all-targets -- -D warnings`, with `-Z threads=8` parallel frontend).
+- `audit`: `cargo audit` (pre-baked `cargo-audit 0.23.0` in `nekoterm-ci-linux`, with locked source-build fallback) against the RustSec database; runs on every event with no path filter and fails only on vulnerabilities, not on unmaintained, unsound or yanked warnings.
 - `build`: builds `libnekoterm` + `nekoterm` (`--features update-test-hooks` under
-  `[profile.ci-test]`, with dependencies at `-O2`, workspace crates at `-O1`, and `NEKOTERM_GIT_COMMIT`
-  pinned to a sentinel in CI so WebDAV `sccache` caches `libnekoterm` across commits), runs
-  `scripts/test-update-hooks.sh` in the same target dir, stages `nekoterm-update-fixture`, and
-  builds the UI-free `crates/nekoterm-seed` `nekoterm-seed-tests` helper (whose `nekoterm-core`
-  feature set is kept aligned with `crates/nekoterm/Cargo.toml` by
-  `scripts/ci/test-seed-features-match.sh`). Non-update E2E scripts have all
-  `NEKOTERM_UPDATE_TEST_*` variables unset by `scripts/ci/e2e-run.sh`.
-- `test`: compiles and runs workspace unit/integration tests under `[profile.ci-unit]` — inheriting
-  `[profile.ci-test]` so `nekoterm-core`, `nekoterm-store`, `nekoterm-report`,
-  `nekoterm-term-core`, `nekoterm-ipc`, and `nekoterm-ui` compile at `-O1` and third-party
-  dependencies stay at `-O2`, while only `nekoterm` itself compiles at `-O0`. Auto-detects
-  `cargo-nextest` (`.config/nextest.toml`, `[profile.ci]`) when installed in the container image,
-  falling back transparently to `scripts/ci/run-test-bins-parallel.sh` (which prioritizes `nekoterm`
-  first), then runs workspace doctests and `scripts/ci/check-no-test-hooks.sh --check-features`.
+  `[profile.ci-test]`, with dependencies at `-O2`, workspace libraries at `-O1`, `nekoterm` at `-O0`
+  with 64 codegen units, `-Z threads=8`, and `NEKOTERM_GIT_COMMIT` pinned to a sentinel in CI so
+  WebDAV `sccache` caches `libnekoterm` across commits), checks the `--version` hook banner and
+  non-UTF-8 `--dir` refusal, stages stripped `nekoterm`, `nekoterm-seed-tests`, and
+  `nekoterm-update-fixture` binaries using the unified `nekoterm-core` feature set
+  (`scripts/ci/core-features.sh --with-update-hooks`) so `nekoterm-core` compiles once, uploads the
+  artifact, and runs `scripts/test-update-hooks.sh` in the same target dir. Cache writes stay off
+  the critical path (`cache-warm.yml` + WebDAV `sccache` warm builds). Non-update E2E scripts have
+  all `NEKOTERM_UPDATE_TEST_*` variables unset by `scripts/ci/e2e-run.sh`.
+- `test`: compiles non-Docker workspace unit and integration test targets via
+  `scripts/ci/compile-unit-tests.sh` under `[profile.ci-unit]` (skipping skipped Docker-only
+  binaries and duplicate `libnekoterm.rlib`/`nekoterm` bin builds via `[[bin]] test = false`),
+  executes them concurrently via `scripts/ci/run-test-bins-parallel.sh` (`TEST_JOBS=8`, avoiding
+  per-test exec overhead on the large `nekoterm` test binary), verifies zero runnable doctests
+  (`scripts/ci/check-no-doctests.sh`), and runs `scripts/ci/check-no-test-hooks.sh --check-features`.
 - `cross-windows`: a 2-job parallel matrix (`aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc`)
-  running `scripts/ci/cross-windows.sh --target <triple>` (compile and clippy for Windows from
-  Linux, see [windows-arm64.md](windows-arm64.md)). Auto-uses `/opt/xwin-sdk` (skipping the
-  `xwin-sdk` cache restore/save) when baked into `nekoterm-ci-cross` and uses WebDAV `sccache`
-  (`setup-ci-build-env.sh --linker=none`) when `sccache` is installed in the image.
+  running `scripts/ci/cross-windows.sh --target <triple>` (full Clippy on `aarch64-pc-windows-msvc`
+  and fast `check` via `CROSS_SKIP_CLIPPY=1` on `x86_64-pc-windows-msvc`, see
+  [windows-arm64.md](windows-arm64.md)). Auto-uses `/opt/xwin-sdk` (skipping the `xwin-sdk` cache
+  restore/save) when baked into `nekoterm-ci-cross` and uses WebDAV `sccache` + `-Z threads=8`.
 - `selftest`: headless GUI under Xvfb + lavapipe, uploads `result.json` and the screenshot.
-- `docker`: container runtime check under `NEKOTERM_DOCKER_PROFILE=ci-test` (sharing WebDAV
-  `sccache` objects with `build`); prebuilds `nekoterm-core` once and runs the SSH (5 parallel
-  binaries), telnet, and in-band (parallel `inband_suite` + `inband_interop` with per-variant
-  XMODEM tests) suites concurrently.
+- `docker`: container integration suites under `NEKOTERM_DOCKER_PROFILE=ci-test` with the unified
+  `nekoterm-core` feature set shared with `build` (reusing WebDAV `sccache` objects) and
+  hash-verified pre-baked fixture images (`scripts/ci/prebaked-fixture-env.sh`); prebuilds all
+  container test binaries once and executes them directly in parallel (`ssh-tests.sh`,
+  `telnet-tests.sh` at `--test-threads 4`, and `inband-tests.sh`) without Cargo target-lock
+  contention.
 - `e2e` (`ssh-1`, `ssh-2`, `mixed`) and `e2e (gui)`: headless GUI scripts under Xvfb + lavapipe
-  with `LP_NUM_THREADS=2` and event-driven `test-hooks` readiness/SSH markers (`E2E_READY`,
-  `E2E_EVENT`) replacing blind sleeps. Besides the SSH ones: `E2E_EVENT modals n=<open dialogs>` (every dialog
+  with `LP_NUM_THREADS=2`, `E2E_JOBS=5` (`ssh-1`/`ssh-2`), `E2E_JOBS=7` (`mixed`), `E2E_JOBS=6`
+  (`gui`), deterministic slot displays (`NEKOTERM_E2E_DISPLAY`), hash-verified pre-baked fixture
+  images (`SKIP_FLOOD=1` in modern-only mode), and event-driven `test-hooks` readiness/SSH markers
+  (`E2E_READY`, `E2E_EVENT`) replacing blind sleeps. Besides the SSH ones: `E2E_EVENT modals n=<open dialogs>` (every dialog
   opened or closed) and `E2E_EVENT quick_list` / `quick_editor_open` / `quick_saved` (Settings, Quick commands);
   `PERF files-row-cleaned` marks a cancelled transfer leaving its clean-up state.
 

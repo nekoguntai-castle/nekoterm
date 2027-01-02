@@ -29,12 +29,16 @@ else
   printf 'auth required pam_unix.so\naccount required pam_permit.so\nsession required pam_permit.so\n' > /etc/pam.d/sshd
 fi
 echo "hello from the fixture web server" > /srv/www/index.html
-head -c 104857600 /dev/urandom > /srv/flood.bin
-sha256sum /srv/flood.bin | cut -d' ' -f1 > /srv/flood.sha256
+if [ "${SKIP_FLOOD:-0}" = 1 ]; then
+  : > /srv/flood.sha256
+else
+  head -c 104857600 /dev/urandom > /srv/flood.bin
+  sha256sum /srv/flood.bin | cut -d' ' -f1 > /srv/flood.sha256
+  # 9001: streams the 100 MB flood file to whoever connects (a forward target that can fill windows).
+  socat TCP-LISTEN:9001,bind=127.0.0.1,fork,reuseaddr EXEC:"cat /srv/flood.bin" &
+fi
 httpd -f -p 127.0.0.1:8080 -h /srv/www &
 socat TCP-LISTEN:9000,bind=127.0.0.1,fork,reuseaddr EXEC:cat &
-# 9001: streams the 100 MB flood file to whoever connects (a forward target that can fill windows).
-socat TCP-LISTEN:9001,bind=127.0.0.1,fork,reuseaddr EXEC:"cat /srv/flood.bin" &
 for cfg in /fixture/sshd_*.conf; do
   [ -e "$cfg" ] || continue
   /usr/sbin/sshd.pam -f "$cfg" -E "/tmp/$(basename "$cfg").log"

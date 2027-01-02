@@ -39,45 +39,50 @@ wf() { for _ in $(seq 40); do grep -aqF -- "$2" $1 2>/dev/null && return 0; slee
 # connection is really gone, then past the quiet period, so the Enter that follows is a deliberate one on a slow runner.
 drop_remote() {
   docker exec "$TELNET_CONTAINER" sh -c "pkill -9 -u tester" >/dev/null 2>&1
-  for _ in $(seq 50); do [ "$(conns "$TELNET_PORT")" = 0 ] && break; sleep 0.2; done
+  for _ in $(seq 100); do [ "$(conns "$TELNET_PORT")" = 0 ] && break; sleep 0.1; done
   sleep 2.5
 }
+wait_conn() { for _ in $(seq 100); do [ "$(conns "${1:-$TELNET_PORT}")" -ge 1 ] && return 0; sleep 0.1; done; return 1; }
 
 start_app
 shot a00-start
 
 # --- A: quick connect, typed login
-key ctrl+shift+g 1.0
-$XI type "telnet://127.0.0.1:$TELNET_PORT"; sleep 0.3
-key Return 2.0
+$XI seq key ctrl+shift+g sleep 0.5 type "telnet://127.0.0.1:$TELNET_PORT" sleep 0.2 key Return
+wait_conn "$TELNET_PORT"; wf "$LOGS/telnet_*.log" "login:"
 shot a01-quick-telnet-connected
 check "A: the tab is connected to the server" '[ "$(conns "$TELNET_PORT")" = 1 ]'
-$XI type "tester"; key Return 1.0
-$XI type "secret-pw"; key Return 2.0
-$XI type 'echo A_$((6*7))_DONE'; key Return 1.0
-$XI type 'stty size'; key Return 1.0
+$XI seq type "tester" key Return
+wf "$LOGS/telnet_*.log" "assword"
+$XI seq type "secret-pw" key Return
+wf "$LOGS/telnet_*.log" 'Welcome to Alpine|bash-|\$ ' || sleep 0.8
+$XI seq type 'echo A_$((6*7))_DONE' key Return sleep 0.3 type 'stty size' key Return
+wf "$LOGS/telnet_*.log" "A_42_DONE"
+sleep 0.3
 shot a02-logged-in-by-hand
 LOGA=$(ls "$LOGS"/telnet_*.log 2>/dev/null | head -1)
 check "A: logging is on from the global setting (text) and the log holds the output so far" '[ -n "$LOGA" ] && grep -aq "A_42_DONE" "$LOGA"'
-key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
+$XI seq key ctrl+shift+p sleep 0.4 type "start / stop" sleep 0.3 key Return sleep 0.5
 shot a03-logging-stopped-from-the-palette
-$XI type 'echo A_$((6*7))_UNLOGGED'; key Return 1.5
-key ctrl+shift+p 0.8; $XI type "start / stop"; sleep 0.4; key Return 1.0
+$XI seq type 'echo A_$((6*7))_UNLOGGED' key Return sleep 0.6
+$XI seq key ctrl+shift+p sleep 0.4 type "start / stop" sleep 0.3 key Return sleep 0.5
 shot a03b-logging-started-again
-$XI type 'echo A_$((6*7))_LOGGED'; key Return 1.5
+$XI seq type 'echo A_$((6*7))_LOGGED' key Return
+wf "$LOGS/telnet_*.log" "A_42_LOGGED"
 check "A: after stop and start the log holds the new output" 'wf "$LOGS/telnet_*.log" "A_42_LOGGED"'
 check "A: what was typed and shown while logging was stopped is not in the log" '! grep -aq "A_42_UNLOGGED" "$LOGA"'
 check "A: the log has no escape sequences" '[ -n "$LOGA" ] && ! grep -aqP "\x1b" "$LOGA"'
 check "A: the typed password is not in the log (input logging is off)" '[ -z "$LOGA" ] || ! grep -aq "secret-pw" "$LOGA"'
-$XI resize "$W" 1100 700; sleep 2.0
-$XI type 'stty size'; key Return 1.5
+$XI resize "$W" 1100 700; sleep 0.8
+$XI seq type 'stty size' key Return sleep 0.6
 shot a04-after-resize
 SIZES=$(grep -aoE '^[0-9]+ [0-9]+' "$LOGA" 2>/dev/null | sort -u | wc -l)
 check "A: after the resize the server reports a different window size (NAWS)" '[ "$SIZES" -ge 1 ]'
 drop_remote
 shot a05-remote-closed-banner
-sleep 1.0; key Escape 1.5
-key Return 3.0
+sleep 0.5; key Escape 1.5
+key Return 0.4
+wait_conn "$TELNET_PORT"; sleep 0.3
 shot a06-reconnected-quick
 check "A: Enter reconnected (a connection is open again)" '[ "$(conns "$TELNET_PORT")" = 1 ]'
 stop_app
@@ -85,64 +90,78 @@ stop_app
 # --- B: saved password, vault locked at the start
 start_app
 check "B: window restored the 1100x700 size from step A across restart" 'xwininfo -id "$W" | grep -q "Width: 1100" && xwininfo -id "$W" | grep -q "Height: 700"'
-pick TelnetSaved 2.5
+pick TelnetSaved 1.2
 shot b07-unlock-dialog-for-the-connect
 check "B: nothing connected while the vault is locked" '[ "$(conns "$TELNET_PORT")" = 0 ]'
-key Escape 1.0
+key Escape 0.5
 shot b08-unlock-cancelled
 check "B: cancelling the unlock connected nothing" '[ "$(conns "$TELNET_PORT")" = 0 ]'
-pick TelnetSaved 2.5
-$XI type "$MASTER"; key Return 5.0
-shot b09-logged-in-by-the-saved-password
-$XI type 'echo B_SAVED_OK'; key Return 1.5
+pick TelnetSaved 1.2
+$XI seq type "$MASTER" key Return
+wait_conn "$TELNET_PORT"
+wf "$LOGS/telnet_TelnetSaved*.log" "$ " || sleep 1.0
 LOGB=$(log TelnetSaved)
-check "B: logged in without typing a password (the shell ran the command)" 'wait_for "$LOGB" "B_SAVED_OK" 8'
-check "B: the saved password is not in the log" '! grep -aq "secret-pw" "$LOGB"'
-check "B: the tab asked for no password" '! grep -aqi "password:.*password:" "$LOGB"'
+shot b09-logged-in-by-the-saved-password
+$XI seq type 'echo B_SAVED_OK' key Return
+wf "$LOGS/telnet_TelnetSaved*.log" "B_SAVED_OK"
+LOGB=$(log TelnetSaved)
+check "B: logged in without typing a password (the shell ran the command)" '[ -n "$LOGB" ] && wait_for "$LOGB" "B_SAVED_OK" 8'
+check "B: the saved password is not in the log" '[ -n "$LOGB" ] && ! grep -aq "secret-pw" "$LOGB"'
+check "B: the tab asked for no password" '[ -n "$LOGB" ] && ! grep -aqi "password:.*password:" "$LOGB"'
 
 # --- C: the remote closes; Enter reconnects and logs in again
 drop_remote
 shot c10-remote-closed
-key Return 4.0
+key Return 0.4
+wait_conn "$TELNET_PORT"; sleep 1.5
 shot c11-reconnected
-$XI type 'echo C_AGAIN'; key Return 1.5
+$XI seq type 'echo C_AGAIN' key Return
+wf "$LOGS/telnet_TelnetSaved*.log" "C_AGAIN"
 check "C: after the reconnect the automation logged in again" 'wf "$LOGS/telnet_TelnetSaved*.log" "C_AGAIN"'
 check "C: the scrollback of the first session is still in the log" 'grep -aq "B_SAVED_OK" "$LOGB"'
 
 # --- D: lock the vault, drop the session, reconnect asks for the master password
-key ctrl+shift+p 0.8; $XI type "lock the"; sleep 0.4; key Return 1.2
+$XI seq key ctrl+shift+p sleep 0.4 type "lock the" sleep 0.3 key Return sleep 0.6
 shot d12-locked
 drop_remote
-key Return 2.5
+key Return 1.2
 shot d13-reconnect-asks-for-the-unlock
 check "D: the reconnect did not log in with a password decrypted before the lock" '[ "$(conns "$TELNET_PORT")" = 0 ]'
-$XI type "$MASTER"; key Return 5.0
+$XI seq type "$MASTER" key Return
+wait_conn "$TELNET_PORT"; sleep 1.5
 shot d14-unlocked-and-reconnected
-$XI type 'echo D_AFTER_UNLOCK'; key Return 1.5
+$XI seq type 'echo D_AFTER_UNLOCK' key Return
+wf "$LOGS/telnet_TelnetSaved*.log" "D_AFTER_UNLOCK"
 check "D: after the unlock the tab reconnected and logged in" 'wf "$LOGS/telnet_TelnetSaved*.log" "D_AFTER_UNLOCK"'
 stop_app
 
 # --- E: a saved wrong password
 start_app
-pick TelnetWrong 2.5
-$XI type "$MASTER"; key Return 5.0
-shot e15-wrong-saved-password
+pick TelnetWrong 1.2
+$XI seq type "$MASTER" key Return
+wf "$LOGS/telnet_TelnetWrong*.log" "Login incorrect"
 LOGE=$(log TelnetWrong)
-check "E: the server refused the saved password" 'wait_for "$LOGE" "Login incorrect" 8'
-check "E: the automation tried once (one refusal, no loop)" '[ "$(grep -ac "Login incorrect" "$LOGE")" = 1 ]'
+sleep 0.5
+shot e15-wrong-saved-password
+check "E: the server refused the saved password" '[ -n "$LOGE" ] && wait_for "$LOGE" "Login incorrect" 8'
+check "E: the automation tried once (one refusal, no loop)" '[ -n "$LOGE" ] && [ "$(grep -ac "Login incorrect" "$LOGE")" = 1 ]'
 key Escape 0.2
 stop_app
 
 # --- F: no saved password: the user name is answered, the password waits for the user
 start_app
-pick TelnetTyped 3.0
-shot f16-only-the-user-name-was-sent
+pick TelnetTyped 1.2
+wf "$LOGS/telnet_TelnetTyped*.log" "assword:"
 LOGF=$(log TelnetTyped)
-check "F: the server is waiting at the password prompt" 'wait_for "$LOGF" "assword:" 8'
-$XI type "secret-pw"; key Return 2.5
-$XI type 'echo F_TYPED_OK'; key Return 1.5
-check "F: typing the password by hand logged in" 'wait_for "$LOGF" "F_TYPED_OK" 8'
-check "F: what the user typed at the no-echo prompt is not in the log" '! grep -aq "secret-pw" "$LOGF"'
+sleep 0.2
+shot f16-only-the-user-name-was-sent
+check "F: the server is waiting at the password prompt" '[ -n "$LOGF" ] && wait_for "$LOGF" "assword:" 8'
+$XI seq type "secret-pw" key Return
+wf "$LOGS/telnet_TelnetTyped*.log" "$ " || sleep 1.0
+$XI seq type 'echo F_TYPED_OK' key Return
+wf "$LOGS/telnet_TelnetTyped*.log" "F_TYPED_OK"
+check "F: typing the password by hand logged in" '[ -n "$LOGF" ] && wait_for "$LOGF" "F_TYPED_OK" 8'
+check "F: what the user typed at the no-echo prompt is not in the log" '[ -n "$LOGF" ] && ! grep -aq "secret-pw" "$LOGF"'
 stop_app
 
 # --- G: a server that does not echo and never negotiates

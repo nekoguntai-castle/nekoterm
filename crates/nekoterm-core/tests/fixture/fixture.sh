@@ -142,12 +142,20 @@ start_containers() {
   fi
   gen
   if [ "${NEKOTERM_FIXTURE_REUSE_IMAGE:-0}" != 1 ] || ! $RT image inspect "$IMG" >/dev/null 2>&1; then
-    $RT build -q -t $IMG "$HERE" >/dev/null
+    case "$IMG" in
+      *@sha256:*)
+        $RT image inspect "$IMG" >/dev/null 2>&1 || $RT pull -q "$IMG" >/dev/null
+        ;;
+      *)
+        $RT build -q -t $IMG "$HERE" >/dev/null
+        ;;
+    esac
   fi
   if [ "$MODERN_ONLY" = 1 ]; then
     if ! running $BASTION; then
       $RT rm -f $BASTION >/dev/null 2>&1 || true
       $RT run -d --rm --init --name $BASTION --label $LABEL --label "nekoterm-fixture-mode=modern" \
+        -e SKIP_FLOOD=1 \
         -v "$DIR/bastion:/fixture:ro" --tmpfs /quota:size=2m,mode=1777 \
         -p 127.0.0.1::2201 $IMG >/dev/null
     fi
@@ -166,25 +174,24 @@ start_containers() {
   fi
   if ! running $INNER; then
     $RT rm -f $INNER >/dev/null 2>&1 || true
-    $RT run -d --rm --init --name $INNER --label $LABEL --network $NET_INT --network-alias inner -v "$DIR/inner:/fixture:ro" $IMG >/dev/null
+    $RT run -d --rm --init --name $INNER --label $LABEL -e SKIP_FLOOD=1 --network $NET_INT --network-alias inner -v "$DIR/inner:/fixture:ro" $IMG >/dev/null
   fi
   if ! running $BASTION2; then
     $RT rm -f $BASTION2 >/dev/null 2>&1 || true
-    $RT run -d --rm --init --name $BASTION2 --label $LABEL -e MULTI_PROMPT=1 -v "$DIR/mp:/fixture:ro" -p 127.0.0.1::2204 $IMG >/dev/null
+    $RT run -d --rm --init --name $BASTION2 --label $LABEL -e SKIP_FLOOD=1 -e MULTI_PROMPT=1 -v "$DIR/mp:/fixture:ro" -p 127.0.0.1::2204 $IMG >/dev/null
   fi
 }
 
 wait_ready() {
   if [ "$MODERN_ONLY" = 1 ]; then
-    for _ in $(seq 100); do
+    for _ in $(seq 400); do
       ok=1
       p=$(port_of "$BASTION" 2201 2>/dev/null || true)
       [ -n "$p" ] && (exec 3<>/dev/tcp/127.0.0.1/$p && head -c4 <&3 | grep -q SSH-) 2>/dev/null || ok=0
       [ $ok = 1 ] && break
-      sleep 0.2
+      sleep 0.05
     done
     [ $ok = 1 ] || { echo "fixture: sshd daemon did not come up" >&2; exit 1; }
-    sleep 0.5
     return 0
   fi
   # Wait for every daemon.
@@ -224,6 +231,7 @@ env_out() {
     echo "PORT_KBD="
     echo "PORT_CERT="
     echo "PORT_KBD_MULTI="
+    echo "FLOOD_SHA256="
   else
     echo "INNER_CONTAINER=$INNER"
     echo "MP_CONTAINER=$BASTION2"
@@ -233,8 +241,8 @@ env_out() {
     echo "PORT_KBD=$(port_of $BASTION 2204)"
     echo "PORT_CERT=$(port_of $BASTION 2205)"
     echo "PORT_KBD_MULTI=$(port_of $BASTION2 2204)"
+    echo "FLOOD_SHA256=$($RT exec $BASTION cat /srv/flood.sha256)"
   fi
-  echo "FLOOD_SHA256=$($RT exec $BASTION cat /srv/flood.sha256)"
   echo "USER=tester"
   echo "PASSWORD=secret-pw"
 }

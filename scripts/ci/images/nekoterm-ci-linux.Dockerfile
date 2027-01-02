@@ -95,6 +95,20 @@ RUN set -eux; \
     rm -f /tmp/nextest.tar.gz; \
     cargo nextest --version
 
+ARG CARGO_AUDIT_VERSION=0.23.0
+ARG CARGO_AUDIT_SHA256=4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+RUN set -eux; \
+    [ "$(uname -m)" = x86_64 ]; \
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+      -o /tmp/cargo-audit.tgz \
+      "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz"; \
+    echo "${CARGO_AUDIT_SHA256}  /tmp/cargo-audit.tgz" | sha256sum -c -; \
+    tar --no-same-owner --strip-components=1 -xzf /tmp/cargo-audit.tgz \
+      -C /usr/local/bin "cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"; \
+    chmod a+rx /usr/local/bin/cargo-audit; \
+    rm -f /tmp/cargo-audit.tgz; \
+    cargo audit --version
+
 LABEL org.opencontainers.image.title="nekoterm-ci-linux" \
-      org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, mold, lld, sccache ${SCCACHE_VERSION}, nextest ${NEXTEST_VERSION}, GUI/Vulkan/D-Bus/Docker test deps)" \
+      org.opencontainers.image.description="Debian 13 CI image for NekoTerm (Rust ${RUST_VERSION}, mold, lld, sccache ${SCCACHE_VERSION}, nextest ${NEXTEST_VERSION}, cargo-audit ${CARGO_AUDIT_VERSION}, GUI/Vulkan/D-Bus/Docker test deps)" \
       org.opencontainers.image.version="${RUST_VERSION}"

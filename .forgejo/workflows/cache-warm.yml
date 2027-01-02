@@ -40,7 +40,7 @@ jobs:
     name: warm-lint
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -62,10 +62,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-lint-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-lint-v5-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-lint-v5-
+            ${{ runner.os }}-trixie-lint-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-lint-v6-
 
       - name: Restore third_party mtimes
         run: bash scripts/ci/restore-third-party-mtime.sh restore target
@@ -75,13 +75,16 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
+
+      - name: Prune target cache
+        run: bash scripts/ci/prune-target-cache.sh target
 
       - name: Show sccache stats
         if: always()
@@ -94,7 +97,7 @@ jobs:
     name: warm-build
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -113,10 +116,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-build-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-build-v9-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-build-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-build-v8-
+            ${{ runner.os }}-trixie-build-v9-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-build-v9-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -129,13 +132,15 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast --threads=8
 
       - name: Build GUI, update-hooks, and seed targets
         run: |
-          cargo test --profile ci-test -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture --no-run
+          set -euo pipefail
+          CORE_FEATS=$(bash scripts/ci/core-features.sh --with-update-hooks)
           cargo build --profile ci-test -p nekoterm --features update-test-hooks
-          cargo test --profile ci-test -p nekoterm-seed --lib --no-run
+          cargo test --profile ci-test -p nekoterm-seed --features nekoterm-core/update-test-hooks --lib --no-run
+          cargo test --profile ci-test -p nekoterm-core --no-default-features --features "$CORE_FEATS" --test update_flow --test update_fixture --no-run
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
@@ -154,7 +159,7 @@ jobs:
     name: warm-test
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 45
     env:
       NEKOTERM_TEST_PROFILE: ci-unit
@@ -175,10 +180,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-test-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-test-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-test-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-test-v7-
+            ${{ runner.os }}-trixie-test-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-test-v8-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -191,12 +196,12 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast --threads=8
 
-      # Pre-compile all ci-unit test binaries (shared by cargo-nextest and run-test-bins-parallel.sh).
+      # Pre-compile non-Docker ci-unit test binaries matching ci.yml `test`.
       - name: Compile workspace test targets
         shell: bash
-        run: cargo test --profile ci-unit --workspace --no-run
+        run: bash scripts/ci/compile-unit-tests.sh
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
@@ -215,7 +220,7 @@ jobs:
     name: warm-docker
     runs-on: ubuntu-latest
     container:
-      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:c8238aa647436ef6f03c28bcb890099105c72f5a897d4433387944e2841cdb17
+      image: ${{ vars.CI_REGISTRY }}/nekoguntai-castle/nekoterm-ci-linux@sha256:a0cc5e484627c3789bbc4aee3c0b308a0dc0ff6a2126c39ef61cb9e69d04a265
     timeout-minutes: 30
     env:
       NEKOTERM_DOCKER_PROFILE: ci-test
@@ -236,10 +241,10 @@ jobs:
             /usr/local/cargo/registry/cache
             /usr/local/cargo/git
             target
-          key: ${{ runner.os }}-trixie-ssh-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
+          key: ${{ runner.os }}-trixie-ssh-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-ssh-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-ssh-v7-
+            ${{ runner.os }}-trixie-ssh-v8-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-ssh-v8-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -252,15 +257,17 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=fast --threads=8
 
       - name: Build container test binaries
         shell: bash
         run: |
+          set -euo pipefail
+          CORE_FEATS=$(bash scripts/ci/core-features.sh --with-update-hooks)
           test_args=(--lib)
           while IFS= read -r name; do
             case "$name" in
-              common | inband_* | perf_benches | *_bench | *_bench_*) continue ;;
+              common | inband_* | et | mosh | resilient_* | perf_benches | *_bench | *_bench_*) continue ;;
             esac
             test_args+=(--test "$name")
           done < <(
@@ -274,7 +281,7 @@ jobs:
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
-          cargo test --profile "$NEKOTERM_DOCKER_PROFILE" -p nekoterm-core --all-features "${test_args[@]}" --no-run
+          cargo test --profile "$NEKOTERM_DOCKER_PROFILE" -p nekoterm-core --no-default-features --features "$CORE_FEATS" "${test_args[@]}" --no-run
 
       - name: Stamp third_party trees
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
@@ -342,10 +349,10 @@ jobs:
         uses: https://data.forgejo.org/actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: target
-          key: ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
+          key: ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-${{ hashFiles('crates/nekoterm-core/Cargo.toml', 'crates/nekoterm-core/src/**', 'crates/nekoterm-store/Cargo.toml', 'crates/nekoterm-store/src/**') }}
           restore-keys: |
-            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
-            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v6-
+            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v7-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'third_party/*/Cargo.toml', 'third_party/*/build.rs', 'third_party/*/src/**') }}-
+            ${{ runner.os }}-trixie-cross-${{ matrix.target }}-target-v7-
 
       - name: Check Rust toolchain
         run: scripts/ci/setup-rust.sh
@@ -358,7 +365,7 @@ jobs:
           SCCACHE_WEBDAV_ENDPOINT: ${{ vars.SCCACHE_WEBDAV_ENDPOINT }}
           SCCACHE_WEBDAV_USERNAME: ${{ secrets.SCCACHE_WEBDAV_USERNAME }}
           SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
-        run: bash scripts/ci/setup-ci-build-env.sh --linker=none
+        run: bash scripts/ci/setup-ci-build-env.sh --linker=none --threads=8
 
       - name: Check cargo-xwin
         run: scripts/ci/setup-xwin.sh
@@ -366,6 +373,7 @@ jobs:
       - name: Cross-check for Windows
         env:
           BAKED_XWIN: ${{ steps.xwin_sdk.outputs.baked }}
+          CROSS_SKIP_CLIPPY: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1' || '0' }}
         run: |
           export PATH="$LLVM_BIN:$CARGO_HOME/bin:$PATH"
           if [ "$BAKED_XWIN" != "true" ]; then

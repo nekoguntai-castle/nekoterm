@@ -16,6 +16,13 @@ if [ "$TEST_PROFILE" = "release" ]; then
 else
   PROFILE_ARGS=(--profile "$TEST_PROFILE")
 fi
-cargo test "${PROFILE_ARGS[@]}" -p nekoterm-core --features update-test-hooks --test update_flow --test update_fixture
+FEATURE_ARGS=(--features update-test-hooks)
+if [ "${NEKOTERM_CORE_UNIFIED_FEATURES:-0}" = "1" ]; then
+  # Reuse the exact nekoterm-core feature set that `nekoterm --features update-test-hooks` builds
+  # so CI `build` compiles nekoterm-core once instead of twice.
+  CORE_FEATS=$(bash "$ROOT/scripts/ci/core-features.sh" --with-update-hooks)
+  FEATURE_ARGS=(--no-default-features --features "$CORE_FEATS")
+fi
+cargo test "${PROFILE_ARGS[@]}" -p nekoterm-core "${FEATURE_ARGS[@]}" --test update_flow --test update_fixture
 # `crates/nekoterm` has no unit tests gated on `update-test-hooks`; its runtime hook behavior
 # is covered by `scripts/e2e-update.sh` and the `--version` control build.

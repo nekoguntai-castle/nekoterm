@@ -139,4 +139,17 @@ expect_absent "T2 ci-test/deps/nekoterm-<hex>" "$T2/ci-test/deps/nekoterm-abcdef
 expect_present "T2 ci-test/deps/libnekoterm_core.rlib" "$T2/ci-test/deps/libnekoterm_core-1111222233334444.rlib"
 expect_present "T2 .ci-tree-stamp-crate-nekoterm-core" "$T2/.ci-tree-stamp-crate-nekoterm-core"
 
+# 4. Stale duplicate-hash sweeping: older hash (>300s behind newest) is pruned, while
+#    a concurrent hash built in the same job (<300s behind newest) is preserved.
+T3=$TMP_DIR/target-stale
+mkdir -p "$T3/ci-unit/deps"
+printf 'old\n' > "$T3/ci-unit/deps/libnekoterm_core-1111111111111111.rlib"
+printf 'new1\n' > "$T3/ci-unit/deps/libnekoterm_core-2222222222222222.rlib"
+printf 'new2\n' > "$T3/ci-unit/deps/libnekoterm_core-3333333333333333.rlib"
+touch -d '2020-01-01T00:00:00Z' "$T3/ci-unit/deps/libnekoterm_core-1111111111111111.rlib"
+bash "$PRUNE" "$T3" >/dev/null
+expect_absent "stale duplicate-hash rlib (>300s older)" "$T3/ci-unit/deps/libnekoterm_core-1111111111111111.rlib"
+expect_present "newest duplicate-hash rlib #1" "$T3/ci-unit/deps/libnekoterm_core-2222222222222222.rlib"
+expect_present "same-build duplicate-hash rlib #2 (<300s)" "$T3/ci-unit/deps/libnekoterm_core-3333333333333333.rlib"
+
 exit "$fail"

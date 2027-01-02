@@ -227,4 +227,29 @@ else
   fail=1
 fi
 
+# 11. --threads=<N> sets RUSTC_BOOTSTRAP=1 and appends -Z threads=<N> without duplicating.
+env11=$TMP_DIR/env11
+: > "$env11"
+out11=$(env -i PATH="$bin1" GITHUB_ENV="$env11" "$BASH_BIN" "$SCRIPT" --linker=fast --threads=8 --print 2>"$TMP_DIR/err11")
+env11_text=$(cat "$env11")
+assert_contains "--threads=8 sets RUSTC_BOOTSTRAP=1" "RUSTC_BOOTSTRAP=1" "$env11_text"
+assert_contains "--threads=8 combines linker and -Z threads=8" "RUSTFLAGS=-C link-arg=-fuse-ld=mold -Z threads=8" "$env11_text"
+assert_contains "--threads=8 --print exports RUSTC_BOOTSTRAP" "export RUSTC_BOOTSTRAP='1'" "$out11"
+
+env11b=$TMP_DIR/env11b
+: > "$env11b"
+env -i PATH="$bin1" RUSTFLAGS="-Z threads=4" GITHUB_ENV="$env11b" "$BASH_BIN" "$SCRIPT" --linker=none --threads=8 >/dev/null 2>&1
+env11b_text=$(cat "$env11b")
+assert_contains "existing -Z threads=4 still sets RUSTC_BOOTSTRAP=1" "RUSTC_BOOTSTRAP=1" "$env11b_text"
+assert_not_contains "does not duplicate -Z threads=" "RUSTFLAGS=" "$env11b_text"
+
+rc11c=0
+env -i PATH="$bin3" "$BASH_BIN" "$SCRIPT" --threads=0 >/dev/null 2>&1 || rc11c=$?
+if [ "$rc11c" -ne 0 ]; then
+  echo "ok: --threads=0 rejected (exit $rc11c)"
+else
+  echo "FAIL: --threads=0 unexpectedly exited 0"
+  fail=1
+fi
+
 exit "$fail"

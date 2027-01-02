@@ -56,8 +56,8 @@ Host *
 CFG
 export NEKOTERM_SSH_CONFIG="$OUT/ssh_config" NEKOTERM_KNOWN_HOSTS="$OUT/known_hosts"
 unset SSH_AUTH_SOCK
-# The engine's own limiter makes a 6 MB transfer last ~4.2 seconds, long enough to pause/cancel/fail.
-export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-1500000}
+# The engine's own limiter makes a 3 MB transfer last ~2.5 seconds, long enough to pause/cancel/fail.
+export NEKOTERM_FILES_RATE_LIMIT=${NEKOTERM_FILES_RATE_LIMIT:-1200000}
 export NEKOTERM_PERF=1
 APP_ARGS="ssh fixture"
 . "$ROOT/scripts/lib-e2e.sh"
@@ -106,9 +106,9 @@ k() { key "$1" "${2:-0.5}"; }
 click() { $XI click $((WX+$1)) $((WY+$2)) "${3:-1}"; sleep "${4:-0.6}"; }
 
 # ---- local and server fixtures
-head -c 1048576 /dev/urandom > "$OUT/local/up.bin"
-head -c 6291456 /dev/urandom > "$OUT/local/big-up.bin"
-srv 'rm -rf ~/e2e ~/made-here; mkdir -p ~/e2e/many ~/e2e/doomed/sub ~/e2e/evil; head -c 6291456 /dev/urandom > ~/e2e/big30.bin'
+head -c 524288 /dev/urandom > "$OUT/local/up.bin"
+head -c 3145728 /dev/urandom > "$OUT/local/big-up.bin"
+srv 'rm -rf ~/e2e ~/made-here; mkdir -p ~/e2e/many ~/e2e/doomed/sub ~/e2e/evil; head -c 3145728 /dev/urandom > ~/e2e/big30.bin'
 srv 'cd ~/e2e/doomed && echo a > a.txt && echo b > sub/b.txt && echo c > sub/c.txt'
 srv "cd ~/e2e/many && awk 'BEGIN{for(i=1;i<=5000;i++) printf \"file-%05d.txt\\n\", i}' | xargs -n 500 touch"
 srv "cd ~/e2e/evil && touch \"\$(printf 'esc\\033[31mred\\342\\200\\256gpj.exe')\" plain.txt"
@@ -400,7 +400,7 @@ NEKOTERM_DATA_DIR="$OUT/data2" NEKOTERM_SEED_PORT="$PORT_MODERN" NEKOTERM_SEED_P
 export NEKOTERM_DATA_DIR="$OUT/data2"
 APP_ARGS=""
 unset NEKOTERM_FILES_RATE_LIMIT
-srv 'head -c 67108864 /dev/urandom > ~/e2e/big64.bin'
+srv 'head -c 16777216 /dev/urandom > ~/e2e/big64.bin'
 echo "=== phase 11" >> "$OUT/app.log"
 A0=$(accepted)
 SB_EV=$(log_count "E2E_READY sidebar")
@@ -437,15 +437,15 @@ $XI type 'big64'; sleep 0.4
 k ctrl+d 0.8
 $XI seq type "$OUT/dl4" key Return
 until_ok '[ -e "$OUT/dl4/big64.bin" ]' 40
-until_ok 'grep -aq "files-transfer-done bytes=67108864" "$OUT/app.log"' 10
+until_ok 'grep -aq "files-transfer-done bytes=16777216" "$OUT/app.log"' 10
 shot s35-64mb-download-done
-check "64 MB download through the UI: same SHA-256" '[ "$(local_sha "$OUT/dl4/big64.bin")" = "$(srv_sha /home/tester/e2e/big64.bin)" ]'
+check "16 MB download through the UI: same SHA-256" '[ "$(local_sha "$OUT/dl4/big64.bin")" = "$(srv_sha /home/tester/e2e/big64.bin)" ]'
 awk '/=== phase 11/{p=1} p' "$OUT/app.log" > "$OUT/phase11.log"
-LINE=$(grep "files-transfer-done bytes=67108864" "$OUT/phase11.log" | tail -1)
+LINE=$(grep "files-transfer-done bytes=16777216" "$OUT/phase11.log" | tail -1)
 if [ -n "$LINE" ]; then
   EL=$(echo "$LINE" | sed 's/.*elapsed_ms=\([0-9]*\).*/\1/'); T=$(echo "$LINE" | awk '{print $NF}')
   RENDERS=$(awk -v t="$T" -v e="$EL" '/PERF files-render/ && $NF >= t - e - 100 && $NF <= t + 100 {n++} END {print n+0}' "$OUT/phase11.log")
-  echo "info: 64 MB download through the UI: ${EL} ms by the engine's clock = $(( 67108864 / 1000 / (EL + 1) )) MB/s; $RENDERS redraws of the pane while it ran ($(( RENDERS * 1000 / (EL + 1) )) per second)"
+  echo "info: 16 MB download through the UI: ${EL} ms by the engine's clock = $(( 16777216 / 1000 / (EL + 1) )) MB/s; $RENDERS redraws of the pane while it ran ($(( RENDERS * 1000 / (EL + 1) )) per second)"
 fi
 else
   echo "FAIL: no Files pane came up, so the upload and the 64 MB download were not tried"; FAIL=1

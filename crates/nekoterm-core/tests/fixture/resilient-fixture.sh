@@ -29,9 +29,18 @@ start() {
   [ -e "$DIR/server/hostkeys/ssh_host_ed25519_key" ] || ssh-keygen -q -t ed25519 -N '' -f "$DIR/server/hostkeys/ssh_host_ed25519_key"
   cat "$DIR/keys/id_ed25519.pub" > "$DIR/server/authorized_keys"
   if ! running; then
-    if [ "${NEKOTERM_FIXTURE_REUSE_IMAGE:-0}" != 1 ] || ! $RT image inspect "$IMG" >/dev/null 2>&1; then
-      $RT build -q -t "$IMG" "$HERE/resilient" >/dev/null
-    fi
+    case "$IMG" in
+      *@sha256:*)
+        if ! $RT image inspect "$IMG" >/dev/null 2>&1; then
+          $RT pull -q "$IMG" >/dev/null
+        fi
+        ;;
+      *)
+        if [ "${NEKOTERM_FIXTURE_REUSE_IMAGE:-0}" != 1 ] || ! $RT image inspect "$IMG" >/dev/null 2>&1; then
+          $RT build -q -t "$IMG" "$HERE/resilient" >/dev/null
+        fi
+        ;;
+    esac
     # A range of UDP ports that is free: start at one derived from the id and try the following ones.
     local try low ok=0
     for try in $(seq 0 19); do
@@ -48,13 +57,13 @@ start() {
     [ "$ok" = 1 ] || { echo "resilient fixture: could not start: $(cat "$DIR/run.err")" >&2; $RT rm -f "$NAME" >/dev/null 2>&1 || true; exit 1; }
   fi
   local i p
-  for i in $(seq 100); do
+  for i in $(seq 400); do
     p=$(port_of 22/tcp 2>/dev/null || true)
     if [ -n "$p" ] && (exec 3<>/dev/tcp/127.0.0.1/"$p" && head -c4 <&3 | grep -q SSH-) 2>/dev/null \
         && $RT exec "$NAME" pgrep -x etserver >/dev/null 2>&1; then
       return 0
     fi
-    sleep 0.2
+    sleep 0.05
   done
   echo "resilient fixture: the servers did not come up" >&2; exit 1
 }

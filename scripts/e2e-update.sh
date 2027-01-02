@@ -53,7 +53,7 @@ for _ in $(seq 50); do python3 -c "import socket; socket.create_connection(('127
 : > "$SRV/requests.log"
 
 export NEKOTERM_UPDATE_TEST_BASE="http://127.0.0.1:$PORT" NEKOTERM_UPDATE_TEST_KEY="$(cat "$SRV/pub.txt")"
-export NEKOTERM_UPDATE_TEST_TARGET=windows-x64 NEKOTERM_UPDATE_TEST_DELAY_MS=1500
+export NEKOTERM_UPDATE_TEST_TARGET=windows-x64 NEKOTERM_UPDATE_TEST_DELAY_MS=1000
 export NEKOTERM_UPDATE_TEST_INSTALLER_LOG="$OUT/installer.log"
 APP_VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/crates/nekoterm/Cargo.toml" | head -1)
 APP_VERSION_RE=$(printf '%s' "$APP_VERSION" | sed 's/\./\\./g')
@@ -137,7 +137,9 @@ shot d2-manual-after-skip
 
 # --- E: Install with a bad signature (a byte changed after signing)
 echo bad > "$SRV/scenario"
-key shift+Tab 0.3; key Return 3
+FAIL_E0=$(count_log "update download failed")
+key shift+Tab 0.3; key Return 0.2
+wait_log_gt "update download failed" "$FAIL_E0" 15; sleep 1.0
 shot e1-refused
 check "E: the download was started by the click" 'grep -aq "update: download started" "$LOG"'
 check "E: the file was refused" 'grep -aq "update download failed: .*refused" "$LOG"'
@@ -147,16 +149,21 @@ check "E: nothing was verified or started" '! grep -aq "installer verified" "$LO
 
 # --- F: the good file; the quit question comes first
 echo good > "$SRV/scenario"
-key Return 4
+M2_F0=$(count_log "E2E_EVENT modals n=2")
+key Return 0.2
+wait_log_gt "E2E_EVENT modals n=2" "$M2_F0" 15; sleep 0.5
 shot f1-quit-question
 check "F: the installer was verified" 'grep -aq "update: installer verified" "$LOG"'
 check "F: the quit question is asked before anything starts" '[ ! -s "$OUT/installer.log" ] && alive'
-key Escape 1
+key Escape 0.6
 check "F: Cancel on the question starts nothing and the app stays" '[ ! -s "$OUT/installer.log" ] && alive'
 shot f2-ready
-key Return 3
+M2_F1=$(count_log "E2E_EVENT modals n=2")
+key Return 0.2
+wait_log_gt "E2E_EVENT modals n=2" "$M2_F1" 15; sleep 0.4
 shot f3-quit-question-again
-key Return 3   # the question starts on "Install and close"
+key Return 0.3   # the question starts on "Install and close"
+for _ in $(seq 100); do ! alive && [ -s "$OUT/installer.log" ] && break; sleep 0.1; done
 check "F: the installer was started after the question (its path is logged)" '[ -s "$OUT/installer.log" ] && grep -aq "update: installer started" "$LOG"'
 INST=$(head -1 "$OUT/installer.log" 2>/dev/null)
 check "F: the path is the signed file in the updates folder" '[ "$INST" = "$DATA/updates/NekoTerm-Setup-9.9.0-x64.exe" ] && cmp -s "$INST" "$SRV/good/NekoTerm-Setup-9.9.0-x64.exe"'
@@ -186,7 +193,7 @@ check "S: the file was deleted after use" '[ ! -e "$RESTORE" ]'
 stop_app
 # A second start finds nothing: it applies once.
 start_app
-sleep 3
+sleep 1.2
 check "S: a second start does not reopen anything" '[ "$(count_log "update: reopening 1 tab(s) after the update")" = $((REOPEN0 + 1)) ]'
 stop_app
 # A file older than a day is ignored and removed.
@@ -218,7 +225,7 @@ AUTO_BEFORE=$(count_log "check started (automatic)")
 dbw "INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('check_updates','false',0)"
 dbw "DELETE FROM settings WHERE key='update.last_check'"
 start_app
-sleep 8
+sleep 3.5
 shot g1-setting-off
 check "G: with the setting off the server saw no request" '[ "$(api_requests)" = "$BEFORE" ]'
 check "G: no automatic check was started" '[ "$(count_log "check started (automatic)")" = "$AUTO_BEFORE" ]'
@@ -246,7 +253,7 @@ echo good > "$SRV/scenario"
 mkdir -p "$OUT/precious/sub"; echo keep > "$OUT/precious/keep.txt"; echo deep > "$OUT/precious/sub/deep.txt"
 rm -rf "$DATA/updates"; ln -s "$OUT/precious" "$DATA/updates"
 start_app
-sleep 3
+for _ in $(seq 50); do [ ! -L "$DATA/updates" ] && break; sleep 0.1; done
 check "R: the link target kept its file and its sub-folder" '[ -f "$OUT/precious/keep.txt" ] && [ -f "$OUT/precious/sub/deep.txt" ]'
 check "R: the link itself is gone (start-up clean-up removed the entry, not what it points to)" '[ ! -L "$DATA/updates" ]'
 stop_app
@@ -260,9 +267,13 @@ export NEKOTERM_UPDATE_TEST_INSTALLER_FAIL=1
 start_app
 $XI type "sleep 600"; key Return 0.5   # a running session, so the quit question comes
 palette_check
-key shift+Tab 0.3; key Return 3
+M2_I0=$(count_log "E2E_EVENT modals n=2")
+key shift+Tab 0.3; key Return 0.2
+wait_log_gt "E2E_EVENT modals n=2" "$M2_I0" 15; sleep 0.5
 check "I: the installer was verified" '[ "$(count_log "update: installer verified")" -gt "$VERIFIED0" ]'
-key Return 3
+FAIL_I0=$(count_log "update: the installer could not be started")
+key Return 0.2
+wait_log_gt "update: the installer could not be started" "$FAIL_I0" 15; sleep 0.3
 shot i1-spawn-failed
 check "I: the failed start is logged in plain words" 'grep -aq "update: the installer could not be started" "$LOG"'
 check "I: nothing was written to the installer log" '[ "$(wc -l < "$OUT/installer.log" 2>/dev/null || echo 0)" = "$INSTALLS" ]'
@@ -281,7 +292,7 @@ unset NEKOTERM_UPDATE_TEST_INSTALLER_FAIL
 WN_LINE="whats-new: opening the notes for $APP_VERSION"
 wn_start() { # wn_start NAME: start the app on the profile folder $OUT/NAME
   DATA="$OUT/$1"; export NEKOTERM_DATA_DIR="$DATA"; WN0=$(count_log "$WN_LINE")
-  start_app; sleep 3
+  start_app; sleep 1.2
 }
 wn_stop() { stop_app; DATA="$OUT/data"; export NEKOTERM_DATA_DIR="$DATA"; }
 wn_opened() { echo $(( $(count_log "$WN_LINE") - WN0 )); } # What's new tabs opened since wn_start
