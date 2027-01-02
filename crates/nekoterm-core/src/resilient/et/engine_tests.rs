@@ -822,3 +822,43 @@ fn a_server_that_is_refusing_later_connections_is_tried_for_ever() {
     let shown = format!("{:?}", input(b"hunter2"));
     assert!(!shown.contains("hunter2"), "{shown}");
 }
+
+#[test]
+fn short_pauses_of_the_view_do_not_put_the_keep_alive_off_for_ever() {
+    // Steady output holds the view for a moment each time.
+    let mut w = World::up();
+    w.event(input(b"x"));
+    for _ in 0..100 {
+        w.event(In::Paused(true));
+        w.now += Duration::from_millis(10);
+        w.event(In::Paused(false));
+        w.pass(Duration::from_millis(100));
+    }
+    assert!(w.m.backlog.is_empty(), "{}", w.m.backlog.len());
+}
+
+#[test]
+fn a_server_that_answers_but_never_starts_the_shell_is_given_up_on() {
+    let mut w = World::new();
+    w.event(In::Tick(w.wall));
+    w.connect();
+    let m = Writer::new().bytes(3, &CHALLENGE).finish();
+    w.event(In::Received(wire::framed(&m)));
+    let proof = reset_proof(&KEY, ID, &CHALLENGE, status::NEW_CLIENT, false, &[]);
+    let m = Writer::new()
+        .uint(1, status::NEW_CLIENT)
+        .bytes(5, &proof)
+        .finish();
+    w.event(In::Received(wire::framed(&m)));
+    w.event(In::Lost);
+    let mut ended = false;
+    for _ in 0..400 {
+        w.now += Duration::from_millis(100);
+        w.wall += Duration::from_millis(100);
+        let out = w.m.step(w.now, In::Tick(w.wall));
+        ended |= out.iter().any(
+            |o| matches!(o, Out::Finish(SessionEnd::Failed(why)) if why.contains("never started")),
+        );
+    }
+    assert!(ended);
+}

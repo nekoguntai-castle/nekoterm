@@ -786,6 +786,88 @@ impl RemoteScreen for Screen {
     }
 }
 
+/// What the fuzz target `mosh_frame` needs of the screen. Not part of the API.
+pub mod fuzzing {
+    use super::{RemoteScreen, Screen};
+    use crate::resilient::pb::Writer;
+
+    pub struct FuzzScreen(Screen);
+
+    impl Default for FuzzScreen {
+        fn default() -> Self {
+            FuzzScreen(Screen::new(80, 24))
+        }
+    }
+
+    impl FuzzScreen {
+        pub fn apply(&mut self, old: u64, new: u64, diff: &[u8]) -> bool {
+            self.0.apply(old, new, diff)
+        }
+
+        pub fn throwaway(&mut self, below: u64) {
+            self.0.throwaway(below);
+        }
+
+        pub fn redraw(&mut self) {
+            self.0.redraw();
+        }
+
+        pub fn take_output(&mut self) -> Option<bytes::Bytes> {
+            self.0.take_output()
+        }
+
+        pub fn size(&self) -> (u16, u16) {
+            let f = self.0.frame();
+            (f.cols, f.rows())
+        }
+
+        /// What is visible in each row of the newest state: characters, a wide one once.
+        pub fn rows(&self) -> Vec<String> {
+            self.0
+                .frame()
+                .lines
+                .iter()
+                .map(|line| {
+                    let mut out = String::new();
+                    let mut col = 0;
+                    while col < line.len() {
+                        let cell = &line[col];
+                        if cell.wide() && col + 1 == line.len() {
+                            out.push(' ');
+                            break;
+                        }
+                        out.push(cell.c);
+                        out.extend(cell.extra.iter().flat_map(|e| e.chars()));
+                        col += if cell.wide() { 2 } else { 1 };
+                    }
+                    out
+                })
+                .collect()
+        }
+    }
+
+    /// A server diff of one output entry, or of one resize.
+    pub fn diff(output: Option<&[u8]>, size: Option<(u16, u16)>) -> Vec<u8> {
+        let entry = |kind: u32, body: Vec<u8>| {
+            Writer::new()
+                .bytes(1, &Writer::new().bytes(kind, &body).finish())
+                .finish()
+        };
+        let mut out = Vec::new();
+        if let Some((cols, rows)) = size {
+            let body = Writer::new()
+                .uint(5, cols.into())
+                .uint(6, rows.into())
+                .finish();
+            out = entry(3, body);
+        }
+        if let Some(bytes) = output {
+            out.extend(entry(2, Writer::new().bytes(4, bytes).finish()));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 #[path = "frame_tests.rs"]
 mod tests;

@@ -29,6 +29,7 @@ const RETRY: Duration = Duration::from_secs(1);
 const STEP: Duration = Duration::from_secs(10);
 /// Without an answer from the server at all, the start has failed.
 const FIRST_CONTACT: Duration = Duration::from_secs(10);
+const FIRST_SHELL: Duration = Duration::from_secs(30);
 /// For the server to confirm that the session was ended.
 const CLOSING: Duration = Duration::from_secs(1);
 /// The wall clock ran this much ahead of the monotonic one: the computer slept.
@@ -165,7 +166,8 @@ pub(super) struct Machine {
     /// Something authentic arrived since the last regular keep-alive.
     heard: bool,
     unpinged: usize,
-    paused: bool,
+    /// Since when nothing is read.
+    paused_since: Option<Instant>,
     clock: Option<(Instant, SystemTime)>,
     closing: Option<Closing>,
     done: bool,
@@ -205,7 +207,7 @@ impl Machine {
             ping_at: now,
             heard: true,
             unpinged: 0,
-            paused: false,
+            paused_since: None,
             clock: None,
             closing: None,
             done: false,
@@ -238,11 +240,13 @@ impl Machine {
                     self.flush();
                 }
                 In::Close => self.close(now),
-                In::Paused(paused) => {
-                    if self.paused && !paused {
-                        self.patience(now);
+                In::Paused(true) => {
+                    self.paused_since.get_or_insert(now);
+                }
+                In::Paused(false) => {
+                    if let Some(since) = self.paused_since.take() {
+                        self.postpone(now.saturating_duration_since(since));
                     }
-                    self.paused = paused;
                 }
                 In::Tick(wall) => self.tick(now, wall),
             }
@@ -275,16 +279,15 @@ impl Machine {
         }
     }
 
-    /// Give the server a full interval again.
-    fn patience(&mut self, now: Instant) {
-        self.heard = true;
-        self.ping_at = now + self.keepalive;
+    /// Time in which nothing was read does not count against the server.
+    fn postpone(&mut self, time: Duration) {
+        self.ping_at += time;
         match &mut self.link {
             Link::Dialling { deadline }
             | Link::Asked { deadline }
             | Link::Proved { deadline, .. }
             | Link::Sequenced { deadline, .. }
-            | Link::CatchingUp { deadline, .. } => *deadline = now + STEP,
+            | Link::CatchingUp { deadline, .. } => *deadline += time,
             Link::Down { .. } | Link::Live => {}
         }
     }
@@ -789,6 +792,10 @@ impl Machine {
             );
             return self.finish(SessionEnd::ClosedLocally);
         }
+        // A server that answers but never gets as far as the shell: retrying for ever would show only "connecting".
+        if self.contacted && !self.ready && now >= self.started + FIRST_SHELL {
+            return self.fail("The Eternal Terminal server answered but never started the shell.");
+        }
         if !self.contacted && now >= self.started + FIRST_CONTACT {
             let e = io::Error::new(
                 self.dial_error,
@@ -822,12 +829,12 @@ impl Machine {
             | Link::Proved { deadline, .. }
             | Link::Sequenced { deadline, .. }
             | Link::CatchingUp { deadline, .. } => {
-                if now >= deadline && !self.paused {
+                if now >= deadline && self.paused_since.is_none() {
                     self.lose(now);
                 }
             }
             Link::Live => {
-                if now < self.ping_at || self.paused {
+                if now < self.ping_at || self.paused_since.is_some() {
                 } else if !self.heard || !self.ready {
                     self.lose(now);
                 } else {
@@ -1003,6 +1010,34 @@ pub(super) async fn run(addr: SocketAddr, mut machine: Machine, mut port: Port) 
     let _ = tokio::time::timeout(Duration::from_secs(5), deliver).await;
     if let Some(end) = end {
         let _ = tokio::time::timeout(Duration::from_secs(5), port.finish(end)).await;
+    }
+}
+
+/// The machine fed with whatever a server without the key may send, over and over reconnecting.
+pub(super) fn fuzz(data: &[u8], piece: usize) {
+    let mut now = Instant::now();
+    let mut wall = SystemTime::now();
+    let mut machine = Machine::new(
+        EtOptions {
+            addr: ([127, 0, 0, 1], 2022).into(),
+            creds: crate::resilient::EtCredentials {
+                id: "fuzzfuzzfuzzfuzz".into(),
+                passkey: Zeroizing::new([7; 32]),
+            },
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+            keepalive: Duration::from_secs(5),
+        },
+        now,
+    );
+    for chunk in data.chunks(piece).take(2000) {
+        let step = Duration::from_millis(u64::from(chunk[0]) * 20);
+        now += step;
+        wall += step;
+        machine.step(now, In::Tick(wall));
+        machine.step(now, In::Dialled);
+        machine.step(now, In::Received(chunk.to_vec()));
     }
 }
 

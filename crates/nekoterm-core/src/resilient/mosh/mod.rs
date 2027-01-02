@@ -7,6 +7,8 @@ mod render;
 use super::MoshOptions;
 use crate::stream::{SessionKind, SessionPair, failed};
 use bytes::Bytes;
+#[doc(hidden)]
+pub use frame::fuzzing;
 
 /// The screen the server describes, as states it may build on. The seam between the protocol and the screen.
 #[allow(dead_code)] // until the engine is built

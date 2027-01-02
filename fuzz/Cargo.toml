@@ -13,7 +13,8 @@
 # with `RUSTC_BOOTSTRAP=1 cargo fuzz run <target> <file>`.
 #
 # Targets: tmux_parser, tmux_layout, term_stream, shell_osc, deep_link, ssh_config, ppk_header,
-# bookmark_import, bookmark_parse, vnc_session, rdp_decoders, inband_machine, remote_names, files_names.
+# bookmark_import, bookmark_parse, vnc_session, rdp_decoders, inband_machine, remote_names, files_names,
+# mosh_frame, et_stream.
 # Targets write nothing outside the system temp directory.
 # Not run on the Windows development machine (Linux and CI only). See docs/TRACKER.md (Folded item files, verify/tmux-model).
 [package]
@@ -28,7 +29,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-nekoterm-core = { path = "../crates/nekoterm-core", default-features = false, features = ["ssh", "inband", "remote-desktop"] }
+nekoterm-core = { path = "../crates/nekoterm-core", default-features = false, features = ["ssh", "inband", "remote-desktop", "resilient"] }
 nekoterm-ipc = { path = "../crates/nekoterm-ipc" }
 nekoterm-store = { path = "../crates/nekoterm-store" }
 alacritty_terminal = "=0.26.0"
@@ -138,6 +139,20 @@ bench = false
 [[bin]]
 name = "files_names"
 path = "fuzz_targets/files_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mosh_frame"
+path = "fuzz_targets/mosh_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "et_stream"
+path = "fuzz_targets/et_stream.rs"
 test = false
 doc = false
 bench = false
