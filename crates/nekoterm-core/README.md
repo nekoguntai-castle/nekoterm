@@ -889,6 +889,20 @@ skips on purpose; run `tests/fixture/telnet-fixture.sh stop` afterwards; CI runs
 Throughput numbers:
 `cargo test --release --test stream_bench -- --ignored --nocapture --test-threads 1`.
 
+## Mosh and Eternal Terminal (`resilient` feature, `src/resilient/`)
+
+`bootstrap` starts `mosh-server` or `etterminal` with one command over an `SshConnection` and reads what it prints; the
+server's one-time key comes back through `SshConnection::exec_secret`, whose buffers are wiped. The SSH connection plays no
+part after that. `connect_mosh` and `connect_et` give a `ByteSession` that is `Connecting` until the server first answers and
+reports `StateChange::Link(LinkPhase)` (connected, no contact, reconnecting, closing, ended). `handle` is the half the two
+engines share.
+
+The Mosh client is written from the published paper, the man page and what a real server was seen to do, never from its
+GPL-3 source. The Eternal Terminal client speaks protocol 6.
+
+Tests: `tests/resilient_start.rs`, `tests/mosh.rs` and `tests/et.rs` need `tests/fixture/resilient-fixture.sh` (Docker;
+`NEKOTERM_RESILIENT_TESTS=skip` skips on purpose; run the script with `stop` afterwards).
+
 ## External secret managers (`ext-secrets` feature, `src/ext_secrets/`)
 
 `ext_secrets::lookup(&Lookup, &Config, &Cancel)` fetches one password or passphrase from 1Password (`op`), Bitwarden (`bw`), KeePassXC (`keepassxc-cli`), HashiCorp Vault (HTTP, KV 1 and 2) or `pass` (Unix only); `ext_secrets::probe(manager, &Config)` checks that a manager can be used. Both block, so call them off the UI thread.

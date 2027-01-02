@@ -110,6 +110,10 @@ and a `session` tagged by `"type"`:
   * `x11` is `off` (the default, never written), `restricted` or `trusted` (`model::X11Mode`). Old
     databases and exports read as off; it is part of the session JSON, so a bookmark fingerprint covers it.
     The remembered trusted hosts are the machine-local setting `ui.trusted_x11_hosts` (host key fingerprint and label; never exported).
+  * `transport` is `ssh` (the default, never written), `mosh` or `et` (`model::SshTransport`), with `transport_options`
+    (`udp_ports`, `et_port`, `server_path`, `session_address`; empty ones are not written). A value or field of a newer
+    version is kept as it is, and the bookmark is not connected. Both are part of the session JSON, so a fingerprint
+    covers them; a server program that is set is listed as a risk.
   * `proxy` is one value: `socks5 {host, port, username}`, `http {...}` or
     `command {command}` (so a proxy and a ProxyCommand cannot both exist).
   * `forwards` are `local`, `remote` (name, `bind_host`, `bind_port`, `dest_host`,

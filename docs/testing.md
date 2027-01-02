@@ -31,6 +31,11 @@ a throwaway `NEKOTERM_DATA_DIR`; it saves numbered screenshots to `target/e2e-ap
 reconnect in the middle of a transfer, delete, a hostile file name, a 5,000-entry folder, a bookmark with a saved password); it checks
 checksums and temporary files on both sides and saves numbered screenshots to `target/e2e-sftp-browser`.
 
+`scripts/e2e-resilient.sh [dir]` runs Mosh and Eternal Terminal sessions against the resilient fixture
+(`crates/nekoterm-core/tests/fixture/resilient-fixture.sh`: sshd, `mosh-server` and `etserver` in one container, UDP ports on
+127.0.0.1). The same fixture serves `tests/resilient_start.rs`, `tests/mosh.rs` and `tests/et.rs` of `nekoterm-core`, which fail
+without it unless `NEKOTERM_RESILIENT_TESTS=skip`; CI runs them through `scripts/ci/resilient-tests.sh`.
+
 `scripts/e2e-external-passwords.sh [dir]` takes passwords from a password manager ([external passwords](features/external-passwords.md))
 against the SSH fixture, with a stand-in `pass` on `PATH` and a throwaway `HOME` (the real tools are neither needed nor used):
 switching the manager on, the approval question (Cancel, Allow, a retargeted bookmark), an entry saved in the editor, a shared
@@ -200,7 +205,7 @@ group is `scripts/ci/e2e-groups.txt`:
 | `gui` | nothing (own fake devices and servers) | `e2e-autolock.sh`, `e2e-shell-integration.sh`, `e2e-tmux.sh`, `e2e-update.sh`, `e2e-keychain-wait.sh`, `e2e-bindings.sh`, `e2e-mcp-bridge.sh`, `e2e-ai-mcp.sh`, `e2e.sh`, `e2e-serial.sh`, `e2e-flight-recorder.sh` |
 | `ssh-1` | SSH fixture | `e2e-batch.sh`, `e2e-x11.sh`, `e2e-focus.sh`, `e2e-secrets.sh`, `e2e-external-passwords.sh` |
 | `ssh-2` | SSH fixture | `e2e-sftp-browser.sh`, `e2e-app.sh`, `e2e-panes.sh`, `e2e-paths.sh`, `e2e-ssh.sh` |
-| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-quick-commands.sh`, `e2e-secrets-offers.sh`, `e2e-multi-runner.sh`) | `e2e-quick-commands.sh`, `e2e-logging.sh`, `e2e-telnet.sh`, `e2e-deep-links.sh`, `e2e-secrets-offers.sh`, `e2e-multi-runner.sh` |
+| `mixed` | telnet fixture (`e2e-telnet.sh`, `e2e-logging.sh`), both (`e2e-deep-links.sh`) or SSH (`e2e-quick-commands.sh`, `e2e-secrets-offers.sh`, `e2e-multi-runner.sh`) or the resilient fixture (`e2e-resilient.sh`) | `e2e-quick-commands.sh`, `e2e-logging.sh`, `e2e-telnet.sh`, `e2e-deep-links.sh`, `e2e-secrets-offers.sh`, `e2e-multi-runner.sh`, `e2e-resilient.sh` |
 
 **Adding a script**: create `scripts/e2e-<name>.sh` and add one line `<group> e2e-<name>.sh` to
 `scripts/ci/e2e-groups.txt`. A script listed nowhere (or twice, or a group the workflow does not

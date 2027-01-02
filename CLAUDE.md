@@ -9,13 +9,13 @@ Repository: the owner's private Forgejo; main and tags are mirrored to https://g
 
 ## Layout
 
-- `crates/nekoterm-core`: UI-agnostic library. Local PTY sessions (`src/pty/`: shared `mod.rs` + `coalesce.rs`, one backend per OS `unix.rs` / `windows.rs`; `spec.rs`), per-OS paths and agent endpoint (`src/platform/`), shell discovery (`src/shell/`) and SSH (`src/ssh/`, feature `ssh`, on russh).
+- `crates/nekoterm-core`: UI-agnostic library. Local PTY sessions (`src/pty/`: shared `mod.rs` + `coalesce.rs`, one backend per OS `unix.rs` / `windows.rs`; `spec.rs`), per-OS paths and agent endpoint (`src/platform/`), shell discovery (`src/shell/`) and SSH (`src/ssh/`, feature `ssh`, on russh) and Mosh and Eternal Terminal clients (`src/resilient/`, feature `resilient`).
 - `crates/nekoterm`: the app. gpui 0.2.2 UI, alacritty_terminal emulation.
 - `crates/nekoterm-store`: SQLite persistence: bookmarks, settings, secrets vault, themes, import/export.
 - `third_party/`: patched crates wired through `[patch.crates-io]` (`xattr`, `russh`, `alacritty_terminal`). Each has a note explaining the patch.
 - `scripts/`: headless self-test and end-to-end scripts (Linux: Xvfb + software Vulkan).
 
-Read `README.md` and each crate's `README.md` before changing that crate. The detail that used to live in the README is under `docs/`: `docs/building.md`, `docs/usage.md`, `docs/testing.md`, `docs/status.md` and one page per feature in `docs/features/` (SSH and links, X11, telnet/serial/logging, Files pane, application shell, shell integration).
+Read `README.md` and each crate's `README.md` before changing that crate. The detail that used to live in the README is under `docs/`: `docs/building.md`, `docs/usage.md`, `docs/testing.md`, `docs/status.md` and one page per feature in `docs/features/` (SSH and links, Mosh and Eternal Terminal, X11, telnet/serial/logging, Files pane, application shell, shell integration).
 
 ## Scope and priorities
 
@@ -39,7 +39,7 @@ Read `README.md` and each crate's `README.md` before changing that crate. The de
 cargo fmt --all --check                    # rustfmt defaults; CI fails on unformatted code
 cargo build --release --workspace
 cargo clippy --release --workspace --all-targets -- -D warnings
-cargo test --release --workspace          # SSH and telnet tests need Docker; a missing fixture fails unless NEKOTERM_SSH_TESTS=skip / NEKOTERM_TELNET_TESTS=skip
+cargo test --release --workspace          # SSH, telnet, Mosh and ET tests need Docker; a missing fixture fails unless NEKOTERM_SSH_TESTS=skip / NEKOTERM_TELNET_TESTS=skip / NEKOTERM_RESILIENT_TESTS=skip
 scripts/test-update-hooks.sh              # the update tests that need the cargo feature `update-test-hooks` (own target directory target/update-hooks)
 scripts/ci/check-no-test-hooks.sh          # builds --workspace --all-targets and fails if `nekoterm --version` says "test hooks"
 scripts/e2e-update.sh                      # update check, notice, install (local throwaway server and key; uses the hook build); no fixture needed
@@ -67,10 +67,12 @@ scripts/e2e-flight-recorder.sh             # flight recorder (commands, hidden i
 scripts/e2e-serial.sh                      # serial tabs on a pty pair: open, type, echo, unplug/replug notices, bar controls, close
 scripts/e2e-logging.sh                     # session logs: text/raw, no escapes in text, typed secrets absent (telnet and a local shell), start-up tabs log, one file per tab, rotation, folder modes, stop/start; needs the telnet fixture
 scripts/e2e-deep-links.sh                  # ssh:// and telnet:// links, command line; needs both fixtures
+scripts/e2e-resilient.sh                   # Mosh and Eternal Terminal tabs (silence, close, no answer); needs the resilient fixture
 scripts/e2e-keychain-wait.sh               # "Waiting for the system keychain" against a fake secret service; no fixture
 scripts/e2e-tmux.sh                        # tmux control mode ("Open tmux session as tabs") against a private tmux server: attach, new window, close window, detach, attach again; needs tmux 3.2+, no fixture
 crates/nekoterm-core/tests/fixture/fixture.sh stop
 crates/nekoterm-core/tests/fixture/telnet-fixture.sh stop
+crates/nekoterm-core/tests/fixture/resilient-fixture.sh stop
 ```
 
 CI runs every `scripts/e2e*.sh` (the `e2e` job; which script is in which group: `scripts/ci/e2e-groups.txt`). A new script needs one line there, or the job fails; see "End-to-end scripts in CI" in `docs/testing.md`. A script must print `ok:`/`PASS` lines, and no `FAIL` or `skip` line, to pass.
