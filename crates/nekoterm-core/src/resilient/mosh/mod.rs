@@ -3,6 +3,8 @@
 #[allow(dead_code)] // until the engine is built
 mod crypto;
 #[allow(dead_code)] // until the engine is built
+mod sync;
+#[allow(dead_code)] // until the engine is built
 mod wire;
 
 use super::MoshOptions;
