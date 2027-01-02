@@ -25,6 +25,8 @@ mod pty;
 pub use pty::{CwdFallback, DirCheck, answer_within, is_dir_bounded, stuck_checks_full};
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop;
+#[cfg(feature = "resilient")]
+pub mod resilient;
 #[cfg(feature = "serial")]
 pub mod serial;
 pub mod shell;

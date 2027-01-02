@@ -146,7 +146,10 @@ impl PipeProps {
     pub fn of_session(s: &dyn crate::stream::ByteSession) -> PipeProps {
         use crate::stream::SessionKind;
         match s.kind() {
-            SessionKind::Pty | SessionKind::Ssh => PipeProps::CLEAN,
+            // Mosh carries a picture of the screen, not bytes, so no transfer is offered there at all.
+            SessionKind::Pty | SessionKind::Ssh | SessionKind::Et | SessionKind::Mosh => {
+                PipeProps::CLEAN
+            }
             SessionKind::Serial => {
                 #[cfg(feature = "serial")]
                 if let Some(t) = s.as_any().downcast_ref::<crate::serial::SerialSession>() {

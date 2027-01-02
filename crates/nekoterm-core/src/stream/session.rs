@@ -42,6 +42,10 @@ pub enum SessionKind {
     Ssh,
     Telnet,
     Serial,
+    /// Started over SSH; runs over UDP without an SSH connection.
+    Mosh,
+    /// Eternal Terminal. Started over SSH; runs over its own TCP connection.
+    Et,
 }
 
 /// How a process was killed: a Unix signal number, or a name (SSH reports names like `TERM`).
@@ -197,6 +201,9 @@ pub enum StateChange {
     /// Telnet: login automation moved on.
     #[cfg(feature = "telnet")]
     Login(crate::telnet::LoginState),
+    /// Mosh and Eternal Terminal: contact with the server was made, lost or given up.
+    #[cfg(feature = "resilient")]
+    Link(crate::resilient::LinkPhase),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
