@@ -1443,6 +1443,10 @@ impl BookmarkEditor {
             "proxy_command" => "e.g. nc -X 5 -x proxy:1080 %h %p",
             "keepalive_interval" => "empty = default (0 = off)",
             "keepalive_max" => "empty = default",
+            "mosh_ports" => "empty = 60000:61000",
+            "et_port" => "empty = 2022",
+            "server_path" => "empty = found on the host",
+            "session_address" => "empty = the address SSH reaches",
             "start_dir" => "empty = the login directory",
             "startup_input" => "one line, typed into the shell after login",
             "s_port" => "/dev/ttyUSB0 or COM3",
@@ -1473,6 +1477,7 @@ impl BookmarkEditor {
                 | "proxy_port"
                 | "keepalive_interval"
                 | "keepalive_max"
+                | "et_port"
                 | "t_connect_timeout"
                 | "t_keepalive"
                 | "s_baud"
@@ -3470,6 +3475,7 @@ impl BookmarkEditor {
         }
         // Options
         c = c.child(section_title("Options", &p));
+        c = c.child(self.session_rows(cx));
         c = c.child(self.row("Keepalive interval (s)", "keepalive_interval", None));
         c = c.child(self.row(
             "Keepalive count",
@@ -3585,6 +3591,75 @@ impl BookmarkEditor {
         let inner = std::mem::replace(&mut c, outer);
         c = c.child(self.fold_section(Fold::Forwards, inner, cx));
         c.into_any_element()
+    }
+
+    /// "Session" and what only the chosen one needs.
+    fn session_rows(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        use nekoterm_store::model::SshTransport;
+        let p = self.palette;
+        let m = &self.m;
+        let pick = |label: &'static str, v: SshTransport, cx: &mut Context<Self>| {
+            segment(
+                eid(format!("session-{}", v.tag())),
+                label,
+                m.transport == v,
+                &p,
+                cx.listener(move |this, _e, _w, cx| {
+                    this.sync(cx);
+                    this.m.transport = v.clone();
+                    this.on_changed(cx);
+                }),
+            )
+        };
+        let segs = vec![
+            pick("SSH", SshTransport::Ssh, cx),
+            pick("Mosh", SshTransport::Mosh, cx),
+            pick("Eternal Terminal", SshTransport::EternalTerminal, cx),
+        ];
+        let mut col = div().vbox().gap(px(8.0)).child(form_row(
+            "Session",
+            None,
+            segmented("session", &p, segs),
+            &p,
+        ));
+        let note = |text: String| {
+            div()
+                .pl(px(202.0))
+                .text_size(px(T_CAPTION))
+                .text_color(hsla(p.text_dim))
+                .child(text)
+        };
+        let name = match &m.transport {
+            SshTransport::Ssh => return col,
+            SshTransport::Unknown(_) => {
+                return col.child(note(crate::resilient::NEEDS_NEWER.to_string()));
+            }
+            SshTransport::Mosh => {
+                col = col.child(self.row("UDP ports", "mosh_ports", None));
+                "Mosh"
+            }
+            SshTransport::EternalTerminal => {
+                col = col.child(self.row("Server port", "et_port", None));
+                "Eternal Terminal"
+            }
+        };
+        col = col
+            .child(self.row(
+                "Server program",
+                "server_path",
+                Some("Only when it is not found by itself."),
+            ))
+            .child(self.row("Session address", "session_address", None))
+            .child(note(format!(
+                "SSH only starts the {name} session. Port, X11 and agent forwarding are off in it; Files still work, over SSH."
+            )));
+        if self.m.transport == SshTransport::Mosh && !self.m.env.is_empty() {
+            col = col.child(note(
+                "Environment variables of a Mosh session can be seen in the server's process list."
+                    .to_string(),
+            ));
+        }
+        col
     }
 
     /// The jump host row in Basics: no jump host (a picker of saved bookmarks), one saved
