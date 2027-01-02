@@ -41,6 +41,33 @@ pub(super) fn bell() {
     }
 }
 
+#[cfg(feature = "resilient")]
+pub(super) fn quiet_udp(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET, WSAIoctl};
+    let report: windows_sys::core::BOOL = 0;
+    let mut returned = 0u32;
+    // SAFETY: the socket is open for the whole call; the input buffer is a BOOL of the size given, there is no output
+    // buffer, and the call is not overlapped.
+    let r = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            std::ptr::from_ref(&report).cast(),
+            size_of_val(&report) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    match r {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 pub(super) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok().filter(|u| !u.is_empty())
 }

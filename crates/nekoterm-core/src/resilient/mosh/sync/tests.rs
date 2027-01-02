@@ -442,7 +442,7 @@ fn paste(len: usize, drop: u64) -> (usize, u64) {
         dice ^= dice << 13;
         dice ^= dice >> 7;
         dice ^= dice << 17;
-        drop != 0 && dice % drop == 0
+        drop != 0 && dice.is_multiple_of(drop)
     };
     let started = s.ms;
     while s.held() > 0 {

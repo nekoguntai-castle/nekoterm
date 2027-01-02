@@ -7,6 +7,7 @@ use crate::stream::{
 };
 use bytes::Bytes;
 use std::any::Any;
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -78,11 +79,19 @@ impl Port {
     /// Resolves when the session has to end: closed, its handle dropped, or nobody listens to its events any more.
     /// Resolves again each time it is called after that.
     pub async fn close_requested(&mut self) {
-        let Port { close, out, .. } = self;
-        tokio::select! {
-            // An error means that the handle is gone.
-            _ = close.wait_for(|c| *c) => {}
-            _ = out.closed() => {}
+        self.closing().await;
+    }
+
+    /// [`Port::close_requested`] as a future of its own, for an engine that waits on the other fields beside it.
+    pub fn closing(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut close = self.close.clone();
+        let out = self.out.clone();
+        async move {
+            tokio::select! {
+                // An error means that the handle is gone.
+                _ = close.wait_for(|c| *c) => {}
+                _ = out.closed() => {}
+            }
         }
     }
 
@@ -337,6 +346,19 @@ mod tests {
         tokio::time::timeout(SOON, port.close_requested())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_close_future_leaves_the_port_free() {
+        let ((s, _ev), mut port) = pair(SessionKind::Mosh, 80, 24);
+        let closing = port.closing();
+        port.set_phase(LinkPhase::Connected).await;
+        assert!(s.try_write("x".into()));
+        let waiting = tokio::spawn(closing);
+        assert_eq!(&port.input.recv().await.unwrap().data[..], b"x");
+        assert!(!waiting.is_finished());
+        s.close();
+        tokio::time::timeout(SOON, waiting).await.unwrap().unwrap();
     }
 
     #[tokio::test]
