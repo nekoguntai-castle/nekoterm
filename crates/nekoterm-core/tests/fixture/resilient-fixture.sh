@@ -35,7 +35,8 @@ start() {
     # A range of UDP ports that is free: start at one derived from the id and try the following ones.
     local try low ok=0
     for try in $(seq 0 19); do
-      low=$(( 21000 + ((FID + try * 7) % 400) * UDP_COUNT ))
+      # The id may be any text (CI names the run); a number from it picks the range.
+      low=$(( 21000 + (($(printf %s "$FID" | cksum | cut -d' ' -f1) + try * 7) % 400) * UDP_COUNT ))
       $RT rm -f "$NAME" >/dev/null 2>&1 || true
       if $RT run -d --rm --init --name "$NAME" --label "nekoterm-resilient-fixture=$FID" \
           --label "nekoterm-udp-low=$low" -v "$DIR/server:/fixture:ro" \
@@ -77,8 +78,21 @@ stop() {
   rm -rf "$DIR"
 }
 
+# On a CI docker-socket runner the ports are on the container host: the wrapper forwards TCP ports when they are asked
+# for, and the UDP range is forwarded here.
+forward_udp() {
+  case "$RT" in
+    */docker-publish-all.sh) ;;
+    *) return 0 ;;
+  esac
+  local low i ports=()
+  low=$(label_of nekoterm-udp-low)
+  for i in $(seq 0 $((UDP_COUNT - 1))); do ports+=("udp:$((low + i))"); done
+  "$(dirname "$RT")/forward-ports.sh" "${ports[@]}" </dev/null >/dev/null 2>&1
+}
+
 case "${1:-}" in
-  start) start; env_out ;;
+  start) start; forward_udp; env_out ;;
   stop) stop ;;
   env) env_out ;;
   *) echo "usage: $0 start|stop|env" >&2; exit 2 ;;

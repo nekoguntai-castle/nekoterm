@@ -424,6 +424,7 @@ jobs:
           NEKOTERM_SSH_TESTS: skip
           NEKOTERM_TELNET_TESTS: skip
           NEKOTERM_INBAND_TESTS: skip
+          NEKOTERM_RESILIENT_TESTS: skip
         run: |
           set -euo pipefail
           if command -v cargo-nextest >/dev/null 2>&1; then
@@ -786,6 +787,7 @@ jobs:
               | LC_ALL=C sort -u
           )
           [ -f crates/nekoterm-core/tests/fixture/telnet-fixture.sh ] && test_args+=(--test telnet_docker)
+          [ -f crates/nekoterm-core/tests/fixture/resilient-fixture.sh ] && test_args+=(--test resilient_start --test mosh --test et)
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi
@@ -795,7 +797,7 @@ jobs:
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
         run: bash scripts/ci/restore-third-party-mtime.sh stamp target
 
-      # Run the three disjoint fixture suites concurrently (each gets its own fixture id via
+      # Run the four disjoint fixture suites concurrently (each gets its own fixture id via
       # NEKOTERM_CI_MATRIX so container and volume cleanup cannot collide).
       - name: Container integration tests (SSH, telnet, in-band)
         if: hashFiles('crates/nekoterm-core/tests/fixture/fixture.sh') != ''
@@ -823,11 +825,20 @@ jobs:
             pid_inband=$!
           fi
 
+          pid_resilient=""
+          if [ -f crates/nekoterm-core/tests/fixture/resilient-fixture.sh ]; then
+            NEKOTERM_CI_MATRIX=resilient NEKOTERM_RESILIENT_DIR="$WORK/resilient-fixture" RESILIENT_TEST_LOG="$WORK/resilient.log" \
+              scripts/ci/resilient-tests.sh >"$WORK/resilient.out" 2>&1 &
+            pid_resilient=$!
+          fi
+
           wait "$pid_ssh"; st_ssh=$?
           st_telnet=0
           [ -n "$pid_telnet" ] && { wait "$pid_telnet"; st_telnet=$?; }
           st_inband=0
           [ -n "$pid_inband" ] && { wait "$pid_inband"; st_inband=$?; }
+          st_resilient=0
+          [ -n "$pid_resilient" ] && { wait "$pid_resilient"; st_resilient=$?; }
 
           echo "::group::SSH integration tests (exit $st_ssh)"
           cat "$WORK/ssh.out"
@@ -843,8 +854,14 @@ jobs:
             echo "::endgroup::"
           fi
 
-          echo "summary: ssh=$st_ssh telnet=$st_telnet inband=$st_inband"
-          [ "$st_ssh" -eq 0 ] && [ "$st_telnet" -eq 0 ] && [ "$st_inband" -eq 0 ]
+          if [ -n "$pid_resilient" ]; then
+            echo "::group::Mosh and Eternal Terminal tests (exit $st_resilient)"
+            cat "$WORK/resilient.out"
+            echo "::endgroup::"
+          fi
+
+          echo "summary: ssh=$st_ssh telnet=$st_telnet inband=$st_inband resilient=$st_resilient"
+          [ "$st_ssh" -eq 0 ] && [ "$st_telnet" -eq 0 ] && [ "$st_inband" -eq 0 ] && [ "$st_resilient" -eq 0 ]
 
       # Diagnostic check on failure or manual dispatch (the fixture tests already fail fast if
       # the socket or port forwarding is broken).

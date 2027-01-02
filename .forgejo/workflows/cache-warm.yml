@@ -269,6 +269,7 @@ jobs:
               | LC_ALL=C sort -u
           )
           [ -f crates/nekoterm-core/tests/fixture/telnet-fixture.sh ] && test_args+=(--test telnet_docker)
+          [ -f crates/nekoterm-core/tests/fixture/resilient-fixture.sh ] && test_args+=(--test resilient_start --test mosh --test et)
           if [ -f crates/nekoterm-core/tests/fixture/inband-fixture.sh ]; then
             test_args+=(--test inband_suite --test inband_regress --test inband_interop)
           fi

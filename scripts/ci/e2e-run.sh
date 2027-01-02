@@ -37,6 +37,7 @@ WORKFLOW=${E2E_WORKFLOW:-$ROOT/.forgejo/workflows/ci.yml}
 OUTROOT=$ROOT/target/e2e-out
 SSH_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/fixture.sh
 TELNET_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/telnet-fixture.sh
+RESILIENT_FIXTURE=$ROOT/crates/nekoterm-core/tests/fixture/resilient-fixture.sh
 
 # entries GROUP SCRIPT [REASON...] without comments and blank lines
 all_lines() { sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$GROUPS_FILE"; }
@@ -101,6 +102,7 @@ fixtures_stop() {
   [ "${E2E_FIXTURES:-0}" = 1 ] || return 0
   bash "$SSH_FIXTURE" stop >/dev/null 2>&1 || true
   bash "$TELNET_FIXTURE" stop >/dev/null 2>&1 || true
+  bash "$RESILIENT_FIXTURE" stop >/dev/null 2>&1 || true
   remove_fixture_volumes
 }
 
@@ -119,7 +121,7 @@ fixtures_stop_all() {
   fi
   while IFS= read -r c; do
     [ -n "$c" ] && docker rm -f "$c" >/dev/null 2>&1 || true
-  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^nekoterm-(telnet-)?fixture-${_pat}(-|$)" || true)
+  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E "^nekoterm-(telnet-|resilient-)?fixture-${_pat}(-|$)" || true)
   while IFS= read -r n; do
     [ -n "$n" ] && docker network rm "$n" >/dev/null 2>&1 || true
   done < <(docker network ls --format '{{.Name}}' 2>/dev/null | grep -E "^nekoterm-fixture-${_pat}-int$" || true)
@@ -280,6 +282,7 @@ if [ "${E2E_FIXTURES:-0}" = 1 ]; then
   # group's build (or removal) from touching the image another group is starting containers from.
   export NEKOTERM_FIXTURE_IMAGE="nekoterm-sshd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
   export NEKOTERM_TELNET_IMAGE="nekoterm-telnetd-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
+  export NEKOTERM_RESILIENT_IMAGE="nekoterm-resilient-fixture:${NEKOTERM_FIXTURE_ID:-e2e}"
   # Only reuse the built image when tagged with a unique per-run id (removed by cleanup).
   [ -z "${NEKOTERM_FIXTURE_ID:-}" ] || export NEKOTERM_FIXTURE_REUSE_IMAGE=1
   export NEKOTERM_FIXTURE_MODERN_ONLY=${NEKOTERM_FIXTURE_MODERN_ONLY:-1}
