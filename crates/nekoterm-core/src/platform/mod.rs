@@ -42,6 +42,13 @@ pub(crate) use windows::test_support;
 #[cfg(all(windows, test))]
 pub(crate) use windows::{directory_of_pid, foreground_now, group_now};
 
+/// Keep errors that a UDP socket reports about earlier datagrams from showing up as failed reads: Windows turns an
+/// ICMP "port unreachable" into `WSAECONNRESET` on the next one. Nothing to do elsewhere.
+#[cfg(feature = "resilient")]
+pub(crate) fn quiet_udp(socket: &std::net::UdpSocket) -> std::io::Result<()> {
+    os::quiet_udp(socket)
+}
+
 /// How this OS names the place it keeps saved passwords for apps, for text shown to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeychainNames {

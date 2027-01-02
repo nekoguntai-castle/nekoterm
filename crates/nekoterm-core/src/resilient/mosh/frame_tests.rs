@@ -401,10 +401,9 @@ fn a_diff_builds_on_the_state_it_names() {
     e.feed(&s.take_output().unwrap());
     assert_eq!(e.text()[0], "cd");
     assert_eq!(s.newest(), 3);
-    // A base that is not held changes nothing, nor does a state that goes backwards or the end marker.
+    // A base that is not held changes nothing, nor does a state that goes backwards.
     assert!(!s.apply(99, 100, &output(b"x")));
     assert!(!s.apply(3, 3, &output(b"x")));
-    assert!(!s.apply(3, u64::MAX, &output(b"x")));
     assert_eq!(s.newest(), 3);
     assert_eq!(s.take_output(), None);
     // A state already held is acknowledged again and not drawn again.
@@ -414,6 +413,10 @@ fn a_diff_builds_on_the_state_it_names() {
     assert!(!s.apply(1, 4, &output(b"x")));
     assert!(!s.apply(2, 4, &output(b"x")));
     assert!(s.apply(3, 4, &output(b"x")));
+    // The number that ends the session comes with the program's last words, and is drawn like any other.
+    assert!(s.apply(3, u64::MAX, &output(b"bye")));
+    e.feed(&s.take_output().unwrap());
+    assert_eq!(e.text()[0], "cdbye");
 }
 
 #[test]

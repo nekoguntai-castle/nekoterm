@@ -349,6 +349,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_close_future_leaves_the_port_free() {
+        let ((s, _ev), mut port) = pair(SessionKind::Mosh, 80, 24);
+        let closing = port.close_signal();
+        port.set_phase(LinkPhase::Connected).await;
+        assert!(s.try_write("x".into()));
+        let waiting = tokio::spawn(closing);
+        assert_eq!(&port.input.recv().await.unwrap().data[..], b"x");
+        assert!(!waiting.is_finished());
+        s.close();
+        tokio::time::timeout(SOON, waiting).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn the_end_is_last_also_when_the_engine_is_lost() {
         let ((s, mut ev), port) = pair(SessionKind::Et, 80, 24);
         port.finish(SessionEnd::Exited(5)).await;

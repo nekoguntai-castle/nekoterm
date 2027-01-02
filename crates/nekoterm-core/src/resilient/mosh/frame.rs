@@ -652,6 +652,7 @@ impl Screen {
     }
 
     /// The newest state.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn frame(&self) -> &Frame {
         &self.latest
     }
@@ -686,8 +687,8 @@ impl Screen {
 
 impl RemoteScreen for Screen {
     fn apply(&mut self, old: u64, new: u64, diff: &[u8]) -> bool {
-        // `u64::MAX` says that the session ends; it is not a screen.
-        if new <= old || new == u64::MAX {
+        // `u64::MAX` says that the session ends. It still carries the last screen change: the program's last words.
+        if new <= old {
             return false;
         }
         if new == self.newest || self.kept.contains_key(&new) {
