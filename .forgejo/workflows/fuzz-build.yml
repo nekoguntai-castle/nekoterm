@@ -16,6 +16,7 @@ on:
       - 'crates/nekoterm-core/src/shell_integration/**'
       - 'crates/nekoterm-core/src/inband/**'
       - 'crates/nekoterm-core/src/remote_desktop/**'
+      - 'crates/nekoterm-core/src/resilient/**'
       - 'crates/nekoterm-core/src/tmux_cc/**'
       - 'crates/nekoterm-core/src/ssh/config.rs'
       - 'crates/nekoterm-core/src/ssh/key_info.rs'

@@ -65,6 +65,13 @@ impl Fixture {
         assert!(ok.success());
     }
 
+    /// A version 6 server cannot tell an exit status, cannot be told to end a session and does not resume after a
+    /// restart. The fixture has version 7; these tests also run against an image with 6.2.11
+    /// (`NEKOTERM_RESILIENT_IMAGE` with `NEKOTERM_FIXTURE_REUSE_IMAGE=1`).
+    fn version6(&self) -> bool {
+        self.sh("etserver --version 2>&1").contains("version 6.")
+    }
+
     async fn ssh(&self) -> SshConnection {
         let dir = PathBuf::from(self.get("FIXTURE_DIR"));
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -282,7 +289,12 @@ async fn typing_environment_resize_and_exit_code() {
     t.type_line("stty size").await;
     t.expect("33 101\r\n").await;
     t.type_line("exit 7").await;
-    assert_eq!(t.ended().await, SessionEnd::Exited(7));
+    let want = if f.version6() {
+        SessionEnd::ClosedByRemote
+    } else {
+        SessionEnd::Exited(7)
+    };
+    assert_eq!(t.ended().await, want);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -400,6 +412,15 @@ async fn a_restarted_daemon_keeps_the_shell_and_says_what_may_be_gone() {
     let (f, _turn) = fx!();
     let relay = f.relay(Duration::ZERO);
     let mut t = Tab::ready(f.credentials().await, relay.addr()).await;
+    if f.version6() {
+        // The shell ends with the daemon it was registered with: the session ends and says so.
+        f.sh("pkill -x etserver");
+        t.listen(Duration::from_secs(3)).await;
+        f.start_daemon();
+        let end = t.ended().await;
+        println!("version 6 after a restart of the daemon: {end}");
+        return;
+    }
     t.type_line("KEPT=same-sh''ell").await;
     t.listen(Duration::from_millis(500)).await;
     f.sh("pkill -x etserver");
@@ -450,10 +471,19 @@ async fn a_wrong_key_is_refused() {
     creds.passkey = Zeroizing::new(key);
     let mut t = Tab::open(creds, relay.addr());
     let end = t.ended().await;
+    // A 6.2.11 server does not answer a wrong key: its daemon stops.
+    let want = if f.version6() {
+        "never started"
+    } else {
+        "refused"
+    };
     assert!(
-        matches!(&end, SessionEnd::Failed(why) if why.contains("refused")),
+        matches!(&end, SessionEnd::Failed(why) if why.contains(want)),
         "{end}"
     );
+    if f.version6() {
+        f.start_daemon();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -486,6 +516,10 @@ async fn closing_ends_the_shell_on_the_server() {
         }
         t.s.close();
         assert_eq!(t.ended().await, SessionEnd::ClosedLocally);
+        if f.version6() {
+            assert_eq!(t.notices, [NoticeKind::ShellMayStillRun]);
+            continue;
+        }
         assert_eq!(t.notices, [], "cut first: {cut_first}");
         let mut alive = true;
         for _ in 0..50 {

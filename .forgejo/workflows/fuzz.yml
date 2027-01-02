@@ -51,6 +51,8 @@ jobs:
           - remote_names
           - files_names
           - mosh_packet
+          - mosh_frame
+          - et_stream
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"

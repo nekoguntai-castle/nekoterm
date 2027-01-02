@@ -13,7 +13,8 @@
 # with `RUSTC_BOOTSTRAP=1 cargo fuzz run <target> <file>`.
 #
 # Targets: tmux_parser, tmux_layout, term_stream, shell_osc, deep_link, ssh_config, ppk_header,
-# bookmark_import, bookmark_parse, vnc_session, rdp_decoders, inband_machine, remote_names, files_names, mosh_packet.
+# bookmark_import, bookmark_parse, vnc_session, rdp_decoders, inband_machine, remote_names, files_names,
+# mosh_packet, mosh_frame, et_stream.
 # Targets write nothing outside the system temp directory.
 # Not run on the Windows development machine (Linux and CI only). See docs/TRACKER.md (Folded item files, verify/tmux-model).
 [package]
@@ -145,6 +146,20 @@ bench = false
 [[bin]]
 name = "mosh_packet"
 path = "fuzz_targets/mosh_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mosh_frame"
+path = "fuzz_targets/mosh_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "et_stream"
+path = "fuzz_targets/et_stream.rs"
 test = false
 doc = false
 bench = false
