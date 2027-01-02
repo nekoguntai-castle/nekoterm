@@ -6710,7 +6710,12 @@ impl Root {
         let meta = LogMeta {
             overrides: log_overrides,
             host: start.opts.target.host.clone(),
-            kind: "ssh",
+            // The log says which kind of session it holds.
+            kind: match start.resilient.as_ref().map(|p| p.kind) {
+                Some(crate::resilient::Kind::Mosh) => "mosh",
+                Some(crate::resilient::Kind::Et) => "et",
+                None => "ssh",
+            },
             title: start.label.clone(),
             // A private tab writes no session log unless the user starts one from the tab.
             stopped: start.private,
@@ -15249,6 +15254,10 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         if self.has_port_forwards_modal() || self.focus_state(window, cx).blocks_content() {
+            return;
+        }
+        if let Some(why) = view.read(cx).no_forwards_reason() {
+            self.toast(ToastLevel::Info, format!("Port forwards are {why}."), cx);
             return;
         }
         let Some(backend) = view.read(cx).forwards_backend() else {

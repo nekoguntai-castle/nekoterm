@@ -2966,6 +2966,19 @@ impl SshView {
         self.clear_share_state();
     }
 
+    /// The kind of Mosh or Eternal Terminal session this tab runs, if it runs one.
+    pub fn resilient_kind(&self) -> Option<crate::resilient::Kind> {
+        self.link.as_ref().map(|l| l.kind)
+    }
+
+    /// Why this tab has no port forwards, when it is a Mosh or Eternal Terminal session.
+    pub fn no_forwards_reason(&self) -> Option<&'static str> {
+        self.link.as_ref().map(|l| match l.kind {
+            crate::resilient::Kind::Mosh => "not in a Mosh session",
+            crate::resilient::Kind::Et => "not in an Eternal Terminal session",
+        })
+    }
+
     /// This tab was made plain SSH although its bookmark names another transport: a split of it is too.
     pub fn is_plain_override(&self) -> bool {
         self.plain_override || self.start.plain

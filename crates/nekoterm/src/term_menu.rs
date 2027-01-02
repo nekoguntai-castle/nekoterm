@@ -96,6 +96,10 @@ pub struct MenuState {
     pub file_link: Option<FileLink>,
     /// The pane is an SSH shell (so "Open files" has a host to open).
     pub ssh: bool,
+    /// Why "Port forwards..." cannot be used in this pane, shown after its name.
+    pub no_forwards: Option<&'static str>,
+    /// A Mosh session: what needs a byte stream is disabled.
+    pub mosh: bool,
     /// "Open tmux session as tabs" applies: a local or SSH terminal that is not already tmux.
     pub tmux_entry: bool,
     /// A plain split of this pane opens another session to the same host (`tab_label::split_target`):
@@ -577,18 +581,37 @@ pub fn sub_items(sub: Sub, st: &MenuState) -> Vec<MenuItem> {
         }
         Sub::Session => {
             if st.ssh {
-                v.push(MenuItem::new("port_forwards", "Port forwards..."));
+                v.push(match st.no_forwards {
+                    Some(why) => {
+                        MenuItem::new("port_forwards", format!("Port forwards ({why})")).disabled()
+                    }
+                    None => MenuItem::new("port_forwards", "Port forwards..."),
+                });
                 v.push(MenuItem::new("open_files_pane", "Open files as a pane"));
             }
             if st.tmux_entry {
-                v.push(MenuItem::new(
-                    "open_tmux_session",
-                    "Open tmux session as tabs",
-                ));
+                v.push(if st.mosh {
+                    MenuItem::new(
+                        "open_tmux_session",
+                        "Open tmux session as tabs (not in a Mosh session)",
+                    )
+                    .disabled()
+                } else {
+                    MenuItem::new("open_tmux_session", "Open tmux session as tabs")
+                });
             }
             if st.inband {
-                v.push(MenuItem::new("send_file", "Send file...").separator());
-                v.push(MenuItem::new("receive_file", "Receive file..."));
+                let send = if st.mosh {
+                    MenuItem::new("send_file", "Send file (not in a Mosh session)").disabled()
+                } else {
+                    MenuItem::new("send_file", "Send file...")
+                };
+                v.push(send.separator());
+                v.push(if st.mosh {
+                    MenuItem::new("receive_file", "Receive file (not in a Mosh session)").disabled()
+                } else {
+                    MenuItem::new("receive_file", "Receive file...")
+                });
             }
             let rec_label = if st.recording {
                 "Stop recording (.cast)"
@@ -1293,6 +1316,8 @@ mod tests {
             url: url.map(str::to_string),
             file_link: None,
             ssh,
+            no_forwards: None,
+            mosh: false,
             tmux_entry: false,
             same_host: false,
             same_target: None,

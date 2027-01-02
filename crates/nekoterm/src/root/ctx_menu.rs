@@ -46,6 +46,11 @@ impl Root {
             url: req.url,
             file_link: req.file_link,
             ssh,
+            no_forwards: match &ps.view {
+                Pane::Ssh(v) => v.read(cx).no_forwards_reason(),
+                _ => None,
+            },
+            mosh: self.is_mosh_pane(pane, cx),
             tmux_entry,
             same_host,
             same_target,

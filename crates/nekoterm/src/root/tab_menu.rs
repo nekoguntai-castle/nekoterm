@@ -1763,10 +1763,22 @@ impl Root {
         if self.tab_offers_tmux_entry(idx, cx)
             && let Some(at) = items.iter().position(|i| i.id == "save_layout")
         {
-            items.insert(
-                at,
-                MenuItem::new("open_tmux_session", "Open tmux session as tabs"),
-            );
+            let item = MenuItem::new("open_tmux_session", "Open tmux session as tabs");
+            let item = if self
+                .ws
+                .tabs
+                .get(idx)
+                .is_some_and(|t| self.is_mosh_pane(t.active, cx))
+            {
+                MenuItem::new(
+                    "open_tmux_session",
+                    "Open tmux session as tabs (not in a Mosh session)",
+                )
+                .disabled()
+            } else {
+                item
+            };
+            items.insert(at, item);
         }
         if matches!(
             rename,

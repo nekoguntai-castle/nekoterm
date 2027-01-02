@@ -335,6 +335,8 @@ pub struct Shared {
     pub stream: Mutex<crate::streams::status::StreamStatus>,
     /// `stream` changed since the UI last looked.
     pub stream_dirty: AtomicBool,
+    /// The session shows screens only ([`Terminal::screen_only`]).
+    screen_only: AtomicBool,
     /// Messages from NekoTerm itself, waiting for the tab to show them in its notice bar (never in
     /// the grid). Bounded; the oldest are dropped.
     pub notices: Mutex<Vec<String>>,
@@ -473,6 +475,7 @@ impl Shared {
             typed_line: Mutex::new(crate::prod_shield::TypedLine::default()),
             stream: Mutex::new(Default::default()),
             stream_dirty: AtomicBool::new(false),
+            screen_only: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()),
             inband_queue: Mutex::new(std::collections::VecDeque::new()),
             tmux_queue: Mutex::new(std::collections::VecDeque::new()),
@@ -814,6 +817,9 @@ impl Shared {
             }
         }));
         self.gate.reset();
+        if self.screen_only.load(Ordering::Relaxed) {
+            log.note(MOSH_LOG_FIRST);
+        }
         let logs_input = log.logs_input();
         *lock(&self.log) = Some(ActiveLog {
             log,
@@ -1307,6 +1313,9 @@ impl Default for EmuOptions {
     }
 }
 
+/// The first line of a session log of a Mosh session.
+pub const MOSH_LOG_FIRST: &str = "Mosh: lines that scrolled by may be missing";
+
 /// What the Mosh client sets first: its screens carry no cursor key mode of their own.
 const SCREEN_ONLY_FIRST: &[u8] = b"\x1b[?1h";
 
@@ -1410,6 +1419,8 @@ impl Terminal {
             crate::tab_activity::resize_quiet_ns(local),
             Ordering::Relaxed,
         );
+        let screen_only = connected.session.kind() == Some(nekoterm_core::stream::SessionKind::Mosh);
+        shared.screen_only.store(screen_only, Ordering::Relaxed);
         if let Some(l) = log {
             shared.attach_log(l);
         }
@@ -1418,7 +1429,6 @@ impl Terminal {
             shared: shared.clone(),
             theme: theme.clone(),
         };
-        let screen_only = connected.session.kind() == Some(nekoterm_core::stream::SessionKind::Mosh);
         let config = opts.config_for(screen_only);
         let dims = Dims {
             cols: usize::from(cols),
