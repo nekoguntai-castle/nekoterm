@@ -171,6 +171,10 @@ pub enum NoticeKind {
     StartFolderUnavailable,
     /// SSH: the server did not accept some of the bookmark's environment variables.
     EnvironmentRefused,
+    /// Eternal Terminal: the server was restarted, so output and typed keys of that moment may be gone.
+    TextMayBeMissing,
+    /// Eternal Terminal: the session was closed here but the server could not be told to end its shell.
+    ShellMayStillRun,
 }
 
 /// A message from NekoTerm itself, to be shown apart from the session's output. The text is

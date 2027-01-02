@@ -7,6 +7,7 @@ use crate::stream::{
 };
 use bytes::Bytes;
 use std::any::Any;
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -78,11 +79,19 @@ impl Port {
     /// Resolves when the session has to end: closed, its handle dropped, or nobody listens to its events any more.
     /// Resolves again each time it is called after that.
     pub async fn close_requested(&mut self) {
-        let Port { close, out, .. } = self;
-        tokio::select! {
-            // An error means that the handle is gone.
-            _ = close.wait_for(|c| *c) => {}
-            _ = out.closed() => {}
+        // An error from the watch means that the handle is gone.
+        self.close_signal().await
+    }
+
+    /// [`Port::close_requested`] as a future of its own, for an engine that waits for it beside the other fields of the
+    /// port. It holds the event channel open, so drop it before [`Port::finish`].
+    pub fn close_signal(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (mut close, out) = (self.close.clone(), self.out.clone());
+        async move {
+            tokio::select! {
+                _ = close.wait_for(|c| *c) => {}
+                _ = out.closed() => {}
+            }
         }
     }
 
