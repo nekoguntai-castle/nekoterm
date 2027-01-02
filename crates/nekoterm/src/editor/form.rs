@@ -1474,18 +1474,14 @@ fn validate_ssh(m: &FormModel, alias_known: bool, out: &mut Vec<FieldError>) {
     );
     // Only the fields of the chosen session are on screen, so only they are judged.
     match m.transport {
-        SshTransport::Mosh => {
-            if port_range(&m.mosh_ports).is_err() {
-                out.push(err(
-                    "mosh_ports",
-                    "Enter a port, or a range such as 60000:61000.",
-                ));
-            }
+        SshTransport::Mosh if port_range(&m.mosh_ports).is_err() => {
+            out.push(err(
+                "mosh_ports",
+                "Enter a port, or a range such as 60000:61000.",
+            ));
         }
-        SshTransport::EternalTerminal => {
-            if !m.et_port.trim().is_empty() {
-                port_check("et_port", &m.et_port, false, out);
-            }
+        SshTransport::EternalTerminal if !m.et_port.trim().is_empty() => {
+            port_check("et_port", &m.et_port, false, out);
         }
         _ => {}
     }

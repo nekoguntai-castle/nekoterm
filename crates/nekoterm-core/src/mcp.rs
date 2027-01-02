@@ -4567,6 +4567,7 @@ mod tests {
                     user: "deploy".into(),
                     group: Some("Production".into()),
                     tags: vec!["linux".into()],
+                    transport: None,
                 },
                 McpBookmark {
                     id: "bm-2".into(),
@@ -4577,6 +4578,7 @@ mod tests {
                     user: String::new(),
                     group: None,
                     tags: vec![],
+                    transport: None,
                 },
             ])
         }
