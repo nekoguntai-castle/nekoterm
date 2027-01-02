@@ -24,6 +24,9 @@ export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json
 rm -rf "$OUT/data"; export NEKOTERM_DATA_DIR=${NEKOTERM_DATA_DIR_OVERRIDE:-$OUT/data}
 # Fades off: a screenshot never catches a dialog halfway in.
 export NEKOTERM_REDUCE_MOTION=1
+# What the script types must not land in the history file of the person running it. Bash and zsh keep a
+# HISTFILE they inherit, unless a start-up file sets its own.
+export HISTFILE="$OUT/shell-history"
 
 # Pick a free display number.
 N=$((90 + RANDOM % 500))

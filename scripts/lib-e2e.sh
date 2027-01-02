@@ -19,6 +19,9 @@ BIN=${NEKOTERM_BIN:-$ROOT/target/release/nekoterm}
 DATA="$OUT/data"
 # NEKOTERM_NO_SHELL_HINT: the one-time shell integration toast would cover the top of screenshots.
 export NEKOTERM_DATA_DIR="$DATA" NEKOTERM_NO_SHELL_HINT=1 NEKOTERM_REDUCE_MOTION=1
+# What the script types must not land in the history file of the person running it. Bash and zsh keep a
+# HISTFILE they inherit, unless a start-up file sets its own.
+export HISTFILE="$OUT/shell-history"
 [ -n "${E2E_KEEP_SHELL:-}" ] || export SHELL=/bin/bash
 export VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-/usr/share/vulkan/icd.d/lvp_icd.json}
 N=$((90 + RANDOM % 500)); while [ -e "/tmp/.X11-unix/X$N" ]; do N=$((N + 1)); done
