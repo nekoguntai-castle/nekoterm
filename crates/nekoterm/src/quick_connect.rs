@@ -26,6 +26,8 @@ pub enum QuickEvent {
     Connect {
         text: String,
         private: bool,
+        /// Mosh or Eternal Terminal instead of plain SSH (an SSH address only).
+        session: Option<crate::resilient::Kind>,
     },
     Cancel,
 }
@@ -329,6 +331,8 @@ pub struct QuickConnect {
     user: Entity<TextField>,
     baud: Entity<TextField>,
     protocol: Protocol,
+    /// The "Session" choice of an SSH address.
+    session: Option<crate::resilient::Kind>,
     private: bool,
     history: Vec<String>,
     ssh_hosts: Vec<nekoterm_core::ssh::HostSummary>,
@@ -404,6 +408,7 @@ impl QuickConnect {
             baud,
             protocol: Protocol::Ssh,
             private: false,
+            session: None,
             history: Vec::new(),
             ssh_hosts: Vec::new(),
             bookmarks: Vec::new(),
@@ -721,7 +726,12 @@ impl QuickConnect {
         match quick_form::compose(&f) {
             Ok(text) => {
                 let private = self.private;
-                cx.emit(QuickEvent::Connect { text, private })
+                let session = self.chosen_session();
+                cx.emit(QuickEvent::Connect {
+                    text,
+                    private,
+                    session,
+                })
             }
             Err(e) => self.compose_failed(e, cx),
         }
@@ -745,6 +755,11 @@ impl QuickConnect {
         !self.user.read(cx).text().trim().is_empty() || !self.port.read(cx).text().trim().is_empty()
     }
 
+    /// The session choice counts only while it is on screen.
+    fn chosen_session(&self) -> Option<crate::resilient::Kind> {
+        self.session.filter(|_| self.protocol == Protocol::Ssh)
+    }
+
     /// Connect to a picked suggestion: a bookmark opens as a bookmark, the rest as an address.
     fn connect_suggestion(&mut self, s: &Suggestion, cx: &mut Context<Self>) {
         match s {
@@ -755,6 +770,7 @@ impl QuickConnect {
             _ => cx.emit(QuickEvent::Connect {
                 text: s.connect_text().to_string(),
                 private: self.private,
+                session: self.chosen_session(),
             }),
         }
     }
@@ -799,6 +815,10 @@ impl QuickConnect {
     }
 }
 
+fn dim_text(p: &nekoterm_ui::ui::palette::Palette, text: &'static str) -> gpui::Div {
+    div().flex_none().text_color(hsla(p.text_dim)).child(text)
+}
+
 impl Render for QuickConnect {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette::current(cx);
@@ -823,6 +843,32 @@ impl Render for QuickConnect {
                 .hbox_center()
                 .gap(px(8.0))
                 .child(segmented_fit("qc-protocol", &p, segs));
+        if proto == Protocol::Ssh {
+            let choices = [
+                None,
+                Some(crate::resilient::Kind::Mosh),
+                Some(crate::resilient::Kind::Et),
+            ];
+            let segs = choices
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| {
+                    segment(
+                        ("qc-session", i),
+                        kind.map_or("SSH", crate::resilient::name),
+                        kind == self.session,
+                        &p,
+                        cx.listener(move |this, _e, _w, cx| {
+                            this.session = kind;
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect();
+            options = options
+                .child(dim_text(&p, "Session"))
+                .child(segmented_fit("qc-session", &p, segs));
+        }
         if proto.uses_user() {
             options = options
                 .child(dim("User name"))
@@ -1283,7 +1329,7 @@ mod gpui_tests {
                     }
                 }),
                 cx.subscribe(&qc, move |_, e: &QuickEvent, _| {
-                    if let QuickEvent::Connect { text, private } = e {
+                    if let QuickEvent::Connect { text, private, .. } = e {
                         b.borrow_mut().push(format!("address {text} {private}"));
                     }
                 }),

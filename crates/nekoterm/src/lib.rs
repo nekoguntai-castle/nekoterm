@@ -229,6 +229,8 @@ fn parse_ssh(args: &mut impl Iterator<Item = String>) -> Result<ssh_view::SshArg
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match a.as_str() {
+            "--mosh" => out.transport = nekoterm_store::model::SshTransport::Mosh,
+            "--et" => out.transport = nekoterm_store::model::SshTransport::EternalTerminal,
             "-p" => out.port = Some(value("-p")?.parse().map_err(|_| "bad port".to_string())?),
             "-l" => out.user = Some(value("-l")?),
             "-i" => out.identity_files.push(PathBuf::from(value("-i")?)),

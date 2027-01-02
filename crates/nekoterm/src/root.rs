@@ -1490,6 +1490,8 @@ pub struct Root {
     reconnect_waiting: crate::reconnect_group::Waiting<PaneId, String>,
     /// While a waiting placeholder is let go: the pane whose connection a quick connect takes.
     lease_donor: Option<PaneId>,
+    /// The "Session" choice of the quick connect being opened. Set and cleared by `connect_quick_text_as`.
+    quick_session: Option<crate::resilient::Kind>,
     /// True while a group lets its followers go: a released reconnect never starts a group.
     releasing_group: bool,
     /// Active `tmux -CC` gateways keyed by the gateway pane's `PaneId`.
@@ -2343,6 +2345,7 @@ impl Root {
             flight_panel: flight_panel.clone(),
             reconnect_waiting: Default::default(),
             lease_donor: None,
+            quick_session: None,
             releasing_group: false,
             tmux_gateways: HashMap::new(),
             tmux_entry: tmux::TmuxEntryTracker::default(),
@@ -18354,8 +18357,12 @@ impl Root {
             window,
             |this, q, ev: &QuickEvent, window, cx| match ev {
                 QuickEvent::Cancel => this.close_quick_connect(window, cx),
-                QuickEvent::Connect { text, private } => {
-                    if let Err(r) = this.connect_quick_text(text, *private, true, window, cx) {
+                QuickEvent::Connect {
+                    text,
+                    private,
+                    session,
+                } => {
+                    if let Err(r) = this.connect_quick_text_as(text, *private, *session, true, window, cx) {
                         if this.quick.is_none() {
                             // The bar closed before the tab failed to open: say it where it can be seen.
                             this.toast(ToastLevel::Warning, r.message.clone(), cx);
@@ -18398,6 +18405,22 @@ impl Root {
         self.connect_quick_text_at(text, private, close_bar, Placement::NewTab, window, cx)
     }
 
+    /// [`Self::connect_quick_text`] with the bar's "Session" choice.
+    fn connect_quick_text_as(
+        &mut self,
+        text: &str,
+        private: bool,
+        session: Option<crate::resilient::Kind>,
+        close_bar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PaneId, quick_form::Refusal> {
+        self.quick_session = session;
+        let r = self.connect_quick_text(text, private, close_bar, window, cx);
+        self.quick_session = None;
+        r
+    }
+
     /// [`Self::connect_quick_text`] at `at`: a new tab, or a split next to a pane (a split of a
     /// quick-connect pane opens its address again).
     fn connect_quick_text_at(
@@ -18413,6 +18436,20 @@ impl Root {
             let s = app::settings(cx);
             quick_form::prepare_with(text, private, Some(&s))?
         };
+        if let quick_form::Prepared::Ssh(start) = &mut prepared {
+            // The bar's choice, or for a split the kind of the pane it splits.
+            let kind = match at {
+                Placement::Split { target, .. } => match self.ws.pane(target).map(|p| &p.view) {
+                    Some(Pane::Ssh(v)) => v.read(cx).wanted_kind(),
+                    _ => None,
+                },
+                _ => self.quick_session,
+            };
+            start.resilient = kind.map(|kind| crate::resilient::Plan {
+                kind,
+                options: Default::default(),
+            });
+        }
         // A split of a tab opened with `nekoterm ssh -i key` logs in with that key too.
         if let (Placement::Split { target, .. }, quick_form::Prepared::Ssh(start)) =
             (at, &mut prepared)

@@ -24,6 +24,7 @@
 //! can read; run on Windows: see `docs/windows-arm64.md`). The request is one JSON line, the
 //! answer is `ok` or a sentence.
 
+use nekoterm_store::model::SshTransport;
 use crate::SshArgs;
 use futures::channel::mpsc;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,8 @@ pub struct SshReq {
     pub port: Option<u16>,
     pub user: Option<String>,
     pub identity_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "SshTransport::is_ssh")]
+    pub transport: SshTransport,
 }
 
 impl From<&SshArgs> for SshReq {
@@ -81,6 +84,7 @@ impl From<&SshArgs> for SshReq {
             port: a.port,
             user: a.user.clone(),
             identity_files: a.identity_files.clone(),
+            transport: a.transport.clone(),
         }
     }
 }
@@ -92,6 +96,7 @@ impl From<SshReq> for SshArgs {
             port: a.port,
             user: a.user,
             identity_files: a.identity_files,
+            transport: a.transport,
         }
     }
 }

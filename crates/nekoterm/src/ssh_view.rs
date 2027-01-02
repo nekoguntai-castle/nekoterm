@@ -265,7 +265,9 @@ impl SshStart {
         settings: Option<&nekoterm_store::settings::AppSettings>,
         load: impl FnOnce() -> Result<Arc<SshConfig>, String>,
     ) -> Result<SshStart, String> {
-        Self::from_resolved(resolve_in_with(args, settings, load)?)
+        let mut start = Self::from_resolved(resolve_in_with(args, settings, load)?)?;
+        start.resilient = crate::resilient::Plan::new(&args.transport, &Default::default())?;
+        Ok(start)
     }
 
     /// Point this start at an edited target for one retry ("Edit and retry"). It keeps the keys,
@@ -2964,6 +2966,14 @@ impl SshView {
             obs.detach();
         }
         self.clear_share_state();
+    }
+
+    /// What a new session beside this one (a split) asks for.
+    pub fn wanted_kind(&self) -> Option<crate::resilient::Kind> {
+        if self.plain_override {
+            return None;
+        }
+        self.start.resilient.as_ref().map(|p| p.kind)
     }
 
     /// The kind of Mosh or Eternal Terminal session this tab runs, if it runs one.
