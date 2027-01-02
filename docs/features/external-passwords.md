@@ -31,7 +31,7 @@ vault locks while a token is being typed, the field is cleared and the window sa
 
 ## Using an entry in a bookmark
 
-In the bookmark editor, choose **From a password manager** for a password, passphrase or proxy
+In the bookmark editor, press **From a password manager...** under a password, passphrase or proxy
 password (SSH, telnet, RDP, VNC, and hosts typed into a jump chain), pick the manager and fill in
 the fields. **Paste a reference** fills them from text such as `op://vault/item/field`.
 **Test lookup** reports only "Found" or the error.

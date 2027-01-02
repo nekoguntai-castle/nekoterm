@@ -177,13 +177,14 @@ checkbox_on() { python3 -c 'import sys
 from PIL import Image
 im = Image.open(sys.argv[1]).convert("RGB").crop((201, 451, 216, 466))
 sys.exit(0 if sum(1 for y in range(15) for x in range(15) if (lambda p: p[2] > 150 and p[2] - p[0] > 90)(im.getpixel((x, y)))) > 60 else 1)' "$OUT/$1.png"; }
-# edit_to_entry BOOKMARK ENTRY: in the editor, "From a password manager" (pass), entry, Enter to save.
+# edit_to_entry BOOKMARK ENTRY: in the editor, "From a password manager..." (pass), entry, Enter to save.
+# The vault is locked here, so the editor shows no "Remove the saved one" box (it would be one more stop).
 edit_to_entry() {
   key ctrl+shift+l 0.4; $XI type "$1"; sleep 0.6; key Down 0.3
   click 60 85 3; key Down 0.2; key Down 0.2; key Return 0.2   # context menu: Edit...
   modals_are 1; sleep 1.2
-  for _ in 1 2 3 4 5 6; do key Tab 0.1; done                  # the password source choice
-  key Right 0.6; key Tab 0.2; key Tab 0.2                     # past the managers to "Entry"
+  for _ in $(seq 7); do key Tab 0.1; done      # the button under the password field
+  key Return 0.6                                              # the keyboard is now in "Entry"
   $XI type "$2"; sleep 0.4
 }
 saved_ref() { dbq "select data from bookmarks where title='$1'" | grep -qF "[\"password\",\"pass://$2\"]"; }

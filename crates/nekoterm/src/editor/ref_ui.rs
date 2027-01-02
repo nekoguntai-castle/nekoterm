@@ -1,4 +1,4 @@
-//! Password managers in the editor: the "Saved in NekoTerm" / "From a password manager" choice of
+//! Password managers in the editor: the choice between NekoTerm and a manager for
 //! each password row, its fields, "Test lookup", what a Save approves, and what "Test connection"
 //! takes from a manager. The fields' model is `ref_form`.
 
@@ -408,38 +408,52 @@ impl BookmarkEditor {
         );
     }
 
-    /// The two choices above a password row.
-    pub(super) fn source_choice(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.palette;
-        let external = self.has_ref(slot);
-        let own = slot.to_string();
-        let other = slot.to_string();
-        let segs = vec![
-            segment(
-                eid(format!("src-saved-{slot}")),
-                "Saved in NekoTerm",
-                !external,
-                &p,
-                cx.listener(move |this, _e, window, cx| {
-                    if this.has_ref(&own) {
-                        this.set_ref(&own, None, window, cx);
+    /// Under a password field: take the password from a manager instead. Below the field, so that
+    /// Tab reaches the field first, as in a form without managers.
+    pub(super) fn use_manager_button(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
+        let s = slot.to_string();
+        div()
+            .flex()
+            .child(
+                Btn::secondary(
+                    eid(format!("src-manager-{slot}")),
+                    "From a password manager...",
+                    &self.palette,
+                )
+                .on(cx.listener(move |this, _e, window, cx| {
+                    if this.has_ref(&s) {
+                        return;
                     }
-                }),
-            ),
-            segment(
-                eid(format!("src-manager-{slot}")),
-                "From a password manager",
-                external,
-                &p,
-                cx.listener(move |this, _e, window, cx| {
-                    if !this.has_ref(&other) {
-                        let provider = this.default_provider(cx);
-                        this.set_ref(&other, Some(RefForm::new(provider)), window, cx);
+                    let form = RefForm::new(this.default_provider(cx));
+                    let first = form.fields().first().map(|(i, _, _)| field_id(&s, *i));
+                    this.set_ref(&s, Some(form), window, cx);
+                    // The button is gone: the keyboard goes on in the fields that replaced it.
+                    if let Some(f) = first.and_then(|id| this.fields.get(&id)) {
+                        f.read(cx).focus(window);
                     }
-                }),
-            ),
-        ];
-        segmented(eid(format!("src-{slot}")), &p, segs).into_any_element()
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// Under the fields of a manager: back to a password saved in NekoTerm.
+    fn use_saved_button(&self, slot: &str, cx: &mut Context<Self>) -> AnyElement {
+        let s = slot.to_string();
+        Btn::secondary(
+            eid(format!("src-saved-{slot}")),
+            "Save it in NekoTerm instead",
+            &self.palette,
+        )
+        .on(cx.listener(move |this, _e, window, cx| {
+            if !this.has_ref(&s) {
+                return;
+            }
+            this.set_ref(&s, None, window, cx);
+            if let Some(f) = this.typed_field(&s) {
+                f.read(cx).focus(window);
+            }
+        }))
+        .into_any_element()
     }
 
     /// The manager picker, its fields and "Test lookup".
@@ -562,7 +576,8 @@ impl BookmarkEditor {
                         )
                         .enabled(!running)
                         .on(cx.listener(move |this, _e, w, cx| this.test_lookup(&look, w, cx))),
-                    ),
+                    )
+                    .child(self.use_saved_button(slot, cx)),
             );
         if let Some((s, why)) = &self.paste_error
             && s == slot

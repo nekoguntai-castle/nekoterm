@@ -2824,10 +2824,7 @@ impl BookmarkEditor {
         toggle_remove: impl Fn(&mut Self) + 'static,
     ) -> gpui::Div {
         let p = &self.palette;
-        let mut col = div()
-            .vbox()
-            .gap(px(2.0))
-            .child(self.source_choice(slot, cx));
+        let mut col = div().vbox().gap(px(2.0));
         if self.has_ref(slot) {
             col = col
                 .child(self.ref_panel(slot, cx))
@@ -2872,6 +2869,7 @@ impl BookmarkEditor {
                 }),
             ));
         }
+        col = col.child(self.use_manager_button(slot, cx));
         form_row(label.to_string(), Some(SECRET_HINT.into()), col, p)
     }
 
@@ -2907,10 +2905,7 @@ impl BookmarkEditor {
                     this.remove_hops.insert(toggled.clone());
                 }
             };
-            let mut c = div()
-                .vbox()
-                .gap(px(2.0))
-                .child(self.source_choice(&slot, cx));
+            let mut c = div().vbox().gap(px(2.0));
             let hint = if external {
                 c = c
                     .child(self.ref_panel(&slot, cx))
@@ -2926,6 +2921,9 @@ impl BookmarkEditor {
                 ));
                 SECRET_HINT
             };
+            if !external {
+                c = c.child(self.use_manager_button(&slot, cx));
+            }
             col = col.child(form_row(label, Some(hint.into()), c, &p));
         }
         col

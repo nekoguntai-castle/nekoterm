@@ -13,7 +13,8 @@
 #   Type                                             one stop: the kind segments are a radio group
 #   Host, Port, User name
 #   Log in with                                      one stop: Automatic / Password / Key file / SSH agent
-#   Password (Automatic is the choice for a new bookmark), Show what I type, Key file, Browse
+#   Password (Automatic is the choice for a new bookmark), From a password manager..., Key file, Browse,
+#   Show what I type
 #   Jump host: the picker (only when another SSH bookmark exists; none does in a fresh data
 #   directory) and the "Type a host" button
 #   then the closed folds: Details, Appearance, Session log, Advanced (each header is one stop and
