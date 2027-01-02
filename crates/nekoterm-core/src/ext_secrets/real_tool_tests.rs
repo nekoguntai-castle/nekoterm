@@ -139,3 +139,67 @@ fn real_pass() {
     // Stop the agent started for the throwaway home.
     setup("gpgconf", &args(&["--kill", "gpg-agent"]), &env, "");
 }
+
+/// Against a dev-mode server the person running it started, seeded as the code below says:
+///
+/// ```text
+/// vault server -dev -dev-root-token-id=testroot
+/// vault kv put secret/ssh/prod "password= entry value "
+/// vault kv put secret/gone password=x; vault kv delete secret/gone
+/// vault secrets enable -path=old -version=1 kv; vault kv put old/ssh/prod "password= entry value "
+/// NEKOTERM_REAL_VAULT=http://127.0.0.1:8200 cargo test ... real_hashicorp_vault -- --ignored
+/// ```
+#[test]
+#[ignore = "needs a HashiCorp Vault server in dev mode"]
+fn real_hashicorp_vault() {
+    let url = std::env::var("NEKOTERM_REAL_VAULT").expect("NEKOTERM_REAL_VAULT");
+    let config = |kv, token: &str| Config {
+        hashicorp: HashiCorpConfig {
+            enabled: true,
+            url: Some(url.clone()),
+            kv,
+            token: Some(Zeroizing::new(token.into())),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let get = |config: &Config, mount: &str, path: &str, field: &str| {
+        let asked = Lookup::HashiCorpVault {
+            mount: mount.into(),
+            path: path.into(),
+            field: field.into(),
+        };
+        lookup(&asked, config, &Cancel::new()).map(|v| v.to_string())
+    };
+    let good = config(KvVersion::V2, "testroot");
+    assert_eq!(
+        get(&good, "secret", "ssh/prod", "password"),
+        Ok(VALUE.into())
+    );
+    assert_eq!(
+        get(
+            &config(KvVersion::V1, "testroot"),
+            "old",
+            "ssh/prod",
+            "password"
+        ),
+        Ok(VALUE.into())
+    );
+    for (path, field) in [
+        ("ssh/none", "password"),
+        ("gone", "password"),
+        ("ssh/prod", "nope"),
+    ] {
+        let got = get(&good, "secret", path, field);
+        assert!(matches!(got, Err(LookupError::NotFound(_))), "{got:?}");
+    }
+    let bad = config(KvVersion::V2, "not-a-token");
+    let got = get(&bad, "secret", "ssh/prod", "password").expect_err("refused");
+    assert!(!got.to_string().contains("not-a-token"), "{got}");
+    assert!(
+        matches!(got, LookupError::Refused(_) | LookupError::NotSignedIn(_)),
+        "{got:?}"
+    );
+    assert!(probe(Manager::HashiCorpVault, &good).is_ok());
+    assert!(probe(Manager::HashiCorpVault, &bad).is_err());
+}

@@ -35,10 +35,14 @@ saving it in NekoTerm. It is looked up when connecting and is never written to d
 - Waiting for a turn must not hold a blocking thread of the SSH runtime (32): host name lookup needs them.
 - In the bookmark editor the password field must stay one Tab after "Log in with".
 
+## Tested against the real tools, by hand in containers
+
+KeePassXC 2.7.10, `pass` 1.7.4 and HashiCorp Vault 2.2.3 (KV 1 and 2), with the `#[ignore]`d tests in
+`nekoterm-core/src/ext_secrets/real_tool_tests.rs`.
+
 ## Not tested
 
 - 1Password and Bitwarden with real accounts (`op` from its documentation, `bw` logged out only).
-- The lookup code against a real HashiCorp Vault server (a simulated one in the tests).
 - Anything on Windows or macOS: it compiles for Windows ARM64 and x64.
 - Remote desktop logins with a looked-up password against a real server.
 
